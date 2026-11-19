@@ -1,6 +1,6 @@
 """CSV 레코드를 중간 Parquet staging에 기록한다."""
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
 import pyarrow as pa
@@ -38,11 +38,12 @@ def stage_records(
     batch_rows: int,
     max_output_bytes: int,
     min_free_bytes: int,
+    after_batch: Callable[[], None] | None = None,
 ) -> IntermediateStageResult:
     """레코드를 원본 파일별 임시 staging에 배치로 기록한다.
 
     호출자가 소유한 압축·raw context의 정상 종료와 전체 검증이 끝나야
-    다음 단계에서 이 파일을 사용할 수 있다.
+    다음 단계에서 이 파일을 사용할 수 있다. after_batch는 배치 파일을 닫은 뒤 호출한다.
     """
     for name, value, minimum in (
         ("batch_rows", batch_rows, 1),
@@ -78,6 +79,8 @@ def stage_records(
         # 기존 파일을 보호하고 오류가 나도 staging의 진단 자료를 남긴다.
         with path.open("xb") as sink:
             pq.write_table(table, sink)
+        if after_batch is not None:
+            after_batch()
         check_budget()
         file_count += 1
         batch.clear()

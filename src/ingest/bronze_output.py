@@ -1,5 +1,5 @@
 """논리 CSV 레코드를 v13 스키마의 날짜별 bronze·격리 staging에 쓴다."""
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
 import pyarrow as pa
@@ -78,12 +78,14 @@ def write_bronze_staging(
     batch_rows: int,
     max_output_bytes: int,
     min_free_bytes: int,
+    after_batch: Callable[[tuple[tuple[str, str], ...]], None] | None = None,
 ) -> BronzeOutputStats:
     """CSVRecord 순회 결과를 run staging에 쓰고 파티션별 행·파일 수를 돌려준다.
 
     전체 staging은 쓰기 직전·직후와 종료 시 검사한다. 실패하면 이미 쓴 파일을
     진단용으로 보존한다. 입력 context는 호출자가 열고 닫으며, 게시 전에 전체
     입력의 CRC·CSV·ID 및 행 수 검증을 완료하는 책임도 호출자에게 있다.
+    after_batch에는 배치 파일을 모두 닫은 뒤 지금까지 쓴 파티션을 전달한다.
     """
     if type(batch_rows) is not int or batch_rows < 1:
         raise ValueError("batch_rows는 양의 내장 정수여야 합니다")
@@ -101,6 +103,7 @@ def write_bronze_staging(
 
     def flush() -> None:
         # 모든 파티션을 합쳐 현재 배치 크기의 행만 보관한다.
+        last_key = next(reversed(pending))
         for key, rows in pending.items():
             dataset, partition = key
             previous = partitions.get(key, PartitionOutputStats(0, 0))
@@ -113,8 +116,11 @@ def write_bronze_staging(
             check_budget()
             with path.open("xb") as target:
                 pq.write_table(table, target)
-            check_budget()
             partitions[key] = PartitionOutputStats(previous.rows + len(rows), previous.file_count + 1)
+            # 마지막 파일을 닫으면 기존 staging 검사에 앞서 run 전체를 측정한다.
+            if after_batch is not None and key == last_key:
+                after_batch(tuple(partitions))
+            check_budget()
         pending.clear()
 
     check_budget()
