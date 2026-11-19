@@ -1,10 +1,10 @@
-# 통합 기획서 v10 — 이커머스 행동 로그 데이터 플랫폼 구축 및 분석 프로젝트
+# 통합 기획서 v12 — 이커머스 행동 로그 데이터 플랫폼 구축 및 분석 프로젝트
 
-> 학습·포트폴리오용 단일 상세 기획서 (v10: v9에 fault_batch_id 형식과 저장소 쓰기 정책 세부 계약 추가)
+> 학습·포트폴리오용 단일 상세 기획서 (v12: bronze 날짜 분할 계약에 활성 run 스냅샷·직렬화 잠금 추가)
 > 문서 상태: 구현 기준선. 0단계 완료(Veri 통과), 1단계 진행 중(10월 원본 수집·ID 부여 구현). 측정·분석은 아직 하지 않았다.
 > 이 문서의 규모·성능·비용·일정 수치는 모두 제안값이며, 실제 측정 후 확정한다.
 > 분석 장(10장)의 질문·지표·가설은 **분석 계획**이며 결과가 아니다.
-> v1~v7 파일은 보존하며, 변경 내역은 부록 A(v1→v2), 부록 B(v2→v3), 부록 C(v3→v4), 부록 D(v4→v5), 부록 E(v5→v6), 부록 F(v6→v7), 부록 G(v7→v8), 부록 H(v8→v9), 부록 I(v9→v10)에 있다.
+> v1~v7 파일은 보존하며, 변경 내역은 부록 A(v1→v2), 부록 B(v2→v3), 부록 C(v3→v4), 부록 D(v4→v5), 부록 E(v5→v6), 부록 F(v6→v7), 부록 G(v7→v8), 부록 H(v8→v9), 부록 I(v9→v10), 부록 J(v10→v11), 부록 K(v11→v12)에 있다.
 > 9.4 스트리밍 규칙은 순수 Python 논리 시뮬레이션(v6 기준 `sim/stream_sink_sim_v6.py`, `sim/mutation_check_v6.py`)으로 검산했다. 이는 설계 규칙의 논리 검산이며 Spark·Kafka·PostgreSQL 통합 실행 결과가 아니다.
 
 ---
@@ -257,6 +257,35 @@ check_bronze_partition(D) → spark_clean_silver(D)
 - 내용이 완전히 같은 원본 행은 삭제하지 않고 `quality_flags`에 `content_duplicate_suspect`를 남긴다(10.6 민감도 분석).
 - **스트리밍 수신 레코드 키**는 이벤트 ID와 별도로 Kafka `(topic, partition, offset)`를 쓴다(9.4).
 
+### 6.1a bronze 날짜 분할 계약 (v11, 1단계)
+분할은 원본 값을 바꾸지 않고, 날짜 판정용 `event_date`(UTC)만 파생한다. 값 정제·관측 기간 밖 처리는 silver(7.1)에서 한다.
+
+**판정 순서** (먼저 걸린 것 하나만 적용)
+1. **입력 전체 실패**(아무것도 게시하지 않음): 압축 계약 위반(6.1), 레코드 경계를 확정할 수 없는 CSV 구조 파손, 헤더가 원본 9개 열 이름·순서(`event_time, event_type, product_id, category_id, category_code, brand, price, user_id, user_session`)와 다름.
+2. `column_count_mismatch`: 레코드의 필드 수가 9가 아님.
+3. `event_time_missing`: `event_time`이 빈 문자열.
+4. `event_time_unparseable`: `event_time`이 정확히 `YYYY-MM-DD HH:MM:SS UTC`(ASCII 숫자만, `re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} UTC")`)가 아니거나, 형식은 맞지만 실제 달력·시각이 아님(예: 2019-02-30, 25:00:00). 앞뒤 공백도 실패로 본다(원본을 다듬지 않음).
+5. 나머지 → `bronze_real`의 `event_date=<UTC 날짜>` 파티션. 그 달 밖의 날짜도 그대로 해당 날짜 파티션에 둔다.
+
+**격리 출력** `quarantine_bronze_split`, 파티션 `source_file_id=<hex64>`. 행마다 `source_file_id`, `source_record_no`, `source_event_id`, 원본 필드 문자열 목록(필드 수 그대로), `field_count`, `reason_code`, `detected_stage='bronze_split'`, `run_id`를 둔다. 같은 파일 재처리는 같은 파티션의 새 버전이다.
+
+**게시와 활성 run 스냅샷 (v12)**
+분할 결과는 날짜 파티션 여러 개라 한 번에 원자적으로 게시할 수 없다. 그래서 후속 단계가 읽는 단위를 "파티션 포인터"가 아니라 **원본 파일별 활성 run 스냅샷**으로 둔다.
+- **run manifest (불변)**: 한 분할 run이 만든 정확한 결과 목록. `run_id`, `source_file_id`, 파티션별(`bronze_real`의 날짜, `quarantine_bronze_split`) `dataset·partition·version`과 파일 목록·행 수·sha256, 격리 행 수, 원본 레코드 수, 합계 검증 결과. 한 번 쓰면 바꾸지 않는다(이미 있으면 쓰기 실패).
+- **활성 포인터**: `source_file_id`마다 하나. 지금 후속 단계가 쓸 run manifest를 가리킨다. 임시 파일 작성 → flush·fsync → rename으로 교체한다. 이전 run manifest는 이력이며 후속 단계에 합산하지 않는다.
+- 두 메타데이터는 `lake_io`의 예약 메타데이터 API로만 읽고 쓴다(호출자가 파일을 직접 쓰지 않음). 쓰기는 `real` 정책의 분할 실행만 가능하고, `maintenance` 정책은 이를 만들거나 바꾸지 못한다. `run_id`는 재사용하지 않는다.
+- **읽기**: `bronze_real`·`quarantine_bronze_split`의 후속 독자는 파티션 포인터(`reading()`)로 읽지 않고, 활성 포인터 → run manifest → 그 안의 **정확한 버전을 지정해 pin**한 뒤, 활성 포인터가 그대로인지 다시 확인한다(바뀌었으면 pin을 풀고 다시 시도). 그래서 새 run이 일부 파티션만 바꾸고 중단돼도 독자는 직전 활성 run만 읽는다. 새 run 결과에서 어떤 날짜가 0건이면 그 날짜는 새 run manifest에 없으므로 이전 결과가 섞이지 않는다.
+- **정리 보호**: cleanup은 (파티션 잠금 아래에서) 모든 활성 포인터가 가리키는 run manifest의 버전 → pin 순으로 읽어 보호한다. 기존 보호(현재 포인터, 보존 기간 내 직전 버전, pin, tombstone)는 그대로다. 활성 포인터는 이전 run으로 되돌아가지 않으므로 8.5의 pin 재확인 논증이 그대로 성립한다.
+
+**실행 직렬화와 날짜 소유 규칙 (1단계)**
+- 모든 bronze 분할 run은 공유 PostgreSQL advisory lock(`bronze_split`, 전용 autocommit 연결)을 잡는다. 잠금 범위는 **최종 소유권 검사 → 모든 파티션 게시 → run manifest 기록 → 활성 포인터 교체**까지다. 각 파티션 게시는 기존처럼 그 파티션 잠금도 잡으며, 획득 순서는 항상 `bronze_split` → 파티션 잠금이다. DAG 동시 실행 제한만으로 직렬화했다고 보지 않는다.
+- 입력 전체 검사(CRC·구조·헤더·**원본 레코드 수 = bronze 행 수 + 격리 행 수**·`source_event_id` 고유) 통과 전에는 아무것도 게시하지 않는다.
+- 소유권 판정은 **다른 source_file_id의 활성 run manifest**에 같은 날짜가 있는지로 한다(파티션 manifest에도 `source_file_id`를 기록하지만 판정 근거는 활성 run). 하나라도 겹치면 잠금 안에서, 게시 시작 전에 실패하고 충돌 목록을 남긴다. 그래서 충돌한 run은 어떤 날짜도 게시하지 않는다.
+- 같은 source_file_id 재처리는 새 run으로 전부 다시 게시하고, 모두 끝난 뒤에만 활성 포인터를 바꾼다. 실패하면 이전 활성 run이 유지된다.
+- 여러 원본 파일이 같은 날짜를 나눠 갖는 정식 규칙(파일별 파티션 또는 병합 게시)은 **두 번째 달을 처리하기 전**(3단계 backfill 착수 전) 1단계 프로파일링의 월 경계 실측을 근거로 정한다.
+
+**필수 시험**: 파티션 하나를 게시한 뒤 중단해도 후속 독자는 직전 활성 run만 읽는다 / 그 상황에서 cleanup이 겹쳐도 활성 run과 pin된 파일이 남는다 / 서로 다른 파일의 두 run이 같은 날짜를 겨냥하면 하나만 성공하고 실패한 쪽은 어떤 날짜도 게시하지 않는다 / 같은 파일 재처리에서 날짜가 0건이 되면 이전 결과가 읽히지 않는다 / maintenance 정책이 run manifest·활성 포인터를 바꾸지 못한다 / 시각 형식 음성 시험(앞뒤 공백, 개행, 비ASCII 숫자, 없는 날짜·시각).
+
 ### 6.2 상품 차원과 SCD2 (H2 반영)
 REES46에는 상품 마스터 변경 이력이 없으므로 real 분석과 SCD2 학습을 분리한다.
 
@@ -503,7 +532,7 @@ infra/
     - `maintenance`: **cleanup만** 허용(staging·publish 거부). 대상은 real 허용 목록과 형식이 유효한 fault 이름. `weekly_maintenance` 전용.
     - 읽기(`reading`)는 정책과 무관하게 레지스트리에 있는 이름만 허용한다(fault 모드는 입력 bronze_real을 읽는다).
     - 이 정책은 **저장소 쓰기 권한**이며 `data_origin`과 다른 개념이다. 재생(replay) 파이프라인은 `real` 정책으로 `bronze_stream`에 쓰고, 행의 `data_origin`은 `replay`다. replay 전용 쓰기 정책은 두지 않는다.
-  - `fault_test` 모드는 출력 데이터셋 이름이 `fault_test__<fault_batch_id>__`로 시작하지 않으면 시작을 거부한다. `silver_events`, real quarantine, `ops.session_index`, 공유 차원, DW에는 쓰지 않는다. `fault_eval` DAG에는 DW 접속 정보를 주지 않는다.
+  - `fault_test` 모드는 출력 데이터셋 이름이 현재 batch로 생성한 5개 이름(아래 저장소 쓰기 정책) 중 하나와 **정확히 일치**하지 않으면 시작을 거부한다(접두 검사 아님). `silver_events`, real quarantine, `ops.session_index`, 공유 차원, DW에는 쓰지 않는다. `fault_eval` DAG에는 DW 접속 정보를 주지 않는다.
   - DW 적재기는 게시된 `silver_events` 버전만 입력으로 받고, 입력에 `data_origin ≠ real` 행이 1건이라도 있으면 실패한다. 적재 중 origin 값을 real로 덮어쓰지 않는다.
   - 순서 섞기 불변성 평가는 `fault_test__<fault_batch_id>__eval` 데이터셋의 staging 영역 또는 메모리에서 정제 결과와 마트 계산을 비교한다. DW를 거치지 않는다.
 - **필수 음성 시험:** fault 경로를 real 적재기에 넘기면 거부되는지, `fault_eval` 실행 전후로 real silver·`session_index`·DW가 바뀌지 않는지(파일 manifest·테이블 체크섬 비교) 확인한다.
@@ -1120,3 +1149,27 @@ Veri v9 검토(2026-11-19): **승인**, 높음·중간 없음. 낮음 3건(6.3 �
 | 레지스트리의 "검증된 batch ID" 문법 미정 | 9.1 실행 식별 | `fault_batch_id` 형식을 소문자 SHA-256 hex 64자로 확정, 계산 직렬화(canonical JSON, schema 1, git 커밋, 입력 fingerprint 구성) 확정. 실제 계산 구현은 4단계 |
 | 실행 모드를 저장소에서 어떻게 강제할지 미정, replay와의 관계 모호 | 9.1 실행 모드 | `LocalBackend` 필수 쓰기 정책 `real` / `fault_test(batch)` / `maintenance(cleanup 전용)`, 읽기는 레지스트리 이름만. 쓰기 정책은 `data_origin`과 별개이며 replay는 `real` 정책으로 `bronze_stream`에 씀 |
 | 오타 | 9.1 | "메모리(또는 메모리)" 정리 |
+
+---
+
+## 부록 J. v10 → v11 변경 내역 (1단계 bronze 분할 구현 정합, 데브 요청)
+
+| 계기 | 반영 위치 | 변경 |
+|---|---|---|
+| bronze 분할 시각 형식·격리 사유 우선순위 미정 | 6.1a | 원본 형식 `YYYY-MM-DD HH:MM:SS UTC` 정확 일치·달력 검증, 판정 순서(입력 전체 실패 → 열 개수 → 시각 결측 → 시각 파싱 실패), 헤더 불일치는 입력 전체 실패, 공백 다듬기 금지 |
+| 격리 파티션·보존 필드 미정 | 6.1a | `quarantine_bronze_split`, 파티션 `source_file_id=<hex64>`, 보존 필드 목록, 재처리는 새 버전 |
+| 여러 날짜 파티션 게시가 원자적이지 않음 | 6.1a | 입력 전체 검사 후 게시, run 완료 기록을 마지막에 쓰고 후속 단계는 완료 run만 입력 |
+| 다른 원본 파일과 날짜 파티션 충돌 시 유실 위험 | 6.1a | 1단계는 파티션 버전당 단일 source_file_id, 다른 파일 게시본과 충돌 시 미게시 실패·사람 판단. 정식 다중 파일 규칙은 3단계 착수 전 실측 근거로 결정 |
+| Veri v10 낮음 2 | 9.1 | fault_test 출력 판정 문장을 정확 일치 규칙으로 정리 |
+
+---
+
+## 부록 K. v11 → v12 변경 내역 (Veri v11 검토 반영)
+
+| 검토 항목 | 반영 위치 | 변경 |
+|---|---|---|
+| H1 완료 기록만으로는 다중 파티션 가시성·버전 보존이 안 됨 | 6.1a 게시와 활성 run 스냅샷 | 불변 run manifest(정확한 버전·파일·해시), source_file_id별 활성 포인터(원자 교체), 후속 독자는 활성 run의 정확한 버전을 pin 후 활성 포인터 재확인, cleanup이 활성 run 참조 버전 보호 |
+| H2 충돌 시 "아무것도 게시하지 않음"을 보장할 잠금 미정 | 6.1a 실행 직렬화 | 공유 advisory lock `bronze_split`으로 최종 소유권 검사~활성화 직렬화, 잠금 순서 고정(`bronze_split` → 파티션), 판정 근거는 다른 파일의 활성 run manifest |
+| M1 같은 파일 재처리 후 어느 run을 쓸지 미정 | 6.1a | source_file_id별 활성 run 하나, 전체 완료 후에만 교체, 이전 run은 이력, 0건 날짜 잔존 방지 |
+| M2 run 메타데이터 API·정책·원자 기록 미정 | 6.1a | `lake_io` 예약 메타데이터 API 전용, 불변 manifest·원자 교체·fsync, real 분할 실행만 쓰기, maintenance 변경 불가, run_id 재사용 금지 |
+| L1 `\d`의 비ASCII 숫자 | 6.1a 판정 순서 4 | `[0-9]`·fullmatch 명시, 음성 시험 추가 |
