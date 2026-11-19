@@ -1,5 +1,14 @@
 """데이터셋 파티션 단일 작성자 잠금: PostgreSQL 세션 advisory lock (기획서 8.5).
-잠금은 작업 동안 유지되는 DB 연결에서 잡는다. 연결이 끊기면 서버가 잠금을 해제한다."""
+
+사용 계약
+- 잠금 전용 autocommit 연결에서만 잡는다(일반 트랜잭션 연결이면 ValueError).
+  일반 트랜잭션 연결에서 SQL 오류가 나면 연결이 aborted 상태가 되어 unlock 이 실패하고
+  세션 잠금이 남기 때문이다. 업무 SQL 은 다른 연결에서 실행한다.
+- 가장 쉬운 사용법은 PartitionLock.connect(conninfo, dataset, partition): 전용 연결을 열고 닫는다.
+- 해제(unlock)가 실패하면 연결을 닫아 서버가 잠금을 풀게 한다. 본문에서 난 원래 예외는 그대로 전파한다.
+- 프로세스가 죽거나 연결이 끊기면 서버가 세션 잠금을 해제한다.
+- 이 클래스는 호출자의 업무 트랜잭션을 rollback 하지 않는다.
+"""
 from __future__ import annotations
 
 import hashlib
@@ -15,22 +24,44 @@ def lock_key(dataset: str, partition: str) -> int:
 
 
 class PartitionLock:
-    def __init__(self, conn, dataset: str, partition: str):
+    def __init__(self, conn, dataset: str, partition: str, *, _owns_conn: bool = False):
+        if getattr(conn, "autocommit", False) is not True:
+            raise ValueError("PartitionLock 은 잠금 전용 autocommit 연결이 필요함")
         self.conn = conn
         self.key = lock_key(dataset, partition)
         self.held = False
+        self._owns_conn = _owns_conn
+
+    @classmethod
+    def connect(cls, conninfo: str, dataset: str, partition: str) -> "PartitionLock":
+        import psycopg
+        return cls(psycopg.connect(conninfo, autocommit=True), dataset, partition, _owns_conn=True)
 
     def __enter__(self):
         with self.conn.cursor() as cur:
             cur.execute("SELECT pg_try_advisory_lock(%s)", (self.key,))
             ok = cur.fetchone()[0]
         if not ok:
+            if self._owns_conn:
+                self.conn.close()
             raise LockBusyError(f"다른 작성자가 잠금 보유 중 (key={self.key})")
         self.held = True
         return self
 
-    def __exit__(self, *exc):
-        if self.held and not self.conn.closed:
-            with self.conn.cursor() as cur:
-                cur.execute("SELECT pg_advisory_unlock(%s)", (self.key,))
-        self.held = False
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            if self.held and not self.conn.closed:
+                with self.conn.cursor() as cur:
+                    cur.execute("SELECT pg_advisory_unlock(%s)", (self.key,))
+                    if not cur.fetchone()[0]:
+                        raise RuntimeError("잠금 해제 실패: 보유하지 않은 잠금")
+        except Exception:
+            # 해제 실패: 연결을 닫으면 서버가 세션 잠금을 해제한다.
+            self.conn.close()
+            if exc_type is None:
+                raise
+        finally:
+            self.held = False
+            if self._owns_conn and not self.conn.closed:
+                self.conn.close()
+        return False  # 본문 예외는 그대로 전파

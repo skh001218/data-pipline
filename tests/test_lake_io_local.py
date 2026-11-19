@@ -1,5 +1,6 @@
-"""8.5 저장소 계약: 호스트에서 돌리는 시험 (작성 중단, 동시 읽기, 정리 보호, 경로 안전, raw 덮어쓰기)."""
-import json
+"""8.5 저장소 계약: 호스트에서 돌리는 시험.
+raw 덮어쓰기, 경로 안전, staging 심볼릭 링크, 잠금 강제, 작성 중단(부분 staging / 포인터 교체 직전),
+게시 중 동시 읽기, 정리 보호(순차 / 동시 pin / 게시·정리와 읽기 경쟁), 버전 이름 재사용 거부."""
 import os
 import signal
 import subprocess
@@ -10,16 +11,24 @@ from pathlib import Path
 
 import pytest
 
-from lake_io import LocalBackend, ManifestError, PathEscapeError, RawExistsError
+from _locks import HeldLock
+from lake_io import LocalBackend, LockRequiredError, ManifestError, PathEscapeError, RawExistsError
 
-SRC = Path(__file__).resolve().parents[1] / "src"
+ROOT = Path(__file__).resolve().parents[1]
+ENV = {**os.environ, "PYTHONPATH": f"{ROOT / 'src'}{os.pathsep}{ROOT / 'tests'}"}
+DS, PART = "events", "event_date=2019-10-01"
 
 
-def write_version(lk: LocalBackend, run_id: str, n_files: int = 3, ds="events", part="event_date=2019-10-01"):
+def write_version(lk: LocalBackend, run_id: str, n_files: int = 3, ds=DS, part=PART):
     d = lk.staging_dir(ds, part, run_id)
     for i in range(n_files):
         (d / f"part-{i}.txt").write_text(f"{run_id}\n" * 1000)
-    return lk.publish(ds, part, run_id)
+    with HeldLock(ds, part) as lock:
+        return lk.publish(ds, part, run_id, lock=lock)
+
+
+def ptr_path(lake: Path) -> Path:
+    return lake / "data" / "_manifests" / DS / f"{PART}.json"
 
 
 def test_raw_overwrite_refused(lake, tmp_path):
@@ -37,118 +46,248 @@ def test_path_escape_rejected(lake):
     lk = LocalBackend(lake)
     for bad in ["../x", "a/b", "..", ".hidden", ""]:
         with pytest.raises(PathEscapeError):
-            lk.staging_dir("events", bad, "r1")
-    # 심볼릭 링크로 lake 밖을 가리키는 경우
+            lk.staging_dir(DS, bad, "r1")
+    # 파티션 디렉터리가 심볼릭 링크로 lake 밖을 가리키는 경우
     outside = lake.parent / "outside"; outside.mkdir()
-    (lake / "data" / "events").mkdir()
-    os.symlink(outside, lake / "data" / "events" / "event_date=x")
-    (lk.staging_dir("events", "event_date=x", "r1") / "p.txt").write_text("x")
-    with pytest.raises(PathEscapeError):
-        lk.publish("events", "event_date=x", "r1")  # 버전 디렉터리가 lake 밖으로 해석됨
+    (lake / "data" / DS).mkdir()
+    os.symlink(outside, lake / "data" / DS / "event_date=x")
+    (lk.staging_dir(DS, "event_date=x", "r1") / "p.txt").write_text("x")
+    with pytest.raises(PathEscapeError), HeldLock(DS, "event_date=x") as lock:
+        lk.publish(DS, "event_date=x", "r1", lock=lock)
     assert list(outside.iterdir()) == []
 
 
-def _spawn_publisher(lake: Path, run_id: str, pause: float, stage_only: bool = False):
-    code = f"""
+@pytest.mark.parametrize("kind", ["file", "dir"])
+def test_staging_symlink_rejected_and_pointer_kept(lake, kind):
+    """M2: staging 안의 심볼릭 링크는 게시 전에 거부하고, 이전 포인터를 유지한다."""
+    lk = LocalBackend(lake)
+    write_version(lk, "r1")
+    before = ptr_path(lake).read_bytes()
+    outside = lake.parent / "secret"; outside.mkdir()
+    (outside / "s.txt").write_text("outside")
+    d = lk.staging_dir(DS, PART, "r2")
+    (d / "ok.txt").write_text("r2")
+    if kind == "file":
+        os.symlink(outside / "s.txt", d / "link.txt")
+    else:
+        os.symlink(outside, d / "linkdir")
+    with pytest.raises(PathEscapeError), HeldLock(DS, PART) as lock:
+        lk.publish(DS, PART, "r2", lock=lock)
+    assert ptr_path(lake).read_bytes() == before
+    assert not (lake / "data" / DS / PART / "v=r2").exists()
+
+
+def test_publish_and_cleanup_require_matching_lock(lake):
+    lk = LocalBackend(lake)
+    (lk.staging_dir(DS, PART, "r1") / "p.txt").write_text("x")
+    with pytest.raises(LockRequiredError):
+        lk.publish(DS, PART, "r1", lock=None)
+    with pytest.raises(LockRequiredError), HeldLock(DS, "event_date=2019-10-02") as other:
+        lk.publish(DS, PART, "r1", lock=other)
+    released = HeldLock(DS, PART); released.held = False
+    with pytest.raises(LockRequiredError):
+        lk.cleanup(DS, PART, lock=released)
+
+
+PARTIAL_WRITER = """
 import sys, time
 from lake_io import LocalBackend
-lk = LocalBackend({str(lake)!r})
-d = lk.staging_dir('events', 'event_date=2019-10-01', {run_id!r})
-for i in range(3):
-    (d / f'part-{{i}}.txt').write_text({run_id!r} + '\\n' * 1000)
-print('staged', flush=True)
-if {stage_only!r}:
-    time.sleep(60)
-lk.publish('events', 'event_date=2019-10-01', {run_id!r}, _pause_before_pointer={pause!r})
-print('published', flush=True)
+lk = LocalBackend(sys.argv[1])
+d = lk.staging_dir('events', 'event_date=2019-10-01', 'r2')
+(d / 'part-0.txt').write_text('r2\\n' * 1000)
+f = open(d / 'part-1.txt', 'w')
+f.write('r2\\n' * 500)          # 두 번째 파일을 절반만 쓴 상태
+f.flush()
+print('partial', flush=True)
+time.sleep(120)
 """
-    return subprocess.Popen([sys.executable, "-c", code], env={**os.environ, "PYTHONPATH": str(SRC)},
-                            stdout=subprocess.PIPE, text=True)
+
+BEFORE_POINTER_WRITER = """
+import sys, time
+from lake_io import LocalBackend
+from _locks import HeldLock
+lk = LocalBackend(sys.argv[1])
+d = lk.staging_dir('events', 'event_date=2019-10-01', 'r2')
+for i in range(3):
+    (d / f'part-{i}.txt').write_text('r2\\n' * 1000)
+def ready():
+    print('before_pointer_replace', flush=True)
+    time.sleep(120)
+with HeldLock('events', 'event_date=2019-10-01') as lock:
+    lk.publish('events', 'event_date=2019-10-01', 'r2', lock=lock, _hooks={'before_pointer_replace': ready})
+"""
 
 
-@pytest.mark.parametrize("stage_only", [True, False], ids=["kill-during-staging", "kill-before-pointer"])
-def test_kill_mid_write_keeps_pointer(lake, stage_only):
+@pytest.mark.parametrize("script,signal_line", [
+    (PARTIAL_WRITER, "partial"),
+    (BEFORE_POINTER_WRITER, "before_pointer_replace"),
+], ids=["kill-mid-file-in-staging", "kill-after-version-move-before-pointer-replace"])
+def test_kill_mid_write_keeps_pointer(lake, script, signal_line):
+    """M3: 실제 중단 지점에 도달했다는 신호를 받은 뒤 SIGKILL 한다."""
     lk = LocalBackend(lake)
-    old = write_version(lk, "r1")
-    ptr = lake / "data" / "_manifests" / "events" / "event_date=2019-10-01.json"
-    before = ptr.read_bytes()
-    p = _spawn_publisher(lake, "r2", pause=60, stage_only=stage_only)
-    assert p.stdout.readline().strip() == "staged"
-    time.sleep(1.0)  # stage_only=False면 버전 디렉터리 이동·임시 포인터 작성 후 대기 중
-    p.send_signal(signal.SIGKILL); p.wait()
-    assert ptr.read_bytes() == before
-    m, files = lk.read_files("events", "event_date=2019-10-01")
-    assert m.version == old.version == "r1"
-    assert all(f.read_text().startswith("r1") for f in files)
+    write_version(lk, "r1")
+    before = ptr_path(lake).read_bytes()
+    p = subprocess.Popen([sys.executable, "-c", script, str(lake)], env=ENV, stdout=subprocess.PIPE, text=True)
+    try:
+        assert p.stdout.readline().strip() == signal_line
+        # 중단 지점 상태 확인
+        if signal_line == "partial":
+            half = lake / "data" / "_staging" / "r2" / DS / PART / "part-1.txt"
+            assert half.stat().st_size == len("r2\n") * 500
+        else:
+            assert (lake / "data" / DS / PART / "v=r2").is_dir()
+            assert list(ptr_path(lake).parent.glob(f".{PART}.json.*.tmp"))
+        p.send_signal(signal.SIGKILL)
+        p.wait(timeout=10)
+    finally:
+        if p.poll() is None:
+            p.kill()
+    assert ptr_path(lake).read_bytes() == before
+    with lk.reading("check", DS, PART) as (m, files):
+        assert m.version == "r1"
+        assert all(f.read_text().startswith("r1") for f in files)
+
+
+CONTINUOUS_PUBLISHER = """
+import sys
+from lake_io import LocalBackend
+from _locks import HeldLock
+lk = LocalBackend(sys.argv[1]); n = int(sys.argv[2]); do_cleanup = sys.argv[3] == '1'
+for k in range(1, n + 1):
+    rid = f'r{k}'
+    d = lk.staging_dir('events', 'event_date=2019-10-01', rid)
+    for i in range(5):
+        (d / f'part-{i}.txt').write_text(rid + '\\n' * 2000)
+    with HeldLock('events', 'event_date=2019-10-01') as lock:
+        lk.publish('events', 'event_date=2019-10-01', rid, lock=lock)
+        if do_cleanup:
+            lk.cleanup('events', 'event_date=2019-10-01', lock=lock, retention_s=0)
+"""
+
+
+def _run_readers(lake: Path, n_threads: int, body):
+    stop = threading.Event()
+    errors, seen, reads = [], set(), [0]
+
+    def loop(tid):
+        lk = LocalBackend(lake)
+        while not stop.is_set():
+            try:
+                body(lk, f"reader-{tid}", seen)
+                reads[0] += 1
+            except Exception as e:  # noqa: BLE001
+                errors.append(repr(e))
+
+    ts = [threading.Thread(target=loop, args=(i,)) for i in range(n_threads)]
+    for t in ts:
+        t.start()
+    return stop, ts, errors, seen, reads
 
 
 def test_concurrent_reads_see_one_version(lake):
     lk = LocalBackend(lake)
     write_version(lk, "r0", n_files=5)
-    stop = threading.Event()
-    reads, errors, seen = [0], [], set()
 
-    def reader():
-        while not stop.is_set():
-            try:
-                m, files = lk.read_files("events", "event_date=2019-10-01")
-                versions = {f.read_text().split("\n", 1)[0] for f in files}
-                if versions != {m.version} or len(files) != 5:
-                    errors.append((m.version, versions, len(files)))
-                reads[0] += 1
-                seen.add(m.version)
-            except Exception as e:  # noqa: BLE001
-                errors.append(repr(e))
+    def body(lk, run, seen):
+        with lk.reading(run, DS, PART) as (m, files):
+            versions = {f.read_text().split("\n", 1)[0] for f in files}
+            assert versions == {m.version} and len(files) == 5, (m.version, versions)
+            seen.add(m.version)
 
-    ts = [threading.Thread(target=reader) for _ in range(4)]
-    for t in ts: t.start()
-    code = f"""
-from lake_io import LocalBackend
-lk = LocalBackend({str(lake)!r})
-for k in range(1, 41):
-    rid = f'r{{k}}'
-    d = lk.staging_dir('events', 'event_date=2019-10-01', rid)
-    for i in range(5):
-        (d / f'part-{{i}}.txt').write_text(rid + '\\n' * 2000)
-    lk.publish('events', 'event_date=2019-10-01', rid)
-"""
-    subprocess.run([sys.executable, "-c", code], env={**os.environ, "PYTHONPATH": str(SRC)}, check=True)
-    time.sleep(0.2)
-    stop.set()
+    stop, ts, errors, seen, _ = _run_readers(lake, 4, body)
+    subprocess.run([sys.executable, "-c", CONTINUOUS_PUBLISHER, str(lake), "40", "0"], env=ENV, check=True)
+    time.sleep(0.2); stop.set()
     for t in ts: t.join()
     assert errors == []
-    # 게시가 진행되는 동안 읽기가 실제로 겹쳤는지: 여러 버전을 관찰해야 함
-    assert len(seen) >= 5, (reads[0], sorted(seen))
-    assert lk.manifest("events", "event_date=2019-10-01").version == "r40"
+    assert len(seen) >= 5, sorted(seen)  # 게시와 읽기가 실제로 겹쳤는지
+    assert lk.manifest(DS, PART).version == "r40"
 
 
-def test_cleanup_protects_current_previous_and_readers(lake):
+def test_cleanup_protects_current_previous_and_pinned(lake):
     lk = LocalBackend(lake)
-    part = "event_date=2019-10-01"
     for r in ["r1", "r2", "r3", "r4"]:
         write_version(lk, r)
         time.sleep(0.01)
     old = time.time() - 30 * 86400
     for r in ["r1", "r2"]:
-        os.utime(lake / "data" / "events" / part / f"v={r}", (old, old))
-    lk.register_read("run-reader", "events", part, "r1")  # 실행 중 run이 r1을 읽는 중
-    removed = lk.cleanup("events", part, retention_s=7 * 86400)
-    assert removed == ["r2"]
-    assert lk.list_versions("events", part) == ["r1", "r3", "r4"]
-    lk.finish_run("run-reader")
-    assert lk.cleanup("events", part) == ["r1"]
-    # 보존 기간이 지난 직전 버전은 지운다, 현재 버전은 절대 지우지 않는다
-    os.utime(lake / "data" / "events" / part / "v=r3", (old, old))
-    assert lk.cleanup("events", part) == ["r3"]
-    assert lk.list_versions("events", part) == ["r4"]
+        os.utime(lake / "data" / DS / PART / f"v={r}", (old, old))
+    # 실행 중 run 이 r1 을 읽고 있다고 등록 (r1 이 현재였을 때 pin 한 것과 같은 상태)
+    lk._pin_path("run-reader", DS, PART, "r1").parent.mkdir(parents=True)
+    lk._pin_path("run-reader", DS, PART, "r1").touch()
+    with HeldLock(DS, PART) as lock:
+        assert lk.cleanup(DS, PART, lock=lock, retention_s=7 * 86400) == ["r2"]
+        assert lk.list_versions(DS, PART) == ["r1", "r3", "r4"]
+        lk.finish_run("run-reader")
+        assert lk.cleanup(DS, PART, lock=lock) == ["r1"]
+        os.utime(lake / "data" / DS / PART / "v=r3", (old, old))
+        assert lk.cleanup(DS, PART, lock=lock) == ["r3"]  # 보존 기간이 지난 직전 버전
+        assert lk.list_versions(DS, PART) == ["r4"]       # 현재 버전은 지우지 않음
 
 
-def test_publish_refuses_existing_version_and_empty(lake):
+def test_concurrent_pins_from_same_run_are_all_kept(lake):
+    """H1 회귀: 같은 run 이 여러 파티션을 동시에 pin 해도 등록이 사라지지 않는다."""
+    lk = LocalBackend(lake)
+    parts = [f"event_date=2019-10-{d:02d}" for d in range(1, 25)]
+    for p in parts:
+        write_version(lk, "v1", ds=DS, part=p)
+    barrier = threading.Barrier(len(parts))
+    errs = []
+
+    def pin(p):
+        try:
+            barrier.wait()
+            LocalBackend(lake).pin_read("run-x", DS, p)
+        except Exception as e:  # noqa: BLE001
+            errs.append(repr(e))
+
+    ts = [threading.Thread(target=pin, args=(p,)) for p in parts]
+    for t in ts: t.start()
+    for t in ts: t.join()
+    assert errs == []
+    for p in parts:
+        assert lk._pinned_versions(DS, p) == {"v1"}, p
+
+
+def test_reads_survive_concurrent_publish_and_cleanup(lake):
+    """H1 경쟁 시험: 게시+정리(보존 0초)가 계속 도는 동안, pin 한 독자는 파일을 끝까지 읽을 수 있어야 한다.
+    pin 직전에 지연을 넣어 '포인터 읽기 → pin' 사이 창을 일부러 넓힌다."""
+    lk = LocalBackend(lake)
+    write_version(lk, "r0", n_files=5)
+
+    def body(lk, run, seen):
+        m = lk.pin_read(run, DS, PART, _between_read_and_pin=lambda: time.sleep(0.003))
+        try:
+            time.sleep(0.002)
+            files = lk.files_of(m)  # 해시 검증 포함: 파일이 지워졌으면 FileNotFoundError
+            assert len(files) == 5
+            seen.add(m.version)
+        finally:
+            lk.unpin(run, DS, PART, m.version)
+
+    stop, ts, errors, seen, reads = _run_readers(lake, 6, body)
+    subprocess.run([sys.executable, "-c", CONTINUOUS_PUBLISHER, str(lake), "150", "1"], env=ENV, check=True)
+    time.sleep(0.2); stop.set()
+    for t in ts: t.join()
+    tombs = list((lake / "data" / "_manifests" / "_tombstones" / DS / PART).iterdir())
+    assert errors == [], errors[:5]
+    assert len(tombs) >= 100        # 정리가 실제로 많이 일어났는지
+    assert len(seen) >= 10, sorted(seen)
+    assert reads[0] >= 100
+
+
+def test_publish_refuses_reused_version_names_and_empty(lake):
     lk = LocalBackend(lake)
     write_version(lk, "r1")
-    with pytest.raises(ManifestError):
-        lk.publish("events", "event_date=2019-10-02", "r9")  # 빈 staging
-    d = lk.staging_dir("events", "event_date=2019-10-01", "r1")
-    (d / "x.txt").write_text("x")
-    with pytest.raises(ManifestError):
-        lk.publish("events", "event_date=2019-10-01", "r1")
+    with pytest.raises(ManifestError), HeldLock(DS, "event_date=2019-10-02") as lock:
+        lk.publish(DS, "event_date=2019-10-02", "r9", lock=lock)  # 빈 staging
+    (lk.staging_dir(DS, PART, "r1") / "x.txt").write_text("x")
+    with pytest.raises(ManifestError), HeldLock(DS, PART) as lock:
+        lk.publish(DS, PART, "r1", lock=lock)  # 있는 버전
+    write_version(lk, "r2")
+    old = time.time() - 30 * 86400
+    os.utime(lake / "data" / DS / PART / "v=r1", (old, old))
+    with HeldLock(DS, PART) as lock:
+        assert lk.cleanup(DS, PART, lock=lock) == ["r1"]
+    (lk.staging_dir(DS, PART, "r1") / "x.txt").write_text("again")
+    with pytest.raises(ManifestError), HeldLock(DS, PART) as lock:
+        lk.publish(DS, PART, "r1", lock=lock)  # 정리된(tombstone) 버전 이름 재사용 거부

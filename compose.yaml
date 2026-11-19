@@ -2,7 +2,7 @@
 name: elp-stage0
 
 x-runner: &runner
-  image: python:3.13.13-slim
+  image: python:3.13.13-slim@sha256:aa938a849bcb82dce8f49480f056ab82bf5c1c3ebc294f0430f37b6820e7f286
   user: "${HOST_UID:?}:${HOST_GID:?}"
   working_dir: /app
   entrypoint: ["sh", "-c", "umask 022 && exec \"$$@\"", "--"]
@@ -13,7 +13,7 @@ x-runner: &runner
 
 services:
   postgres:
-    image: postgres:18.7
+    image: postgres:18.7@sha256:e754b839f447639b7004895f4d8a4bfcb4e9dbe3a1bc035f27f646562a16fd61
     environment:
       POSTGRES_USER: ${POSTGRES_USER:?}
       POSTGRES_DB: ${POSTGRES_DB:?}
