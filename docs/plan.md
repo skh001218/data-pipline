@@ -1,10 +1,10 @@
-# 통합 기획서 v8 — 이커머스 행동 로그 데이터 플랫폼 구축 및 분석 프로젝트
+# 통합 기획서 v9 — 이커머스 행동 로그 데이터 플랫폼 구축 및 분석 프로젝트
 
-> 학습·포트폴리오용 단일 상세 기획서 (v8: v7에 Veri 검토 의견 반영)
-> 문서 상태: 착수 검토용 기획 초안. 아직 설치·다운로드·구현·측정·분석을 하지 않았다.
+> 학습·포트폴리오용 단일 상세 기획서 (v9: 1단계 구현 중 확인된 입력 형식·저장소 경로 정합 반영)
+> 문서 상태: 구현 기준선. 0단계 완료(Veri 통과), 1단계 진행 중(10월 원본 수집·ID 부여 구현). 측정·분석은 아직 하지 않았다.
 > 이 문서의 규모·성능·비용·일정 수치는 모두 제안값이며, 실제 측정 후 확정한다.
 > 분석 장(10장)의 질문·지표·가설은 **분석 계획**이며 결과가 아니다.
-> v1~v7 파일은 보존하며, 변경 내역은 부록 A(v1→v2), 부록 B(v2→v3), 부록 C(v3→v4), 부록 D(v4→v5), 부록 E(v5→v6), 부록 F(v6→v7), 부록 G(v7→v8)에 있다.
+> v1~v7 파일은 보존하며, 변경 내역은 부록 A(v1→v2), 부록 B(v2→v3), 부록 C(v3→v4), 부록 D(v4→v5), 부록 E(v5→v6), 부록 F(v6→v7), 부록 G(v7→v8), 부록 H(v8→v9)에 있다.
 > 9.4 스트리밍 규칙은 순수 Python 논리 시뮬레이션(v6 기준 `sim/stream_sink_sim_v6.py`, `sim/mutation_check_v6.py`)으로 검산했다. 이는 설계 규칙의 논리 검산이며 Spark·Kafka·PostgreSQL 통합 실행 결과가 아니다.
 
 ---
@@ -31,7 +31,7 @@
 ```
                  ┌──────────────────────────── 로컬 (Docker Compose) ────────────────────────────┐
 [REES46 공개 로그] │                                                                              │
- 월별 CSV/.gz ──▶ [수집: Python] ─▶ raw (로컬 lake 디렉터리, 원본 보존, 다운로드 기록)            │
+ 월별 CSV(.gz/.zip) ─▶ [수집: Python] ─▶ raw (로컬 lake 디렉터리, 원본 보존, 다운로드 기록)            │
                  │                       ▼                                                      │
                  │      [Python 단일 리더] 월 파일 → 레코드 번호·source_event_id → 중간 Parquet     │
                  │                       ▼                                                      │
@@ -249,8 +249,9 @@ check_bronze_partition(D) → spark_clean_silver(D)
 ## 6. 데이터 모델링과 DW 설계
 
 ### 6.1 이벤트 식별자 (H1 반영)
-- **원본 레코드 번호**: 월 압축 CSV를 단일 Python 스트리밍 리더(gzip + csv 모듈)로 처음부터 끝까지 한 번 읽으며, 헤더를 제외한 **논리 CSV 레코드 번호**(1부터, 따옴표 안 줄바꿈이 있어도 레코드 단위)를 부여해 중간 Parquet 조각으로 쓴다. 이후 Spark는 이 조각을 읽는다. 분산 읽기에서 행 번호를 만들지 않는다.
-- `source_file_id` = 자체 계산한 원본 파일 SHA-256. `source_event_id` = `hash(source_file_id, source_record_no)`. 같은 파일을 다시 수집해도 같은 값이 나온다. 해시가 다른 파일이 들어오면 별도 버전으로 기록하고 재적재 여부를 사람이 결정한다.
+- **원본 레코드 번호**: 월 압축 CSV를 단일 Python 스트리밍 리더(gzip 또는 zip + csv 모듈, 압축 해제 파일을 디스크에 따로 만들지 않음)로 처음부터 끝까지 한 번 읽으며, 헤더를 제외한 **논리 CSV 레코드 번호**(1부터, 따옴표 안 줄바꿈이 있어도 레코드 단위)를 부여해 중간 Parquet 조각으로 쓴다. 이후 Spark는 이 조각을 읽는다. 분산 읽기에서 행 번호를 만들지 않는다.
+- **압축 형식 계약 (v9)**: ZIP64를 지원해야 한다(10월 멤버 비압축 약 5.67GB). 날짜별 결과는 CRC 확인이 끝날 때까지 staging에만 두고 게시하지 않는다. 멤버 메타데이터 크기·실제 읽은 비압축 바이트·출력량·가용 디스크에 상한 점검을 두고 초과 시 미게시 실패한다(상한은 실제 월 규모로 정함). 허용 형식은 `.csv.gz`(gzip 단일 스트림)와 `.zip`(**멤버 정확히 1개**, 이름이 디렉터리 구분자·`..` 없는 `*.csv`, 암호화 없음)이다. 원본은 받은 바이트 그대로 raw에 보존하고 재압축하지 않는다. ZIP은 멤버를 스트리밍으로 끝까지 읽어 CRC 검증까지 성공해야 하며, 멤버가 0개·2개 이상·경로 포함·CRC 불일치·읽기 도중 종료면 그 입력 전체를 실패시키고 아무것도 게시하지 않는다. 다운로드 기록에 컨테이너 형식, 멤버 이름, 멤버 압축 해제 크기, 멤버 CRC를 남긴다.
+- `source_file_id` = 자체 계산한 원본 파일 SHA-256(**raw에 보존한 압축 컨테이너 바이트 전체** 기준. ZIP이면 .zip 파일, gzip이면 .gz 파일. 내부 CSV 기준이 아님). 직렬화는 `sha256(utf8(f"{source_file_id}:{source_record_no}"))` 소문자 hex 64자. `source_event_id` = `hash(source_file_id, source_record_no)`. 같은 파일을 다시 수집해도 같은 값이 나온다. 해시가 다른 파일이 들어오면 별도 버전으로 기록하고 재적재 여부를 사람이 결정한다.
 - 결함 주입 사본과 재생 메시지는 **원본의 `source_event_id`를 그대로 쓴다.** 새 이벤트를 만들지 않으므로 별도 합성 ID가 필요 없다. 결함 사본은 `fault_batch_id`(9.1)로, 재생은 실행 세대(9.4)로 구분한다. 한 실행 세대에서 같은 원본 구간을 두 번 재생하지 않는다.
 - 결함 사본·재생에 주입한 **의도적 중복(재전송)** 은 같은 ID를 유지한다. ID 기준 중복 제거는 주입 중복만 제거하고, 내용이 같은 별개 이벤트는 보존한다.
 - 내용이 완전히 같은 원본 행은 삭제하지 않고 `quality_flags`에 `content_duplicate_suspect`를 남긴다(10.6 민감도 분석).
@@ -282,14 +283,19 @@ REES46에는 상품 마스터 변경 이력이 없으므로 real 분석과 SCD2 
 ### 6.3 레이어
 | 레이어 | 위치 (로컬 / 클라우드) | 형식 | 원칙 |
 |---|---|---|---|
-| raw | 로컬 `lake/raw/` / GCS `raw/` | 원본 CSV·gz | 수정 금지. 수집기만 새 파일 추가 가능(8.5) |
-| bronze | `bronze/real/event_date=…`, `bronze/stream` | Parquet | 값은 그대로, ID 부여. 파티션은 버전 디렉터리로 게시(8.5) |
-| silver | `silver/events/event_date=…` | Parquet | 정제·표준화, `data_origin`, `quality_flags`, 세션 키. 버전 디렉터리로 게시(8.5) |
-| fault_test | `fault_test/<fault_batch_id>/{bronze,silver,quarantine,tmp,eval}` | Parquet·JSON | 평가 전용, DW 적재 금지(9.1) |
-| quarantine | `quarantine/` | Parquet | 규칙 위반 행과 사유 |
+| raw | 로컬 `lake/raw/` / GCS `raw/` | 원본 압축 CSV(`.csv.gz`, `.zip`, 6.1) | 수정 금지. 수집기만 새 파일 추가 가능(8.5) |
+| bronze | `bronze_real/event_date=…`, `bronze_stream` | Parquet | 값은 그대로, ID 부여. 파티션은 버전 디렉터리로 게시(8.5) |
+| silver | `silver_events/event_date=…` | Parquet | 정제·표준화, `data_origin`, `quality_flags`, 세션 키. 버전 디렉터리로 게시(8.5) |
+| fault_test | `fault_test__<fault_batch_id>__{bronze,silver,quarantine,tmp,eval}` | Parquet·JSON | 평가 전용, DW 적재 금지(9.1) |
+| quarantine | `quarantine_bronze_split`, `quarantine_silver` | Parquet | 규칙 위반 행과 사유. 분할 단계 격리와 정제 단계 격리를 분리 |
 | DW staging | PostgreSQL / BigQuery `stg_run_{run_id}` | 테이블 | run별 임시 |
 | DW core·marts | `core`, `marts` (게시본) | 스타 스키마·마트 | 검증 통과본만 |
 | ops | `ops` | 메타데이터 | 실행·품질·비용·manifest |
+
+**데이터셋 이름 규칙 (v9)**: 위 표의 lake 경로 첫 부분은 `lake_io`의 **평평한 데이터셋 이름**이다(`/` 없음). 실제 위치는 `lake/data/<dataset>/<partition>/v=<run_id>/`, 포인터는 `lake/data/_manifests/<dataset>/<partition>.json`이다. 이름이 경로 한 칸이므로 `bronze_real`과 `bronze_real_x` 같은 문자열 접두 관계는 저장 경로 충돌을 만들지 않는다.
+- **real 계열**: 코드의 고정 허용 목록(`bronze_real`, `bronze_stream`, `silver_events`, `quarantine_bronze_split`, `quarantine_silver`)에 있는 이름만 쓴다.
+- **fault 계열**: 검증된 `fault_batch_id`와 고정 layer 집합(`bronze`, `silver`, `quarantine`, `tmp`, `eval`)으로 생성 함수가 만든 `fault_test__<fault_batch_id>__<layer>`만 쓴다.
+- **쓰기 허용 판정**: 단순 접두 검사가 아니라 "현재 실행 모드·batch에 대해 생성된 허용 이름 중 하나인지"로 판정한다. 레지스트리 우회, 다른 batch의 fault 데이터셋, 미허용 layer, fault 모드의 real 출력 이름은 모두 거부한다(음성 시험).
 
 ### 6.4 스타 스키마 (real)
 ```
@@ -486,12 +492,12 @@ infra/
   - 음수 가격
   - **저장 순서 섞기**(값은 그대로, 파일 내 순서만 변경)
 - **비교 기준:** 결함 전 데이터는 같은 날짜의 bronze_real 자체다. 별도 clean 사본을 만들지 않는다.
-- **출력:** 모든 산출물은 `fault_test/<fault_batch_id>/` 아래에만 둔다: `bronze/`, `silver/`, `quarantine/`, `tmp/`, `eval/`(manifest와 평가 결과). 모두 `data_origin = fault_test`.
+- **출력:** 모든 산출물은 `fault_test__<fault_batch_id>__` 접두 데이터셋에만 둔다: `…__bronze`, `…__silver`, `…__quarantine`, `…__tmp`, `…__eval`(manifest와 평가 결과). 모두 `data_origin = fault_test`.
 - **실행 모드와 쓰기 차단** (V7-M3)
   - 정제는 하나의 공통 함수로 쓰고, 실행 모드 `real` / `fault_test`를 반드시 인자로 받는다(기본값 없음).
-  - `fault_test` 모드는 출력 경로가 `fault_test/<fault_batch_id>/`로 시작하지 않으면 시작을 거부한다. `silver/events`, real quarantine, `ops.session_index`, 공유 차원, DW에는 쓰지 않는다. `fault_eval` DAG에는 DW 접속 정보를 주지 않는다.
-  - DW 적재기는 게시된 `silver/events` 버전만 입력으로 받고, 입력에 `data_origin ≠ real` 행이 1건이라도 있으면 실패한다. 적재 중 origin 값을 real로 덮어쓰지 않는다.
-  - 순서 섞기 불변성 평가는 `eval/` 임시 영역(또는 메모리)에서 정제 결과와 마트 계산을 비교한다. DW를 거치지 않는다.
+  - `fault_test` 모드는 출력 데이터셋 이름이 `fault_test__<fault_batch_id>__`로 시작하지 않으면 시작을 거부한다. `silver_events`, real quarantine, `ops.session_index`, 공유 차원, DW에는 쓰지 않는다. `fault_eval` DAG에는 DW 접속 정보를 주지 않는다.
+  - DW 적재기는 게시된 `silver_events` 버전만 입력으로 받고, 입력에 `data_origin ≠ real` 행이 1건이라도 있으면 실패한다. 적재 중 origin 값을 real로 덮어쓰지 않는다.
+  - 순서 섞기 불변성 평가는 `fault_test__<fault_batch_id>__eval` 데이터셋의 staging 영역 또는 메모리(또는 메모리)에서 정제 결과와 마트 계산을 비교한다. DW를 거치지 않는다.
 - **필수 음성 시험:** fault 경로를 real 적재기에 넘기면 거부되는지, `fault_eval` 실행 전후로 real silver·`session_index`·DW가 바뀌지 않는지(파일 manifest·테이블 체크섬 비교) 확인한다.
 - **정답 고정:** 작은 고정 fixture(수천 행 수준, 제안)로 결함별 기대 처리 결과를 먼저 확정한 뒤 날짜 단위로 실행한다.
 
@@ -1082,3 +1088,17 @@ Kubernetes, 관리형 Airflow, 다중 클라우드, 머신러닝 모델, 합성 
 | L2 파일 크기와 메모리 | 2.1 | 디스크 크기와 실행 메모리 구분 |
 | L3 재생 모드 | 4.3, 5.1, 9.4 | interval/rate 모드 분리, 시각 변환식, 세대 manifest 고정 |
 | L4 표현 | 2.1, 9.1, 10.9 | “규모 확대용 복제 없음, 중복 결함만큼 행 증가 가능”, 순서 불변성은 의미 컬럼 다중집합 비교 |
+
+---
+
+## 부록 H. v8 → v9 변경 내역 (1단계 구현 정합, 데브 요청·사용자 승인)
+
+| 계기 | 반영 위치 | 변경 |
+|---|---|---|
+| 신뢰 출처(Kaggle, 제공자 업로드)의 실제 원본이 `2019-Oct.csv.zip`(단일 멤버 `2019-Oct.csv`)이며, 6.1은 gzip만 명시 | 0.2 그림, 6.1 | gzip 또는 ZIP 압축 CSV 순차 읽기 허용. ZIP 계약: 멤버 정확히 1개·`*.csv`·경로/암호화 없음·스트리밍 CRC 검증 성공, 위반 시 입력 전체 실패·미게시. 원본 재압축 금지. 다운로드 기록에 컨테이너 형식·멤버 이름·크기·CRC |
+| ZIP 도입 시 `source_file_id` 기준 모호 | 6.1 | `source_file_id` = raw에 보존한 **압축 컨테이너 바이트 전체**의 SHA-256. ID 직렬화 `sha256(utf8("{source_file_id}:{source_record_no}"))` 소문자 hex 64자 명시 |
+| 6.3 계층형 경로(`bronze/real` 등)와 `lake_io`의 평평한 데이터셋 이름(`/` 금지) 불일치 | 6.3, 9.1 | 데이터셋 이름을 평평하게 확정: `bronze_real`, `bronze_stream`, `silver_events`, `quarantine_bronze_split`, `quarantine_silver`, `fault_test__<batch>__<layer>`. 고정 레지스트리·접두 경로 충돌 금지. fault_test 쓰기 경계 판정을 경로 접두에서 데이터셋 이름 접두로 변경 |
+
+**계층형 경로를 지원(A)하지 않고 평평한 이름(B)을 고른 이유**: `lake_io`의 포인터(`_manifests/<dataset>/<partition>.json`), pin(`_readers/<run>/<dataset>/<partition>/<version>/<token>`), 버전 디렉터리, 잠금 키가 모두 데이터셋 이름을 경로 한 칸으로 가정한다. `/`를 허용하면 `bronze`+파티션 `real`과 `bronze/real`+파티션 P가 같은 디렉터리·pin glob을 공유해 정리 보호 판정이 섞일 수 있고, 이를 막으려면 0단계에서 Veri가 통과시킨 저장소 계약을 다시 설계·검증해야 한다. 평평한 이름은 이 계약을 그대로 둔 채 이름 규칙만 추가한다.
+
+Veri v9 검토(2026-11-19): **승인**, 높음·중간 없음. 낮음 3건(6.3 표 분리, raw 형식·9.1 eval 표기, 레지스트리와 fault 이름 관계)과 구현 권고(ZIP64, CRC 전 미게시, 자원 상한)를 같은 v9에 문서 정리로 반영.
