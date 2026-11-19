@@ -4,7 +4,9 @@ version = "0.0.1"
 description = "REES46 e-commerce log data engineering & analysis learning project"
 requires-python = ">=3.13,<3.14"
 dependencies = [
+    "duckdb==2.0.0",
     "psycopg[binary]>=3.3,<3.4",
+    "pyarrow==26.0.1",
 ]
 
 [dependency-groups]
