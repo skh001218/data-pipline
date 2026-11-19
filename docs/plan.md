@@ -1,10 +1,10 @@
-# 통합 기획서 v12 — 이커머스 행동 로그 데이터 플랫폼 구축 및 분석 프로젝트
+# 통합 기획서 v13 — 이커머스 행동 로그 데이터 플랫폼 구축 및 분석 프로젝트
 
-> 학습·포트폴리오용 단일 상세 기획서 (v12: bronze 날짜 분할 계약에 활성 run 스냅샷·직렬화 잠금 추가)
+> 학습·포트폴리오용 단일 상세 기획서 (v13: v12에 bronze·격리 출력 물리 스키마 추가)
 > 문서 상태: 구현 기준선. 0단계 완료(Veri 통과), 1단계 진행 중(10월 원본 수집·ID 부여 구현). 측정·분석은 아직 하지 않았다.
 > 이 문서의 규모·성능·비용·일정 수치는 모두 제안값이며, 실제 측정 후 확정한다.
 > 분석 장(10장)의 질문·지표·가설은 **분석 계획**이며 결과가 아니다.
-> v1~v7 파일은 보존하며, 변경 내역은 부록 A(v1→v2), 부록 B(v2→v3), 부록 C(v3→v4), 부록 D(v4→v5), 부록 E(v5→v6), 부록 F(v6→v7), 부록 G(v7→v8), 부록 H(v8→v9), 부록 I(v9→v10), 부록 J(v10→v11), 부록 K(v11→v12)에 있다.
+> v1~v7 파일은 보존하며, 변경 내역은 부록 A(v1→v2), 부록 B(v2→v3), 부록 C(v3→v4), 부록 D(v4→v5), 부록 E(v5→v6), 부록 F(v6→v7), 부록 G(v7→v8), 부록 H(v8→v9), 부록 I(v9→v10), 부록 J(v10→v11), 부록 K(v11→v12), 부록 L(v12→v13)에 있다.
 > 9.4 스트리밍 규칙은 순수 Python 논리 시뮬레이션(v6 기준 `sim/stream_sink_sim_v6.py`, `sim/mutation_check_v6.py`)으로 검산했다. 이는 설계 규칙의 논리 검산이며 Spark·Kafka·PostgreSQL 통합 실행 결과가 아니다.
 
 ---
@@ -268,6 +268,20 @@ check_bronze_partition(D) → spark_clean_silver(D)
 5. 나머지 → `bronze_real`의 `event_date=<UTC 날짜>` 파티션. 그 달 밖의 날짜도 그대로 해당 날짜 파티션에 둔다.
 
 **격리 출력** `quarantine_bronze_split`, 파티션 `source_file_id=<hex64>`. 행마다 `source_file_id`, `source_record_no`, `source_event_id`, 원본 필드 문자열 목록(필드 수 그대로), `field_count`, `reason_code`, `detected_stage='bronze_split'`, `run_id`를 둔다. 같은 파일 재처리는 같은 파티션의 새 버전이다.
+
+**출력 물리 스키마 (v13, Parquet)**
+| 데이터셋 | 열 | 타입 | 규칙 |
+|---|---|---|---|
+| `bronze_real` | `event_time, event_type, product_id, category_id, category_code, brand, price, user_id, user_session` | string, null 불가 | 원본 문자열 그대로. 빈 값은 빈 문자열 `""`로 두고 null로 바꾸지 않는다(빈 값→결측 해석은 silver) |
+| | `source_file_id` | string, null 불가 | 소문자 hex 64자 |
+| | `source_record_no` | int64, null 불가 | 1부터 |
+| | `source_event_id` | string, null 불가 | 소문자 hex 64자 |
+| | `event_date` | **date32(Parquet DATE)**, null 불가 | `event_time`에서 파생한 UTC 날짜. 행의 값은 파티션 이름 `event_date=YYYY-MM-DD`와 같아야 한다(시험) |
+| `quarantine_bronze_split` | `source_file_id`, `source_record_no`, `source_event_id` | 위와 같음 | |
+| | `raw_fields` | list\<string\>, 목록·원소 null 불가 | 원본 필드 문자열을 필드 수 그대로 |
+| | `field_count` | int64, null 불가 | `len(raw_fields)`와 같아야 한다(시험) |
+| | `reason_code`, `detected_stage`, `run_id` | string, null 불가 | `reason_code`는 6.1a 판정 순서의 세 값 중 하나, `detected_stage='bronze_split'` |
+열 이름·순서·타입은 고정하고, 쓰기 전 스키마 일치를 검사한다. 원본 9열을 string으로 두는 이유는 bronze에서 값 변환을 하지 않기 위해서다(타입 변환은 silver).
 
 **게시와 활성 run 스냅샷 (v12)**
 분할 결과는 날짜 파티션 여러 개라 한 번에 원자적으로 게시할 수 없다. 그래서 후속 단계가 읽는 단위를 "파티션 포인터"가 아니라 **원본 파일별 활성 run 스냅샷**으로 둔다.
@@ -1173,3 +1187,11 @@ Veri v9 검토(2026-11-19): **승인**, 높음·중간 없음. 낮음 3건(6.3 �
 | M1 같은 파일 재처리 후 어느 run을 쓸지 미정 | 6.1a | source_file_id별 활성 run 하나, 전체 완료 후에만 교체, 이전 run은 이력, 0건 날짜 잔존 방지 |
 | M2 run 메타데이터 API·정책·원자 기록 미정 | 6.1a | `lake_io` 예약 메타데이터 API 전용, 불변 manifest·원자 교체·fsync, real 분할 실행만 쓰기, maintenance 변경 불가, run_id 재사용 금지 |
 | L1 `\d`의 비ASCII 숫자 | 6.1a 판정 순서 4 | `[0-9]`·fullmatch 명시, 음성 시험 추가 |
+
+---
+
+## 부록 L. v12 → v13 변경 내역 (1단계 staging writer 구현 정합, 데브 요청)
+
+| 계기 | 반영 위치 | 변경 |
+|---|---|---|
+| bronze `event_date` 타입, 격리 원본 목록 열 이름·타입 미정 | 6.1a 출력 물리 스키마 | `bronze_real`: 원본 9열 string(빈 값은 `""`, null 변환 금지), 식별 3열, `event_date` date32(파티션 이름과 일치). `quarantine_bronze_split`: 식별 3열, `raw_fields` list<string>, `field_count` int64(=목록 길이), `reason_code`·`detected_stage`·`run_id`. 열 고정·쓰기 전 스키마 검사 |
