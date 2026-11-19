@@ -12,7 +12,7 @@ from lake_io import DatasetPolicy, LocalBackend, LockBusyError, LockLostError, L
 
 pytestmark = pytest.mark.docker
 ROOT = Path(__file__).resolve().parents[1]
-DS, PART = "bronze_real", "event_date=2019-10-01"
+DS, PART = "silver_events", "event_date=2019-10-01"
 
 
 def test_worker_cannot_write_raw_but_writes_data_as_host_user(lake, dotenv):
@@ -24,12 +24,12 @@ except OSError as e:
     print('RAW_DENIED', e.errno)
 from lake_io import DatasetPolicy, LocalBackend, lock_key
 class OneWriter:  # 컨테이너 권한 시험이라 DB 잠금 대신 단일 작성자 표시만 사용
-    held = True; key = lock_key('bronze_real', 'event_date=2019-10-01')
+    held = True; key = lock_key('silver_events', 'event_date=2019-10-01')
     def assert_held(self): pass
 lk = LocalBackend('/lake', policy=DatasetPolicy("real"))
-d = lk.staging_dir('bronze_real', 'event_date=2019-10-01', 'c1')
+d = lk.staging_dir('silver_events', 'event_date=2019-10-01', 'c1')
 (d / 'p.txt').write_text('c1')
-lk.publish('bronze_real', 'event_date=2019-10-01', 'c1', lock=OneWriter())
+lk.publish('silver_events', 'event_date=2019-10-01', 'c1', lock=OneWriter())
 print('UID', os.getuid(), os.getgid())
 """)
     assert r.returncode == 0, r.stderr
@@ -126,8 +126,8 @@ def test_lock_released_on_body_exception_and_sql_error(pg_conninfo):
 def test_unlock_failure_closes_connection(pg_conninfo):
     """M1: unlock 이 실패하면(이미 다른 경로로 풀린 잠금) 연결을 닫아 잠금 잔존을 막는다."""
     psycopg = pytest.importorskip("psycopg")
-    c = psycopg.connect(pg_conninfo, autocommit=True)
-    lock = PartitionLock(c, DS, PART)
+    lock = PartitionLock.connect(pg_conninfo, DS, PART)
+    c = lock.conn
     with pytest.raises(RuntimeError):
         with lock:
             c.execute("SELECT pg_advisory_unlock(%s)", (lock.key,))  # 몰래 풀어 버림
@@ -139,14 +139,14 @@ WRITER = """
 import sys, time
 from lake_io import DatasetPolicy, LocalBackend, PartitionLock, LockBusyError
 lk = LocalBackend(sys.argv[1], policy=DatasetPolicy("real")); conninfo = sys.argv[2]; rid = sys.argv[3]; hold = float(sys.argv[4])
-d = lk.staging_dir('bronze_real', 'event_date=2019-10-01', rid)
+d = lk.staging_dir('silver_events', 'event_date=2019-10-01', rid)
 (d / 'p.txt').write_text(rid)
 try:
-    with PartitionLock.connect(conninfo, 'bronze_real', 'event_date=2019-10-01') as lock:
+    with PartitionLock.connect(conninfo, 'silver_events', 'event_date=2019-10-01') as lock:
         print('locked', flush=True)
         time.sleep(hold)
-        lk.publish('bronze_real', 'event_date=2019-10-01', rid, lock=lock)
-        lk.cleanup('bronze_real', 'event_date=2019-10-01', lock=lock, retention_s=0)
+        lk.publish('silver_events', 'event_date=2019-10-01', rid, lock=lock)
+        lk.cleanup('silver_events', 'event_date=2019-10-01', lock=lock, retention_s=0)
     print('published', flush=True)
 except LockBusyError:
     print('busy', flush=True)

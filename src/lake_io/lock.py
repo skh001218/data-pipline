@@ -5,7 +5,7 @@
   일반 트랜잭션 연결에서 SQL 오류가 나면 연결이 aborted 상태가 되어 unlock 이 실패하고
   세션 잠금이 남기 때문이다. 업무 SQL 은 다른 연결에서 실행한다.
 - 가장 쉬운 사용법은 PartitionLock.connect(conninfo, dataset, partition): 전용 연결을 열고 닫는다.
-- 해제(unlock)가 실패하면 연결을 닫아 서버가 잠금을 풀게 한다. 본문에서 난 원래 예외는 그대로 전파한다.
+- 해제(unlock)가 실패하면 소유한 전용 연결을 닫는다. 외부 연결의 수명은 호출자가 관리한다.
 - 프로세스가 죽거나 연결이 끊기면 서버가 세션 잠금을 해제한다.
 - 이 클래스는 호출자의 업무 트랜잭션을 rollback 하지 않는다.
 - 잠금 연결은 업무 코드에서 닫지 않는다. assert_held() 는 서버의 pg_locks 로 실제 보유를 확인하고,
@@ -40,21 +40,43 @@ class PartitionLock:
         self.key = lock_key(dataset, partition)
         self.held = False
         self._owns_conn = _owns_conn
+        self.cleanup_errors: list[BaseException] = []
 
     @classmethod
     def connect(cls, conninfo: str, dataset: str, partition: str) -> "PartitionLock":
         import psycopg
-        return cls(psycopg.connect(conninfo, autocommit=True), dataset, partition, _owns_conn=True)
+
+        conn = psycopg.connect(conninfo, autocommit=True)
+        try:
+            return cls(conn, dataset, partition, _owns_conn=True)
+        except BaseException as error:
+            try:
+                conn.close()
+            except BaseException as cleanup_error:
+                error.add_note(f"잠금 연결 닫기 실패: {cleanup_error!r}")
+            raise
+
+    def _close_owned(self) -> None:
+        if self._owns_conn and not self.conn.closed:
+            try:
+                self.conn.close()
+            except BaseException as error:
+                self.cleanup_errors.append(error)
 
     def __enter__(self):
-        with self.conn.cursor() as cur:
-            cur.execute("SELECT pg_try_advisory_lock(%s)", (self.key,))
-            ok = cur.fetchone()[0]
-        if not ok:
-            if self._owns_conn:
-                self.conn.close()
-            raise LockBusyError(f"다른 작성자가 잠금 보유 중 (key={self.key})")
-        self.held = True
+        if self.held:
+            raise RuntimeError("이미 진입한 잠금 객체")
+        self.cleanup_errors.clear()
+        try:
+            with self.conn.cursor() as cur:
+                cur.execute("SELECT pg_try_advisory_lock(%s)", (self.key,))
+                self.held = bool(cur.fetchone()[0])
+            if not self.held:
+                raise LockBusyError(f"다른 작성자가 잠금 보유 중 (key={self.key})")
+        except BaseException as error:
+            # 진입 실패 객체는 context manager가 자동으로 해제하지 않는다.
+            self.__exit__(type(error), error, error.__traceback__)
+            raise
         return self
 
     def assert_held(self) -> None:
@@ -80,14 +102,17 @@ class PartitionLock:
                 with self.conn.cursor() as cur:
                     cur.execute("SELECT pg_advisory_unlock(%s)", (self.key,))
                     if not cur.fetchone()[0]:
-                        raise RuntimeError("잠금 해제 실패: 보유하지 않은 잠금")
-        except Exception:
-            # 해제 실패: 연결을 닫으면 서버가 세션 잠금을 해제한다.
-            self.conn.close()
-            if exc_type is None:
-                raise
+                        raise RuntimeError(f"잠금 해제 실패: 서버 보유 없음 (key={self.key})")
+        except BaseException as error:
+            self.cleanup_errors.append(error)
         finally:
             self.held = False
-            if self._owns_conn and not self.conn.closed:
-                self.conn.close()
-        return False  # 본문 예외는 그대로 전파
+            self._close_owned()
+        if self.cleanup_errors:
+            primary = self.cleanup_errors[0] if exc is None else exc
+            for error in self.cleanup_errors:
+                if error is not primary:
+                    primary.add_note(f"잠금 정리 실패 (key={self.key}): {error!r}")
+            if exc is None:
+                raise primary
+        return False

@@ -16,7 +16,7 @@ from lake_io import DatasetPolicy, LocalBackend
 from lake_io.raw_reader import RawIntegrityError, open_raw_container
 
 
-DATASET = "bronze_real"
+DATASET = "silver_events"
 PARTITION = "event_date=2020-01-01"
 PREVIOUS = "previous"
 CANDIDATE = "candidate"

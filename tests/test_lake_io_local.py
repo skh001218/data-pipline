@@ -16,7 +16,7 @@ from lake_io import DatasetPolicy, LocalBackend, LockRequiredError, ManifestErro
 
 ROOT = Path(__file__).resolve().parents[1]
 ENV = {**os.environ, "PYTHONPATH": f"{ROOT / 'src'}{os.pathsep}{ROOT / 'tests'}"}
-DS, PART = "bronze_real", "event_date=2019-10-01"
+DS, PART = "silver_events", "event_date=2019-10-01"
 
 
 def write_version(lk: LocalBackend, run_id: str, n_files: int = 3, ds=DS, part=PART):
@@ -93,7 +93,7 @@ PARTIAL_WRITER = """
 import sys, time
 from lake_io import DatasetPolicy, LocalBackend
 lk = LocalBackend(sys.argv[1], policy=DatasetPolicy("real"))
-d = lk.staging_dir('bronze_real', 'event_date=2019-10-01', 'r2')
+d = lk.staging_dir('silver_events', 'event_date=2019-10-01', 'r2')
 (d / 'part-0.txt').write_text('r2\\n' * 1000)
 f = open(d / 'part-1.txt', 'w')
 f.write('r2\\n' * 500)          # 두 번째 파일을 절반만 쓴 상태
@@ -107,14 +107,14 @@ import sys, time
 from lake_io import DatasetPolicy, LocalBackend
 from _locks import HeldLock
 lk = LocalBackend(sys.argv[1], policy=DatasetPolicy("real"))
-d = lk.staging_dir('bronze_real', 'event_date=2019-10-01', 'r2')
+d = lk.staging_dir('silver_events', 'event_date=2019-10-01', 'r2')
 for i in range(3):
     (d / f'part-{i}.txt').write_text('r2\\n' * 1000)
 def ready():
     print('before_pointer_replace', flush=True)
     time.sleep(120)
-with HeldLock('bronze_real', 'event_date=2019-10-01') as lock:
-    lk.publish('bronze_real', 'event_date=2019-10-01', 'r2', lock=lock, _hooks={'before_pointer_replace': ready})
+with HeldLock('silver_events', 'event_date=2019-10-01') as lock:
+    lk.publish('silver_events', 'event_date=2019-10-01', 'r2', lock=lock, _hooks={'before_pointer_replace': ready})
 """
 
 
@@ -155,13 +155,13 @@ from _locks import HeldLock
 lk = LocalBackend(sys.argv[1], policy=DatasetPolicy("real")); n = int(sys.argv[2]); do_cleanup = sys.argv[3] == '1'
 for k in range(1, n + 1):
     rid = f'r{k}'
-    d = lk.staging_dir('bronze_real', 'event_date=2019-10-01', rid)
+    d = lk.staging_dir('silver_events', 'event_date=2019-10-01', rid)
     for i in range(5):
         (d / f'part-{i}.txt').write_text(rid + '\\n' * 2000)
-    with HeldLock('bronze_real', 'event_date=2019-10-01') as lock:
-        lk.publish('bronze_real', 'event_date=2019-10-01', rid, lock=lock)
+    with HeldLock('silver_events', 'event_date=2019-10-01') as lock:
+        lk.publish('silver_events', 'event_date=2019-10-01', rid, lock=lock)
         if do_cleanup:
-            lk.cleanup('bronze_real', 'event_date=2019-10-01', lock=lock, retention_s=0)
+            lk.cleanup('silver_events', 'event_date=2019-10-01', lock=lock, retention_s=0)
     if do_cleanup and k % 5 == 0:
         # 연속 게시 묶음 사이에 독자가 pin을 완료할 기회를 준다.
         time.sleep(0.04)
