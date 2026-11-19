@@ -121,8 +121,15 @@ def staging_spill_directory(backend: LocalBackend, run_id: str, name: str) -> It
     """기존 run staging에 고유한 임시 디렉터리를 만들고 사용 후 정리한다."""
     validate_staging_name(name)
     root = _run_path(backend, run_id)
-    if not stat.S_ISDIR(root.lstat().st_mode):
+    data_device = backend._data_path(backend.data).lstat().st_dev
+    metadata = root.lstat()
+    if not stat.S_ISDIR(metadata.st_mode):
         raise PathEscapeError("run staging 경로가 일반 디렉터리가 아닙니다")
-    # 열거 대상 데이터셋과 분리하고 호출자가 지정한 이름을 접두사로 사용한다.
+    if metadata.st_dev != data_device:
+        raise PathEscapeError("run staging이 data와 다른 파일시스템입니다")
+    # v14는 spill도 data 파일시스템에 한정한다. 임시 경로를 만든 뒤에도 재확인한다.
     with TemporaryDirectory(prefix=f"{name}-", dir=root) as directory:
-        yield backend._data_path(Path(directory))
+        spill = backend._data_path(Path(directory))
+        if spill.lstat().st_dev != data_device:
+            raise PathEscapeError("spill이 data와 다른 파일시스템입니다")
+        yield spill
