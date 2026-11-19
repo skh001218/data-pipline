@@ -8,11 +8,11 @@ from pathlib import Path
 import pytest
 
 from conftest import compose_run
-from lake_io import LocalBackend, LockBusyError, LockLostError, LockRequiredError, PartitionLock
+from lake_io import DatasetPolicy, LocalBackend, LockBusyError, LockLostError, LockRequiredError, PartitionLock
 
 pytestmark = pytest.mark.docker
 ROOT = Path(__file__).resolve().parents[1]
-DS, PART = "events", "event_date=2019-10-01"
+DS, PART = "bronze_real", "event_date=2019-10-01"
 
 
 def test_worker_cannot_write_raw_but_writes_data_as_host_user(lake, dotenv):
@@ -22,14 +22,14 @@ try:
     open('/lake/raw/evil.csv', 'w').write('x'); print('RAW_WRITE_OK')
 except OSError as e:
     print('RAW_DENIED', e.errno)
-from lake_io import LocalBackend, lock_key
+from lake_io import DatasetPolicy, LocalBackend, lock_key
 class OneWriter:  # 컨테이너 권한 시험이라 DB 잠금 대신 단일 작성자 표시만 사용
-    held = True; key = lock_key('events', 'event_date=2019-10-01')
+    held = True; key = lock_key('bronze_real', 'event_date=2019-10-01')
     def assert_held(self): pass
-lk = LocalBackend('/lake')
-d = lk.staging_dir('events', 'event_date=2019-10-01', 'c1')
+lk = LocalBackend('/lake', policy=DatasetPolicy("real"))
+d = lk.staging_dir('bronze_real', 'event_date=2019-10-01', 'c1')
 (d / 'p.txt').write_text('c1')
-lk.publish('events', 'event_date=2019-10-01', 'c1', lock=OneWriter())
+lk.publish('bronze_real', 'event_date=2019-10-01', 'c1', lock=OneWriter())
 print('UID', os.getuid(), os.getgid())
 """)
     assert r.returncode == 0, r.stderr
@@ -45,8 +45,8 @@ print('UID', os.getuid(), os.getgid())
 def test_collector_writes_raw_only_and_refuses_overwrite(lake, dotenv):
     r = compose_run("collector", lake, """
 import pathlib, tempfile
-from lake_io import LocalBackend, RawExistsError
-lk = LocalBackend('/lake')
+from lake_io import DatasetPolicy, LocalBackend, RawExistsError
+lk = LocalBackend('/lake', policy=DatasetPolicy("real"))
 src = pathlib.Path(tempfile.mkdtemp()) / 's.csv'; src.write_text('v1')
 lk.ingest_raw(src, '2019-Oct.csv'); print('INGEST_OK')
 src.write_text('v2')
@@ -137,16 +137,16 @@ def test_unlock_failure_closes_connection(pg_conninfo):
 
 WRITER = """
 import sys, time
-from lake_io import LocalBackend, PartitionLock, LockBusyError
-lk = LocalBackend(sys.argv[1]); conninfo = sys.argv[2]; rid = sys.argv[3]; hold = float(sys.argv[4])
-d = lk.staging_dir('events', 'event_date=2019-10-01', rid)
+from lake_io import DatasetPolicy, LocalBackend, PartitionLock, LockBusyError
+lk = LocalBackend(sys.argv[1], policy=DatasetPolicy("real")); conninfo = sys.argv[2]; rid = sys.argv[3]; hold = float(sys.argv[4])
+d = lk.staging_dir('bronze_real', 'event_date=2019-10-01', rid)
 (d / 'p.txt').write_text(rid)
 try:
-    with PartitionLock.connect(conninfo, 'events', 'event_date=2019-10-01') as lock:
+    with PartitionLock.connect(conninfo, 'bronze_real', 'event_date=2019-10-01') as lock:
         print('locked', flush=True)
         time.sleep(hold)
-        lk.publish('events', 'event_date=2019-10-01', rid, lock=lock)
-        lk.cleanup('events', 'event_date=2019-10-01', lock=lock, retention_s=0)
+        lk.publish('bronze_real', 'event_date=2019-10-01', rid, lock=lock)
+        lk.cleanup('bronze_real', 'event_date=2019-10-01', lock=lock, retention_s=0)
     print('published', flush=True)
 except LockBusyError:
     print('busy', flush=True)
@@ -164,7 +164,7 @@ def test_real_lock_serializes_publishers_across_processes(lake, pg_conninfo):
     assert b.stdout.strip() == "busy", b.stderr
     assert a.stdout.readline().strip() == "published"
     a.wait(timeout=30)
-    assert LocalBackend(lake).manifest(DS, PART).version == "ra"
+    assert LocalBackend(lake, policy=DatasetPolicy("real")).manifest(DS, PART).version == "ra"
 
 
 def _stage(lk, rid):
@@ -174,7 +174,7 @@ def _stage(lk, rid):
 def test_closed_lock_connection_rejected_for_publish_and_cleanup(lake, pg_conninfo):
     """M1-R2 회귀: 잠금 연결이 닫히고 다른 연결이 잠금을 잡은 뒤, 예전 잠금 객체로는 게시·정리할 수 없다."""
     psycopg = pytest.importorskip("psycopg")
-    lk = LocalBackend(lake)
+    lk = LocalBackend(lake, policy=DatasetPolicy("real"))
     _stage(lk, "r1")
     with PartitionLock.connect(pg_conninfo, DS, PART) as lock:
         lk.publish(DS, PART, "r1", lock=lock)
@@ -199,7 +199,7 @@ def test_closed_lock_connection_rejected_for_publish_and_cleanup(lake, pg_connin
 def test_lock_lost_just_before_pointer_replace_keeps_pointer(lake, pg_conninfo):
     """게시 도중(포인터 교체 직전) 잠금 연결이 끊기면 포인터를 바꾸지 않는다."""
     psycopg = pytest.importorskip("psycopg")
-    lk = LocalBackend(lake)
+    lk = LocalBackend(lake, policy=DatasetPolicy("real"))
     _stage(lk, "r1")
     with PartitionLock.connect(pg_conninfo, DS, PART) as lock:
         lk.publish(DS, PART, "r1", lock=lock)
@@ -218,7 +218,7 @@ def test_lock_object_without_server_check_rejected(lake):
     class Fake:
         held = True
         key = __import__("lake_io").lock_key(DS, PART)
-    lk = LocalBackend(lake)
+    lk = LocalBackend(lake, policy=DatasetPolicy("real"))
     _stage(lk, "r1")
     with pytest.raises(LockRequiredError):
         lk.publish(DS, PART, "r1", lock=Fake())

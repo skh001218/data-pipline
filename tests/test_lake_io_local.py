@@ -12,11 +12,11 @@ from pathlib import Path
 import pytest
 
 from _locks import HeldLock
-from lake_io import LocalBackend, LockRequiredError, ManifestError, PathEscapeError, RawExistsError
+from lake_io import DatasetPolicy, LocalBackend, LockRequiredError, ManifestError, PathEscapeError, RawExistsError
 
 ROOT = Path(__file__).resolve().parents[1]
 ENV = {**os.environ, "PYTHONPATH": f"{ROOT / 'src'}{os.pathsep}{ROOT / 'tests'}"}
-DS, PART = "events", "event_date=2019-10-01"
+DS, PART = "bronze_real", "event_date=2019-10-01"
 
 
 def write_version(lk: LocalBackend, run_id: str, n_files: int = 3, ds=DS, part=PART):
@@ -32,7 +32,7 @@ def ptr_path(lake: Path) -> Path:
 
 
 def test_raw_overwrite_refused(lake, tmp_path):
-    lk = LocalBackend(lake)
+    lk = LocalBackend(lake, policy=DatasetPolicy("real"))
     a = tmp_path / "a.csv"; a.write_text("v1")
     b = tmp_path / "b.csv"; b.write_text("v2-different")
     lk.ingest_raw(a, "2019-Oct.csv")
@@ -43,7 +43,7 @@ def test_raw_overwrite_refused(lake, tmp_path):
 
 
 def test_path_escape_rejected(lake):
-    lk = LocalBackend(lake)
+    lk = LocalBackend(lake, policy=DatasetPolicy("real"))
     for bad in ["../x", "a/b", "..", ".hidden", ""]:
         with pytest.raises(PathEscapeError):
             lk.staging_dir(DS, bad, "r1")
@@ -60,7 +60,7 @@ def test_path_escape_rejected(lake):
 @pytest.mark.parametrize("kind", ["file", "dir"])
 def test_staging_symlink_rejected_and_pointer_kept(lake, kind):
     """M2: staging 안의 심볼릭 링크는 게시 전에 거부하고, 이전 포인터를 유지한다."""
-    lk = LocalBackend(lake)
+    lk = LocalBackend(lake, policy=DatasetPolicy("real"))
     write_version(lk, "r1")
     before = ptr_path(lake).read_bytes()
     outside = lake.parent / "secret"; outside.mkdir()
@@ -78,7 +78,7 @@ def test_staging_symlink_rejected_and_pointer_kept(lake, kind):
 
 
 def test_publish_and_cleanup_require_matching_lock(lake):
-    lk = LocalBackend(lake)
+    lk = LocalBackend(lake, policy=DatasetPolicy("real"))
     (lk.staging_dir(DS, PART, "r1") / "p.txt").write_text("x")
     with pytest.raises(LockRequiredError):
         lk.publish(DS, PART, "r1", lock=None)
@@ -91,9 +91,9 @@ def test_publish_and_cleanup_require_matching_lock(lake):
 
 PARTIAL_WRITER = """
 import sys, time
-from lake_io import LocalBackend
-lk = LocalBackend(sys.argv[1])
-d = lk.staging_dir('events', 'event_date=2019-10-01', 'r2')
+from lake_io import DatasetPolicy, LocalBackend
+lk = LocalBackend(sys.argv[1], policy=DatasetPolicy("real"))
+d = lk.staging_dir('bronze_real', 'event_date=2019-10-01', 'r2')
 (d / 'part-0.txt').write_text('r2\\n' * 1000)
 f = open(d / 'part-1.txt', 'w')
 f.write('r2\\n' * 500)          # 두 번째 파일을 절반만 쓴 상태
@@ -104,17 +104,17 @@ time.sleep(120)
 
 BEFORE_POINTER_WRITER = """
 import sys, time
-from lake_io import LocalBackend
+from lake_io import DatasetPolicy, LocalBackend
 from _locks import HeldLock
-lk = LocalBackend(sys.argv[1])
-d = lk.staging_dir('events', 'event_date=2019-10-01', 'r2')
+lk = LocalBackend(sys.argv[1], policy=DatasetPolicy("real"))
+d = lk.staging_dir('bronze_real', 'event_date=2019-10-01', 'r2')
 for i in range(3):
     (d / f'part-{i}.txt').write_text('r2\\n' * 1000)
 def ready():
     print('before_pointer_replace', flush=True)
     time.sleep(120)
-with HeldLock('events', 'event_date=2019-10-01') as lock:
-    lk.publish('events', 'event_date=2019-10-01', 'r2', lock=lock, _hooks={'before_pointer_replace': ready})
+with HeldLock('bronze_real', 'event_date=2019-10-01') as lock:
+    lk.publish('bronze_real', 'event_date=2019-10-01', 'r2', lock=lock, _hooks={'before_pointer_replace': ready})
 """
 
 
@@ -124,7 +124,7 @@ with HeldLock('events', 'event_date=2019-10-01') as lock:
 ], ids=["kill-mid-file-in-staging", "kill-after-version-move-before-pointer-replace"])
 def test_kill_mid_write_keeps_pointer(lake, script, signal_line):
     """M3: 실제 중단 지점에 도달했다는 신호를 받은 뒤 SIGKILL 한다."""
-    lk = LocalBackend(lake)
+    lk = LocalBackend(lake, policy=DatasetPolicy("real"))
     write_version(lk, "r1")
     before = ptr_path(lake).read_bytes()
     p = subprocess.Popen([sys.executable, "-c", script, str(lake)], env=ENV, stdout=subprocess.PIPE, text=True)
@@ -149,19 +149,22 @@ def test_kill_mid_write_keeps_pointer(lake, script, signal_line):
 
 
 CONTINUOUS_PUBLISHER = """
-import sys
-from lake_io import LocalBackend
+import sys, time
+from lake_io import DatasetPolicy, LocalBackend
 from _locks import HeldLock
-lk = LocalBackend(sys.argv[1]); n = int(sys.argv[2]); do_cleanup = sys.argv[3] == '1'
+lk = LocalBackend(sys.argv[1], policy=DatasetPolicy("real")); n = int(sys.argv[2]); do_cleanup = sys.argv[3] == '1'
 for k in range(1, n + 1):
     rid = f'r{k}'
-    d = lk.staging_dir('events', 'event_date=2019-10-01', rid)
+    d = lk.staging_dir('bronze_real', 'event_date=2019-10-01', rid)
     for i in range(5):
         (d / f'part-{i}.txt').write_text(rid + '\\n' * 2000)
-    with HeldLock('events', 'event_date=2019-10-01') as lock:
-        lk.publish('events', 'event_date=2019-10-01', rid, lock=lock)
+    with HeldLock('bronze_real', 'event_date=2019-10-01') as lock:
+        lk.publish('bronze_real', 'event_date=2019-10-01', rid, lock=lock)
         if do_cleanup:
-            lk.cleanup('events', 'event_date=2019-10-01', lock=lock, retention_s=0)
+            lk.cleanup('bronze_real', 'event_date=2019-10-01', lock=lock, retention_s=0)
+    if do_cleanup and k % 5 == 0:
+        # 연속 게시 묶음 사이에 독자가 pin을 완료할 기회를 준다.
+        time.sleep(0.04)
 """
 
 
@@ -170,7 +173,7 @@ def _run_readers(lake: Path, n_threads: int, body):
     errors, seen, reads = [], set(), [0]
 
     def loop(tid):
-        lk = LocalBackend(lake)
+        lk = LocalBackend(lake, policy=DatasetPolicy("real"))
         while not stop.is_set():
             try:
                 body(lk, f"reader-{tid}", seen)
@@ -185,7 +188,7 @@ def _run_readers(lake: Path, n_threads: int, body):
 
 
 def test_concurrent_reads_see_one_version(lake):
-    lk = LocalBackend(lake)
+    lk = LocalBackend(lake, policy=DatasetPolicy("real"))
     write_version(lk, "r0", n_files=5)
 
     def body(lk, run, seen):
@@ -204,7 +207,7 @@ def test_concurrent_reads_see_one_version(lake):
 
 
 def test_cleanup_protects_current_previous_and_pinned(lake):
-    lk = LocalBackend(lake)
+    lk = LocalBackend(lake, policy=DatasetPolicy("real"))
     for r in ["r1", "r2", "r3", "r4"]:
         write_version(lk, r)
         time.sleep(0.01)
@@ -226,7 +229,7 @@ def test_cleanup_protects_current_previous_and_pinned(lake):
 
 def test_concurrent_pins_from_same_run_are_all_kept(lake):
     """H1 회귀: 같은 run 이 여러 파티션을 동시에 pin 해도 등록이 사라지지 않는다."""
-    lk = LocalBackend(lake)
+    lk = LocalBackend(lake, policy=DatasetPolicy("real"))
     parts = [f"event_date=2019-10-{d:02d}" for d in range(1, 25)]
     for p in parts:
         write_version(lk, "v1", ds=DS, part=p)
@@ -236,7 +239,7 @@ def test_concurrent_pins_from_same_run_are_all_kept(lake):
     def pin(p):
         try:
             barrier.wait()
-            LocalBackend(lake).pin_read("run-x", DS, p)
+            LocalBackend(lake, policy=DatasetPolicy("real")).pin_read("run-x", DS, p)
         except Exception as e:  # noqa: BLE001
             errs.append(repr(e))
 
@@ -250,7 +253,7 @@ def test_concurrent_pins_from_same_run_are_all_kept(lake):
 
 def test_nested_and_parallel_reads_of_same_version_keep_protection(lake):
     """H1-R2 회귀: 같은 run·파티션·버전을 중첩/병렬로 읽을 때, 먼저 끝난 읽기가 나머지 읽기의 보호를 지우지 않는다."""
-    lk = LocalBackend(lake)
+    lk = LocalBackend(lake, policy=DatasetPolicy("real"))
     write_version(lk, "r1")
     with lk.reading("run-x", DS, PART) as (outer_m, outer_files):
         with lk.reading("run-x", DS, PART) as (inner_m, _):
@@ -273,7 +276,7 @@ def test_nested_and_parallel_reads_of_same_version_keep_protection(lake):
 
     def reader(i):
         try:
-            with LocalBackend(lake).reading("run-y", DS, PART) as (m, files):
+            with LocalBackend(lake, policy=DatasetPolicy("real")).reading("run-y", DS, PART) as (m, files):
                 barrier.wait()
                 if i % 2:
                     hold.wait(10)
@@ -299,11 +302,22 @@ def test_nested_and_parallel_reads_of_same_version_keep_protection(lake):
 def test_reads_survive_concurrent_publish_and_cleanup(lake):
     """H1 경쟁 시험: 게시+정리(보존 0초)가 계속 도는 동안, pin 한 독자는 파일을 끝까지 읽을 수 있어야 한다.
     pin 직전에 지연을 넣어 '포인터 읽기 → pin' 사이 창을 일부러 넓힌다."""
-    lk = LocalBackend(lake)
+    lk = LocalBackend(lake, policy=DatasetPolicy("real"))
     write_version(lk, "r0", n_files=5)
 
+    retried = threading.Event()
+
     def body(lk, run, seen):
-        m, tok = lk.pin_read(run, DS, PART, _between_read_and_pin=lambda: time.sleep(0.003))
+        attempts = 0
+
+        def delay_pin():
+            nonlocal attempts
+            attempts += 1
+            time.sleep(0.003)
+
+        m, tok = lk.pin_read(run, DS, PART, _between_read_and_pin=delay_pin)
+        if attempts > 1:
+            retried.set()
         try:
             time.sleep(0.002)
             files = lk.files_of(m)  # 해시 검증 포함: 파일이 지워졌으면 FileNotFoundError
@@ -321,10 +335,11 @@ def test_reads_survive_concurrent_publish_and_cleanup(lake):
     assert len(tombs) >= 100        # 정리가 실제로 많이 일어났는지
     assert len(seen) >= 10, sorted(seen)
     assert reads[0] >= 100
+    assert retried.is_set()  # 포인터 교체와 pin이 실제로 경쟁했는지
 
 
 def test_publish_refuses_reused_version_names_and_empty(lake):
-    lk = LocalBackend(lake)
+    lk = LocalBackend(lake, policy=DatasetPolicy("real"))
     write_version(lk, "r1")
     with pytest.raises(ManifestError), HeldLock(DS, "event_date=2019-10-02") as lock:
         lk.publish(DS, "event_date=2019-10-02", "r9", lock=lock)  # 빈 staging
