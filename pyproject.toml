@@ -1,0 +1,23 @@
+[project]
+name = "ecommerce-log-data-platform"
+version = "0.0.1"
+description = "REES46 e-commerce log data engineering & analysis learning project"
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    "psycopg[binary]>=3.3,<3.4",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2,<10",
+]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+markers = [
+    "docker: requires Docker and the stage0 compose stack",
+]

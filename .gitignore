@@ -7,3 +7,9 @@ lake/
 *.parquet
 *.csv
 *.csv.gz
+
+# local lake & env
+lake/
+.env
+!.env.example
+.pytest_cache/

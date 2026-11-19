@@ -1,0 +1,50 @@
+# 0단계 smoke test 스택: PostgreSQL + 저장소 계약 시험용 컨테이너
+name: elp-stage0
+
+x-runner: &runner
+  image: python:3.13.13-slim
+  user: "${HOST_UID:?}:${HOST_GID:?}"
+  working_dir: /app
+  entrypoint: ["sh", "-c", "umask 022 && exec \"$$@\"", "--"]
+  environment:
+    PYTHONPATH: /app/src
+    PYTHONDONTWRITEBYTECODE: "1"
+    LAKE_ROOT: /lake
+
+services:
+  postgres:
+    image: postgres:18.7
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?}
+      POSTGRES_DB: ${POSTGRES_DB:?}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-55432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  # 수집기: raw만 쓰기 가능
+  collector:
+    <<: *runner
+    profiles: ["tools"]
+    volumes:
+      - ./src:/app/src:ro
+      - ${LAKE_ROOT:?}/raw:/lake/raw:rw
+      - ${LAKE_ROOT:?}/data:/lake/data:ro
+
+  # 그 밖의 작업 컨테이너: raw 읽기 전용, data 쓰기 가능
+  worker:
+    <<: *runner
+    profiles: ["tools"]
+    volumes:
+      - ./src:/app/src:ro
+      - ${LAKE_ROOT:?}/raw:/lake/raw:ro
+      - ${LAKE_ROOT:?}/data:/lake/data:rw
+
+volumes:
+  pgdata:

@@ -2,7 +2,7 @@
 
 공개 이커머스 행동 로그(REES46, 2019-10 ~ 2020-04, 약 2억 8,500만 이벤트)로
 데이터 엔지니어링과 데이터 분석 역량을 쌓기 위한 학습·포트폴리오 프로젝트의 **기획 저장소**입니다.
-아직 구현·설치·데이터 다운로드는 하지 않았습니다.
+현재 **0단계(준비)** 를 마쳤고, 데이터 다운로드와 1단계 구현은 아직 하지 않았습니다.
 
 ## 학습 목표와 흐름
 수집 → 원본 보존 → 날짜 분할 → 정제 → 데이터마트(스타 스키마) → 분석·인사이트
@@ -32,6 +32,16 @@ python3 mutation_check_v6.py         # 의도적 결함 변형 탐지율
 python3 generation_isolation_check.py  # 재생 세대 분리 검산
 ```
 `sim/history/`는 이전 버전 검산 코드입니다.
+
+## 0단계(준비) 실행 방법
+```bash
+cp .env.example .env              # 비밀번호 등 값 채우기 (git 제외)
+uv sync                           # Python 3.13 가상환경
+docker compose up -d --wait postgres
+uv run pytest -v                  # smoke test + 저장소 계약 시험
+bash scripts/install-git-hooks.sh # 커밋 전 비밀값 검사
+```
+결과: [`docs/stage0/report.md`](docs/stage0/report.md), 버전 후보: [`docs/stage0/versions.md`](docs/stage0/versions.md)
 
 ## 데이터 출처
 eCommerce behavior data from multi category store — REES46 Marketing Platform (Kaggle).
