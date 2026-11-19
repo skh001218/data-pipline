@@ -9,7 +9,7 @@ from lake_io import LocalBackend, ManifestError, PathEscapeError
 from lake_io.policy import DatasetPolicy, fault_dataset
 
 
-REAL = "bronze_real"
+REAL = "silver_events"
 FAULT = fault_dataset("a" * 64, "bronze")
 PART = "event_date=2019-10-01"
 

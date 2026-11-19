@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -38,13 +39,18 @@ import time
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Callable, Iterator
 
 from .lock import lock_key
 from .policy import DatasetPolicy, validate_dataset_name
 
+_HEX_SHA = re.compile(r"[0-9a-f]{64}")
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.=-]*$")
+
+
+BRONZE_SPLIT_LOCK = ("bronze_split", "global")
+_BRONZE_DATASETS = frozenset({"bronze_real", "quarantine_bronze_split"})
 
 
 class RawExistsError(FileExistsError):
@@ -68,7 +74,60 @@ class LockLostError(LockRequiredError):
 
 
 def _open_nofollow(path: Path):
-    return os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb")
+    stream = os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb")
+    try:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise PathEscapeError(f"일반 파일이 아님: {path}")
+    except BaseException:
+        stream.close()
+        raise
+    return stream
+
+
+def _read_metadata(path: Path):
+    """메타데이터 누락과 손상을 구분하고 일반 파일만 연다."""
+    def unique_fields(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ManifestError("메타데이터 키가 중복됨")
+        return fields
+
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ManifestError("일반 메타데이터 파일이 아님")
+        try:
+            value = json.load(stream, object_pairs_hook=unique_fields)
+        except ValueError as error:
+            raise ManifestError("메타데이터 JSON 형식 오류") from error
+    if type(value) is not dict:
+        raise ManifestError("메타데이터는 JSON 객체여야 함")
+    return value
+
+
+def _validate_file_entries(entries: list[dict]) -> None:
+    if type(entries) is not list or not entries:
+        raise ManifestError("메타데이터에 파일 목록이 필요함")
+    paths = set()
+    for entry in entries:
+        if type(entry) is not dict or entry.keys() != {"path", "bytes", "sha256"}:
+            raise ManifestError("파일 메타데이터 필드가 잘못됨")
+        name = entry["path"]
+        if type(name) is not str or not name or "\0" in name:
+            raise ManifestError("파일 경로 형식이 잘못됨")
+        path = PurePosixPath(name)
+        if (not path.parts or path.is_absolute() or ".." in path.parts
+                or path.as_posix() != name or path in paths):
+            raise ManifestError(f"정규 상대 경로가 아니거나 중복됨: {name!r}")
+        if (type(entry["bytes"]) is not int or entry["bytes"] < 0
+                or type(entry["sha256"]) is not str or not _HEX_SHA.fullmatch(entry["sha256"])):
+            raise ManifestError("파일 크기 또는 해시 형식이 잘못됨")
+        paths.add(path)
+    if any(parent in paths for path in paths for parent in path.parents):
+        raise ManifestError("파일 경로가 다른 파일의 상위 경로로 쓰임")
 
 
 def _sha256(path: Path) -> str:
@@ -89,7 +148,7 @@ def _fsync_dir(path: Path) -> None:
 
 def _check_name(*parts: str) -> None:
     for p in parts:
-        if not isinstance(p, str) or not _NAME.match(p) or p in (".", ".."):
+        if not isinstance(p, str) or not _NAME.fullmatch(p) or p in (".", ".."):
             raise PathEscapeError(f"허용되지 않는 이름: {p!r}")
 
 
@@ -100,6 +159,8 @@ class Manifest:
     version: str
     files: list[dict]
     published_at: float
+    source_file_id: str | None = None
+    row_count: int | None = None
 
 
 class LocalBackend:
@@ -236,8 +297,22 @@ class LocalBackend:
 
     def publish(self, dataset: str, partition: str, run_id: str, *, lock,
                 _hooks: dict[str, Callable[[], None]] | None = None) -> Manifest:
-        """검증된 staging을 버전 디렉터리로 옮기고 포인터를 원자적으로 교체한다."""
+        """일반 데이터셋의 staging을 버전과 원자 포인터로 게시한다."""
         self.policy.validate_write("publish", dataset)
+        if dataset in _BRONZE_DATASETS:
+            raise LockRequiredError("bronze 게시에는 publish_bronze_run이 필요함")
+        return self._publish(dataset, partition, run_id, lock=lock, _hooks=_hooks)
+
+    def _publish(self, dataset: str, partition: str, run_id: str, *, lock,
+                 _hooks: dict[str, Callable[[], None]] | None = None,
+                 global_lock=None, source_file_id: str | None = None,
+                 row_count: int | None = None) -> Manifest:
+        self.policy.validate_write("publish", dataset)
+        bronze = dataset in _BRONZE_DATASETS
+        if bronze:
+            self._require_lock(global_lock, *BRONZE_SPLIT_LOCK)
+            if source_file_id is None or row_count is None:
+                raise ManifestError("bronze 게시에는 원본 식별자와 행 수가 필요함")
         self._require_lock(lock, dataset, partition)
         hooks = _hooks or {}
         _check_name(dataset, partition, run_id)
@@ -257,40 +332,63 @@ class LocalBackend:
             with _open_nofollow(p) as f:
                 os.fsync(f.fileno())
             entries.append({"path": str(p.relative_to(stage)), "bytes": os.lstat(p).st_size, "sha256": _sha256(p)})
+        if bronze:
+            self._require_lock(global_lock, *BRONZE_SPLIT_LOCK)
+            self._require_lock(lock, dataset, partition)
         os.rename(stage, vdir)
         _fsync_dir(vdir.parent)
         m = {"dataset": dataset, "partition": partition, "version": run_id,
              "files": entries, "published_at": time.time()}
+        if bronze:
+            m.update(source_file_id=source_file_id, row_count=row_count)
         ptr.parent.mkdir(parents=True, exist_ok=True)
         tmp = ptr.with_name(f".{ptr.name}.{uuid.uuid4().hex}.tmp")
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(m, f)
-            f.flush()
-            os.fsync(f.fileno())
-        if "before_pointer_replace" in hooks:  # 시험용: 버전 이동·임시 포인터 작성 완료 지점
-            hooks["before_pointer_replace"]()
         try:
-            self._require_lock(lock, dataset, partition)  # 포인터 교체 직전 재확인
-        except Exception:
-            tmp.unlink(missing_ok=True)
+            with tmp.open("x", encoding="utf-8") as f:
+                json.dump(m, f)
+                f.flush()
+                os.fsync(f.fileno())
+            if "before_pointer_replace" in hooks:  # 시험용: 버전 이동 직후
+                hooks["before_pointer_replace"]()
+            if bronze:
+                self._require_lock(global_lock, *BRONZE_SPLIT_LOCK)
+            self._require_lock(lock, dataset, partition)
+            os.replace(tmp, ptr)
+            _fsync_dir(ptr.parent)
+        except BaseException as error:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError as cleanup_error:
+                error.add_note(f"임시 파티션 포인터 정리 실패: {cleanup_error!r}")
             raise
-        os.replace(tmp, ptr)
-        _fsync_dir(ptr.parent)
         return Manifest(**m)
 
     def manifest(self, dataset: str, partition: str) -> Manifest | None:
         _check_name(dataset, partition)
         validate_dataset_name(dataset)
         ptr = self._pointer(dataset, partition)
-        try:
-            with open(ptr, encoding="utf-8") as f:
-                manifest = Manifest(**json.load(f))
-        except FileNotFoundError:
+        raw = _read_metadata(ptr)
+        if raw is None:
             return None
+        try:
+            manifest = Manifest(**raw)
+        except TypeError as error:
+            raise ManifestError("파티션 포인터 필드가 잘못됨") from error
         _check_name(manifest.dataset, manifest.partition, manifest.version)
         validate_dataset_name(manifest.dataset)
         if (manifest.dataset, manifest.partition) != (dataset, partition):
             raise ManifestError("manifest의 데이터셋·파티션이 요청과 일치하지 않음")
+        if type(manifest.published_at) not in (int, float) or not math.isfinite(manifest.published_at):
+            raise ManifestError("파티션 게시 시각이 잘못됨")
+        _validate_file_entries(manifest.files)
+        if dataset in _BRONZE_DATASETS:
+            source, rows = manifest.source_file_id, manifest.row_count
+            # v14 전 일반 포인터는 출처 필드가 없는 기존 형식으로 읽는다.
+            if "source_file_id" in raw or "row_count" in raw:
+                if (type(source) is not str or not _HEX_SHA.fullmatch(source)
+                        or type(rows) is not int or rows < 1
+                        or (dataset == "quarantine_bronze_split" and partition != f"source_file_id={source}")):
+                    raise ManifestError("bronze 파티션 메타데이터가 잘못됨")
         return manifest
 
     def files_of(self, m: Manifest, verify: bool = True) -> list[Path]:
@@ -303,7 +401,7 @@ class LocalBackend:
             if not path.is_relative_to(vdir):
                 raise PathEscapeError(f"버전 디렉터리 밖의 파일: {path}")
             p = self._data_path(path)
-            if verify and _sha256(p) != e["sha256"]:
+            if verify and (p.lstat().st_size != e["bytes"] or _sha256(p) != e["sha256"]):
                 raise ManifestError(f"해시 불일치: {p}")
             out.append(p)
         return out
@@ -319,23 +417,57 @@ class LocalBackend:
         """이 읽기(token)의 pin 만 지운다. 같은 버전을 읽는 다른 읽기의 pin 은 남는다."""
         self._pin_path(run_id, m.dataset, m.partition, m.version, token).unlink(missing_ok=True)
 
+    def _create_pin(self, run_id: str, m: Manifest) -> str:
+        token = uuid.uuid4().hex
+        pin = self._pin_path(run_id, m.dataset, m.partition, m.version, token)
+        pin.parent.mkdir(parents=True, exist_ok=True)
+        os.close(os.open(pin, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644))
+        return token
+
+    def pin_version(self, run_id: str, m: Manifest) -> str:
+        """정확한 버전에 토큰을 만든다. 호출자는 활성 포인터를 재확인해야 한다."""
+        _check_name(run_id, m.dataset, m.partition, m.version)
+        validate_dataset_name(m.dataset)
+        version = self._version_dir(m.dataset, m.partition, m.version)
+        tombstone = self._tombstone(m.dataset, m.partition, m.version)
+        if not version.is_dir() or tombstone.exists():
+            raise FileNotFoundError("지정한 버전을 pin할 수 없음")
+        token = self._create_pin(run_id, m)
+        try:
+            if not version.is_dir() or tombstone.exists():
+                raise FileNotFoundError("pin 중 지정한 버전이 정리됨")
+        except BaseException as error:
+            try:
+                self.unpin(run_id, m, token)
+            except OSError as cleanup_error:
+                error.add_note(f"pin 정리 실패: {cleanup_error!r}")
+            raise
+        return token
+
     def pin_read(self, run_id: str, dataset: str, partition: str, *,
                  _between_read_and_pin: Callable[[], None] | None = None) -> tuple[Manifest, str]:
         """현재 게시본을 이 읽기의 고유 토큰으로 pin 하고 (Manifest, token) 을 돌려준다."""
         _check_name(run_id)
+        validate_dataset_name(dataset)
+        if dataset in _BRONZE_DATASETS:
+            raise ManifestError("bronze 읽기에는 reading_bronze_snapshot이 필요함")
         for _ in range(self.PIN_RETRIES):
             m = self.manifest(dataset, partition)
             if m is None:
                 raise ManifestError("게시본 없음")
             if _between_read_and_pin:
                 _between_read_and_pin()
-            token = uuid.uuid4().hex
-            pin = self._pin_path(run_id, dataset, partition, m.version, token)
-            pin.parent.mkdir(parents=True, exist_ok=True)
-            os.close(os.open(pin, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644))
-            now = self.manifest(dataset, partition)
-            if now is not None and now.version == m.version:
-                return m, token
+            token = self._create_pin(run_id, m)
+            try:
+                now = self.manifest(dataset, partition)
+                if now is not None and now.version == m.version:
+                    return m, token
+            except BaseException as error:
+                try:
+                    self.unpin(run_id, m, token)
+                except OSError as cleanup_error:
+                    error.add_note(f"pin 정리 실패: {cleanup_error!r}")
+                raise
             self.unpin(run_id, m, token)
         raise ManifestError("포인터가 계속 바뀌어 pin 실패")
 
@@ -399,20 +531,28 @@ class LocalBackend:
     # ---- 정리 ----
     def cleanup(self, dataset: str, partition: str, *, lock, retention_s: float = 7 * 86400,
                 now: float | None = None) -> list[str]:
-        """현재 버전, 보존 기간 안의 직전 버전, pin 된 버전은 지우지 않는다.
-        지운 버전은 tombstone 을 먼저 남겨 같은 이름의 재게시를 막는다."""
+        """현재 버전, 활성 bronze 참조, 보존 기간 안의 직전 버전과 pin을 보호한다.
+        지운 버전은 tombstone을 먼저 남겨 같은 이름의 재게시를 막는다."""
         self.policy.validate_write("cleanup", dataset)
         self._require_lock(lock, dataset, partition)
         _check_name(dataset, partition)
         now = time.time() if now is None else now
         base = self._data_path(self.data / dataset / partition)
-        if not base.exists():
-            return []
         m = self.manifest(dataset, partition)            # 잠금 아래이므로 정리 동안 포인터 불변
-        keep = self._pinned_versions(dataset, partition)  # 포인터를 읽은 뒤 pin 을 읽는다
+        keep = set()
+        if dataset in _BRONZE_DATASETS:
+            from .bronze_runs import _active_versions
+
+            keep.update(_active_versions(self, dataset, partition))
+        # 독자의 포인터 재확인과 짝을 이루도록 모든 포인터 뒤에 pin을 읽는다.
+        keep.update(self._pinned_versions(dataset, partition))
         if m:
             keep.add(m.version)
-        versions = sorted((p for p in base.iterdir() if p.is_dir() and not p.is_symlink() and p.name.startswith("v=")),
+        try:
+            entries = list(base.iterdir())
+        except FileNotFoundError:
+            return []
+        versions = sorted((p for p in entries if p.is_dir() and not p.is_symlink() and p.name.startswith("v=")),
                           key=lambda p: p.stat().st_mtime, reverse=True)
         older = [v for v in versions if m is None or v.name != f"v={m.version}"]
         if older and now - older[0].stat().st_mtime <= retention_s:

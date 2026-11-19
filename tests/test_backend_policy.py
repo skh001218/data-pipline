@@ -11,7 +11,7 @@ from lake_io import LocalBackend, LockLostError, LockRequiredError, Manifest, Pa
 from lake_io.policy import DatasetPolicy, fault_dataset
 
 
-REAL = "bronze_real"
+REAL = "silver_events"
 BATCH = "a" * 64
 OTHER_BATCH = "b" * 64
 OWN = fault_dataset(BATCH, "bronze")

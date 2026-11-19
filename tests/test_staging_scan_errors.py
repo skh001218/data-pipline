@@ -10,7 +10,7 @@ from lake_io import DatasetPolicy, LocalBackend
 def test_scan_failure_keeps_pointer_and_candidate_in_staging(lake, monkeypatch):
     # 유효한 잠금 아래에서도 읽지 못한 후보를 게시하지 않고 이전 포인터를 보존한다.
     backend = LocalBackend(lake, policy=DatasetPolicy("real"))
-    dataset, partition = "bronze_real", "event_date=2019-10-01"
+    dataset, partition = "silver_events", "event_date=2019-10-01"
     first = backend.staging_dir(dataset, partition, "old")
     (first / "part").write_bytes(b"previous")
     with HeldLock(dataset, partition) as lock:
