@@ -61,6 +61,8 @@ Python AST 비교로 기존 `measure_staging` 함수의 실행 코드가 HEAD와
 
 날짜·격리 staging writer와 동일 run staging 측정 5파일은 Veri 검토에서 명시적 통과했다. 신규 두 시험과 관련 회귀를 포함한 8개 시험 파일을 독립 실행해 173개가 통과했고 skip은 없었다. 승인된 별도 clone과 AST를 비교해 기존 `measure_staging` 함수의 실행 코드가 같음을 확인했다. 설명 주석·docstring은 한글이며 코드와 일치한다. 위 부모 전체 515개 및 개발 중 `test_raw_intermediate_integration.py` 제외 기록은 작성자 결과이며 이번 독립 실행으로 대체하지 않는다.
 
-최신 원격 main `e8a652740ac1b37379bf529173875355ebfd1b4e`에서 시작한 별도 clone에 승인된 5파일만 복사한 뒤, PyArrow가 설치된 기존 검증 인터프리터로 관련 173개를 다시 실행해 통과했다. 다만 이 원격 기반의 pyproject/lock에는 PyArrow가 아직 없다. 별도 clone에서 `uv sync --frozen --offline`으로 만든 깨끗한 환경은 새 시험 수집 시 `ModuleNotFoundError: No module named 'pyarrow'`로 실패했다. 이 선언은 별도 intermediate 로컬 커밋에만 있어 이번 5파일에 임의 포함하지 않았다. 따라서 기능 통과와 별개로 원격 병합은 선행 의존성 전달 전까지 차단한다.
+최초 원격 main `e8a652740ac1b37379bf529173875355ebfd1b4e`에서 시작한 별도 clone에 승인된 5파일만 복사한 뒤, PyArrow가 설치된 기존 검증 인터프리터로 관련 173개를 다시 실행해 통과했다. 당시 이 원격 기반의 pyproject/lock에는 PyArrow가 없었다. `uv sync --frozen --offline`으로 만든 깨끗한 환경은 새 시험 수집 시 `ModuleNotFoundError: No module named 'pyarrow'`로 실패했다. 의존성은 별도 intermediate 범위라 이번 5파일에 임의 포함하지 않고 Draft PR #2의 병합을 차단했다.
+
+이후 승인된 intermediate·의존성 5파일만 별도 PR #3으로 전달·병합했다. 그 squash main `bc1ad88faf40679c9149240af6cbbd51a6bdead3`를 PR #2의 별도 작업 clone에 일반 merge로 반영했다. 기존 검증 환경이 아닌 비어 있던 새 환경을 `uv sync --frozen --offline`으로 생성해 실제 모듈 경로와 Python 3.13.18 / PyArrow 26.0.1 / DuckDB 2.0.0을 확인했다. 새 환경으로 이 정확한 스냅샷의 전체 515개 시험이 통과했고 skip은 없었다(19.21초). Docker/PostgreSQL·비밀값 검사 회귀를 포함하며 미검토 gate·raw_intermediate 개발 파일은 포함하지 않았다. lock 검사도 성공했다. 이 결과로 기존 설치 차단은 해소됐으며, 의존성 파일은 이미 병합된 기반이므로 PR #2의 변경 집합은 승인된 날짜·격리 출력 5파일만 유지한다.
 
 실원본·대용량 성능·CRC/raw context 종료·전역 ID·publish/activate 연결과 게시로 옮겨진 버전까지 포함한 전체 예산·1단계 전체 게이트는 미검증이다. 공유 작업트리는 reset/stash/checkout하거나 다른 개발 파일을 변경하지 않았다.
