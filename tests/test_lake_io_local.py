@@ -283,7 +283,10 @@ def test_nested_and_parallel_reads_of_same_version_keep_protection(lake):
 
     ts = [threading.Thread(target=reader, args=(i,)) for i in range(20)]
     for t in ts: t.start()
-    time.sleep(0.3)                                             # 짝수 스레드는 이미 끝남
+    for t in ts[0::2]:                                          # 먼저 끝나는 짝수 스레드 종료를 확인
+        t.join(10)
+        assert not t.is_alive()
+    assert all(t.is_alive() for t in ts[1::2])                  # 홀수 스레드는 아직 읽는 중
     write_version(lk, "r4")
     with HeldLock(DS, PART) as lock:
         removed = lk.cleanup(DS, PART, lock=lock, retention_s=0)
