@@ -170,8 +170,12 @@ class LocalBackend:
     @staticmethod
     def _scan_staging(stage: Path) -> list[Path]:
         """staging 안의 모든 항목을 lstat 으로 검사: 심볼릭 링크·특수 파일 거부, 일반 파일 목록 반환."""
+        def fail_scan(error: OSError) -> None:
+            # 탐색하지 못한 디렉터리를 누락해 부분 측정·부분 게시하지 않는다.
+            raise error
+
         files: list[Path] = []
-        for root, dirs, names in os.walk(stage, followlinks=False):
+        for root, dirs, names in os.walk(stage, followlinks=False, onerror=fail_scan):
             for n in dirs:
                 if stat.S_ISLNK(os.lstat(Path(root) / n).st_mode):
                     raise PathEscapeError(f"staging 안의 심볼릭 링크 거부: {Path(root) / n}")
