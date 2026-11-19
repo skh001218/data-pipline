@@ -4,7 +4,7 @@ import shutil
 import stat
 from dataclasses import dataclass
 
-from .local import LocalBackend, PathEscapeError
+from .local import LocalBackend, PathEscapeError, _NAME
 
 
 @dataclass(frozen=True)
@@ -29,3 +29,34 @@ def measure_staging(
         output_bytes += metadata.st_size
 
     return StagingStats(output_bytes=output_bytes, free_bytes=shutil.disk_usage(stage).free)
+
+
+def measure_run_staging(backend: LocalBackend, run_id: str) -> StagingStats:
+    """같은 run의 staging 전체 바이트와 가용량을 변경 없이 실측한다."""
+    if type(run_id) is not str or _NAME.fullmatch(run_id) is None:
+        raise PathEscapeError("허용되지 않는 run staging 이름")
+    stage = backend._data_path(backend.data / "_staging" / run_id)
+    try:
+        stage_mode = stage.lstat().st_mode
+    except FileNotFoundError:
+        # 새 run이면 아직 경로가 없다. 생성 없이 가장 가까운 디렉터리의 가용량을 읽는다.
+        for parent in stage.parents:
+            try:
+                mode = parent.lstat().st_mode
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISDIR(mode):
+                raise PathEscapeError(f"일반 staging 상위 디렉터리가 아님: {parent}")
+            return StagingStats(0, shutil.disk_usage(parent).free)
+        raise
+    if not stat.S_ISDIR(stage_mode):
+        raise PathEscapeError(f"일반 run staging 디렉터리가 아님: {stage}")
+
+    output_bytes = 0
+    for path in backend._scan_staging(stage):
+        # 탐색에서 보였던 항목이 사라지거나 파일 종류가 바뀌면 부분 합계를 반환하지 않는다.
+        metadata = path.lstat()
+        if not stat.S_ISREG(metadata.st_mode):
+            raise PathEscapeError(f"일반 파일이 아님: {path}")
+        output_bytes += metadata.st_size
+    return StagingStats(output_bytes, shutil.disk_usage(stage).free)
