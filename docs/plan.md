@@ -1,10 +1,10 @@
-# 통합 기획서 v9 — 이커머스 행동 로그 데이터 플랫폼 구축 및 분석 프로젝트
+# 통합 기획서 v10 — 이커머스 행동 로그 데이터 플랫폼 구축 및 분석 프로젝트
 
-> 학습·포트폴리오용 단일 상세 기획서 (v9: 1단계 구현 중 확인된 입력 형식·저장소 경로 정합 반영)
+> 학습·포트폴리오용 단일 상세 기획서 (v10: v9에 fault_batch_id 형식과 저장소 쓰기 정책 세부 계약 추가)
 > 문서 상태: 구현 기준선. 0단계 완료(Veri 통과), 1단계 진행 중(10월 원본 수집·ID 부여 구현). 측정·분석은 아직 하지 않았다.
 > 이 문서의 규모·성능·비용·일정 수치는 모두 제안값이며, 실제 측정 후 확정한다.
 > 분석 장(10장)의 질문·지표·가설은 **분석 계획**이며 결과가 아니다.
-> v1~v7 파일은 보존하며, 변경 내역은 부록 A(v1→v2), 부록 B(v2→v3), 부록 C(v3→v4), 부록 D(v4→v5), 부록 E(v5→v6), 부록 F(v6→v7), 부록 G(v7→v8), 부록 H(v8→v9)에 있다.
+> v1~v7 파일은 보존하며, 변경 내역은 부록 A(v1→v2), 부록 B(v2→v3), 부록 C(v3→v4), 부록 D(v4→v5), 부록 E(v5→v6), 부록 F(v6→v7), 부록 G(v7→v8), 부록 H(v8→v9), 부록 I(v9→v10)에 있다.
 > 9.4 스트리밍 규칙은 순수 Python 논리 시뮬레이션(v6 기준 `sim/stream_sink_sim_v6.py`, `sim/mutation_check_v6.py`)으로 검산했다. 이는 설계 규칙의 논리 검산이며 Spark·Kafka·PostgreSQL 통합 실행 결과가 아니다.
 
 ---
@@ -483,6 +483,8 @@ infra/
 - **목적:** 정제 규칙의 정밀도·재현율을 정답이 있는 데이터로 측정한다. 규모 확대용 복제는 하지 않으며, 중복 결함 주입만큼만 행 수가 늘 수 있다.
 - **입력 범위:** bronze_real 중 지정한 날짜(제안: 10월 중 1~2일, 15장 결정). 해당 날짜 파티션 전체를 복사한다.
 - **실행 식별:** `fault_batch_id = hash(코드 버전, 결함 설정, seed, 입력 manifest fingerprint)`. 입력 fingerprint는 대상 bronze_real 파티션 파일들의 해시 목록 해시다.
+  - **형식 (v10):** 소문자 SHA-256 hex 64자(`^[0-9a-f]{64}$`). 데이터셋 이름 생성·검증은 1단계부터 이 형식만 받는다.
+  - **계산 (v10, 구현은 4단계):** `sha256(utf8(canonical_json({"schema": 1, "code_version": <git 커밋 SHA-1 hex 40자, 작업 트리가 깨끗할 때만>, "fault_config": <결함 설정 객체>, "seed": <정수>, "input_fingerprint": <hex 64>})))`. `input_fingerprint = sha256(utf8(canonical_json(목록)))`, 목록은 대상 각 파티션 게시 manifest의 `[dataset, partition, version, 파일 상대경로, 파일 sha256]` 행을 정렬한 것. canonical_json = 키 정렬, 구분자 `,`·`:`(공백 없음), UTF-8(`ensure_ascii=False`), 실수 금지(설정 값은 정수·문자열·불리언·목록·객체만).
 - **결함 대상 선택:** 행마다 `hash(seed, source_event_id)`로 결함 여부와 유형을 정한다. 분산 처리 순서와 무관하게 같은 결과가 나온다(F-04).
 - **결함 주입:** 한 행에는 결함 1종만 넣는다. 유형은 다음과 같다.
   - ID 재전송(같은 `source_event_id` 행을 한 번 더 추가)
@@ -495,9 +497,15 @@ infra/
 - **출력:** 모든 산출물은 `fault_test__<fault_batch_id>__` 접두 데이터셋에만 둔다: `…__bronze`, `…__silver`, `…__quarantine`, `…__tmp`, `…__eval`(manifest와 평가 결과). 모두 `data_origin = fault_test`.
 - **실행 모드와 쓰기 차단** (V7-M3)
   - 정제는 하나의 공통 함수로 쓰고, 실행 모드 `real` / `fault_test`를 반드시 인자로 받는다(기본값 없음).
+  - **저장소 쓰기 정책 (v10):** `LocalBackend`는 생성 시 쓰기 정책을 필수로 받고(기본값 없음), staging·publish·cleanup 모두 이 정책으로 데이터셋 이름을 검사한다. 정책은 실행 객체에 고정되어 실행 중 바꿀 수 없다.
+    - `real`: real 고정 허용 목록(6.3)에만 쓴다. fault 이름은 거부.
+    - `fault_test(batch)`: 그 batch로 생성한 5개 이름(`fault_test__<batch>__{bronze,silver,quarantine,tmp,eval}`)과 정확히 일치할 때만 쓴다. real 이름·다른 batch 이름은 거부.
+    - `maintenance`: **cleanup만** 허용(staging·publish 거부). 대상은 real 허용 목록과 형식이 유효한 fault 이름. `weekly_maintenance` 전용.
+    - 읽기(`reading`)는 정책과 무관하게 레지스트리에 있는 이름만 허용한다(fault 모드는 입력 bronze_real을 읽는다).
+    - 이 정책은 **저장소 쓰기 권한**이며 `data_origin`과 다른 개념이다. 재생(replay) 파이프라인은 `real` 정책으로 `bronze_stream`에 쓰고, 행의 `data_origin`은 `replay`다. replay 전용 쓰기 정책은 두지 않는다.
   - `fault_test` 모드는 출력 데이터셋 이름이 `fault_test__<fault_batch_id>__`로 시작하지 않으면 시작을 거부한다. `silver_events`, real quarantine, `ops.session_index`, 공유 차원, DW에는 쓰지 않는다. `fault_eval` DAG에는 DW 접속 정보를 주지 않는다.
   - DW 적재기는 게시된 `silver_events` 버전만 입력으로 받고, 입력에 `data_origin ≠ real` 행이 1건이라도 있으면 실패한다. 적재 중 origin 값을 real로 덮어쓰지 않는다.
-  - 순서 섞기 불변성 평가는 `fault_test__<fault_batch_id>__eval` 데이터셋의 staging 영역 또는 메모리(또는 메모리)에서 정제 결과와 마트 계산을 비교한다. DW를 거치지 않는다.
+  - 순서 섞기 불변성 평가는 `fault_test__<fault_batch_id>__eval` 데이터셋의 staging 영역 또는 메모리에서 정제 결과와 마트 계산을 비교한다. DW를 거치지 않는다.
 - **필수 음성 시험:** fault 경로를 real 적재기에 넘기면 거부되는지, `fault_eval` 실행 전후로 real silver·`session_index`·DW가 바뀌지 않는지(파일 manifest·테이블 체크섬 비교) 확인한다.
 - **정답 고정:** 작은 고정 fixture(수천 행 수준, 제안)로 결함별 기대 처리 결과를 먼저 확정한 뒤 날짜 단위로 실행한다.
 
@@ -1102,3 +1110,13 @@ Kubernetes, 관리형 Airflow, 다중 클라우드, 머신러닝 모델, 합성 
 **계층형 경로를 지원(A)하지 않고 평평한 이름(B)을 고른 이유**: `lake_io`의 포인터(`_manifests/<dataset>/<partition>.json`), pin(`_readers/<run>/<dataset>/<partition>/<version>/<token>`), 버전 디렉터리, 잠금 키가 모두 데이터셋 이름을 경로 한 칸으로 가정한다. `/`를 허용하면 `bronze`+파티션 `real`과 `bronze/real`+파티션 P가 같은 디렉터리·pin glob을 공유해 정리 보호 판정이 섞일 수 있고, 이를 막으려면 0단계에서 Veri가 통과시킨 저장소 계약을 다시 설계·검증해야 한다. 평평한 이름은 이 계약을 그대로 둔 채 이름 규칙만 추가한다.
 
 Veri v9 검토(2026-11-19): **승인**, 높음·중간 없음. 낮음 3건(6.3 표 분리, raw 형식·9.1 eval 표기, 레지스트리와 fault 이름 관계)과 구현 권고(ZIP64, CRC 전 미게시, 자원 상한)를 같은 v9에 문서 정리로 반영.
+
+---
+
+## 부록 I. v9 → v10 변경 내역 (1단계 데이터셋 레지스트리 구현 정합, 데브 요청)
+
+| 계기 | 반영 위치 | 변경 |
+|---|---|---|
+| 레지스트리의 "검증된 batch ID" 문법 미정 | 9.1 실행 식별 | `fault_batch_id` 형식을 소문자 SHA-256 hex 64자로 확정, 계산 직렬화(canonical JSON, schema 1, git 커밋, 입력 fingerprint 구성) 확정. 실제 계산 구현은 4단계 |
+| 실행 모드를 저장소에서 어떻게 강제할지 미정, replay와의 관계 모호 | 9.1 실행 모드 | `LocalBackend` 필수 쓰기 정책 `real` / `fault_test(batch)` / `maintenance(cleanup 전용)`, 읽기는 레지스트리 이름만. 쓰기 정책은 `data_origin`과 별개이며 replay는 `real` 정책으로 `bronze_stream`에 씀 |
+| 오타 | 9.1 | "메모리(또는 메모리)" 정리 |
