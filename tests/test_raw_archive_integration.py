@@ -12,7 +12,7 @@ from _locks import HeldLock
 from ingest.archive import open_zip_csv
 from ingest.gzip_archive import open_gzip_csv
 from ingest.records import iter_csv_records
-from lake_io import LocalBackend
+from lake_io import DatasetPolicy, LocalBackend
 from lake_io.raw_reader import RawIntegrityError, open_raw_container
 
 
@@ -46,7 +46,7 @@ def publish_fixture(backend, run_id):
 
 @pytest.fixture
 def backend(lake):
-    backend = LocalBackend(lake)
+    backend = LocalBackend(lake, policy=DatasetPolicy("real"))
     stage = backend.staging_dir(DATASET, PARTITION, PREVIOUS)
     (stage / FIXTURE_FILE).write_bytes(b"previous publication marker\n")
     publish_fixture(backend, PREVIOUS)

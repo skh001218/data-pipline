@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from lake_io import DatasetPolicy
 from lake_io.local import LocalBackend, PathEscapeError
 
 
@@ -16,7 +17,7 @@ DIGEST = hashlib.sha256(PAYLOAD).hexdigest()
 
 @pytest.fixture
 def raw_file(tmp_path):
-    backend = LocalBackend(tmp_path / "storage")
+    backend = LocalBackend(tmp_path / "storage", policy=DatasetPolicy("real"))
     backend.raw.mkdir(parents=True)
     path = backend.raw / NAME
     path.write_bytes(PAYLOAD)

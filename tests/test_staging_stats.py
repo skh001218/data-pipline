@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from lake_io import DatasetPolicy
 from lake_io.local import LocalBackend, PathEscapeError
 from lake_io.staging_stats import measure_staging
 
@@ -16,7 +17,7 @@ RUN_ID = "r1"
 
 @pytest.fixture
 def backend(tmp_path):
-    return LocalBackend(tmp_path / "lake")
+    return LocalBackend(tmp_path / "lake", policy=DatasetPolicy("real"))
 
 
 @pytest.fixture

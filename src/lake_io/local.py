@@ -3,6 +3,8 @@
 규칙
 - raw: 수집기만 새 파일을 추가한다. _incoming 임시 파일 → 크기·해시 확인 → 새 이름으로 link.
   같은 이름이 있으면 RawExistsError (덮어쓰기 거부, link는 원자적으로 실패한다).
+- data 쓰기: 생성 시 고정한 정책으로 staging·publish·cleanup을 검사한다.
+  등록된 데이터셋 읽기는 쓰기 정책과 독립적이다.
 - data 게시: _staging/<run_id>/ 에 쓰고 → 검사(일반 파일만, 심볼릭 링크 거부) → 버전 디렉터리
   v=<run_id> 로 rename → 포인터 파일 _manifests/<dataset>/<partition>.json 을 임시 파일 작성 후
   os.replace 로 교체.
@@ -20,8 +22,8 @@
   정리 보호 근거: 정리는 잠금 아래에서 포인터 P를 읽은 뒤 pin 목록을 읽는다. 포인터는 같은 버전으로
   돌아오지 않으므로, "pin 생성 → 포인터 재확인"에 성공한 독자의 버전은 정리 시점에 현재 버전(P)이었거나
   그 pin 이 정리 작업에 이미 보였다. 둘 다 삭제 대상이 아니다.
-- 경로: 이름은 허용 문자만 쓰고, 데이터 경로는 realpath 로 정규화해 허용 루트 안인지 확인한다.
-  staging 안의 파일·디렉터리는 lstat 으로 검사해 심볼릭 링크와 특수 파일을 거부한다.
+- 경로: 이름은 허용 문자만 쓴다. 데이터 경로는 허용 루트 안의 각 구성 요소를 lstat 으로
+  검사해 심볼릭 링크 별칭을 거부한다. staging 안의 특수 파일도 거부한다.
 GCS 백엔드는 7단계에서 같은 계약으로 따로 구현·시험한다.
 """
 from __future__ import annotations
@@ -40,6 +42,7 @@ from pathlib import Path
 from typing import Callable, Iterator
 
 from .lock import lock_key
+from .policy import DatasetPolicy, validate_dataset_name
 
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.=-]*$")
 
@@ -100,12 +103,33 @@ class Manifest:
 
 
 class LocalBackend:
+    # 인스턴스의 다른 속성을 유지하면서 정책 저장 슬롯은 한 번만 설정한다.
+    __slots__ = ("_policy", "__dict__", "__weakref__")
+
     PIN_RETRIES = 50
 
-    def __init__(self, root: str | os.PathLike):
+    def __init__(self, root: str | os.PathLike, *, policy: DatasetPolicy):
+        if type(policy) is not DatasetPolicy:
+            raise TypeError("policy는 정확히 DatasetPolicy 타입이어야 합니다")
+        self._policy = policy
         self.root = Path(root).resolve()
         self.raw = self.root / "raw"
         self.data = self.root / "data"
+
+    @property
+    def policy(self) -> DatasetPolicy:
+        """생성 시 고정한 데이터셋 쓰기 정책."""
+        return self._policy
+
+    def __setattr__(self, name: str, value: object) -> None:
+        if name == "_policy" and hasattr(self, "_policy"):
+            raise AttributeError("생성된 backend의 policy는 교체할 수 없습니다")
+        super().__setattr__(name, value)
+
+    def __delattr__(self, name: str) -> None:
+        if name == "_policy":
+            raise AttributeError("생성된 backend의 policy는 삭제할 수 없습니다")
+        super().__delattr__(name)
 
     # ---- 경로 안전 ----
     def _inside(self, path: Path, base: Path) -> Path:
@@ -114,6 +138,26 @@ class LocalBackend:
         if p != b and b not in p.parents:
             raise PathEscapeError(f"{p} 는 {b} 밖의 경로")
         return p
+
+    def _data_path(self, path: Path) -> Path:
+        """정책으로 검사한 데이터 이름이 가리키는 경로를 별칭 없이 사용한다."""
+        if not path.is_relative_to(self.data) or not path.is_relative_to(self.root):
+            raise PathEscapeError(f"데이터 루트 밖의 경로: {path}")
+        parts = path.relative_to(self.root).parts
+        if ".." in parts:
+            raise PathEscapeError(f"상위 경로를 포함한 데이터 경로: {path}")
+        # 루트 안의 링크도 다른 데이터셋을 가리킬 수 있다. 누락만 허용하고
+        # 권한 오류는 그대로 전파한다. 아직 없는 구성 요소 뒤에는 검사할 항목이 없다.
+        current = self.root
+        for part in ("", *parts):
+            current = current / part
+            try:
+                mode = current.lstat().st_mode
+            except FileNotFoundError:
+                break
+            if stat.S_ISLNK(mode):
+                raise PathEscapeError(f"데이터 경로의 심볼릭 링크 거부: {current}")
+        return path
 
     @staticmethod
     def _require_lock(lock, dataset: str, partition: str) -> None:
@@ -154,18 +198,19 @@ class LocalBackend:
     # ---- data: staging → 버전 디렉터리 → 포인터 ----
     def staging_dir(self, dataset: str, partition: str, run_id: str) -> Path:
         _check_name(dataset, partition, run_id)
-        d = self._inside(self.data / "_staging" / run_id / dataset / partition, self.data)
+        self.policy.validate_write("staging", dataset)
+        d = self._data_path(self.data / "_staging" / run_id / dataset / partition)
         d.mkdir(parents=True, exist_ok=True)
         return d
 
     def _version_dir(self, dataset: str, partition: str, version: str) -> Path:
-        return self._inside(self.data / dataset / partition / f"v={version}", self.data)
+        return self._data_path(self.data / dataset / partition / f"v={version}")
 
     def _pointer(self, dataset: str, partition: str) -> Path:
-        return self._inside(self.data / "_manifests" / dataset / f"{partition}.json", self.data)
+        return self._data_path(self.data / "_manifests" / dataset / f"{partition}.json")
 
     def _tombstone(self, dataset: str, partition: str, version: str) -> Path:
-        return self.data / "_manifests" / "_tombstones" / dataset / partition / version
+        return self._data_path(self.data / "_manifests" / "_tombstones" / dataset / partition / version)
 
     @staticmethod
     def _scan_staging(stage: Path) -> list[Path]:
@@ -192,14 +237,19 @@ class LocalBackend:
     def publish(self, dataset: str, partition: str, run_id: str, *, lock,
                 _hooks: dict[str, Callable[[], None]] | None = None) -> Manifest:
         """검증된 staging을 버전 디렉터리로 옮기고 포인터를 원자적으로 교체한다."""
+        self.policy.validate_write("publish", dataset)
         self._require_lock(lock, dataset, partition)
         hooks = _hooks or {}
+        _check_name(dataset, partition, run_id)
+        # 포인터·버전의 별칭을 staging 생성이나 버전 이동 전에 확인한다.
+        ptr = self._pointer(dataset, partition)
+        vdir = self._version_dir(dataset, partition, run_id)
+        tombstone = self._tombstone(dataset, partition, run_id)
         stage = self.staging_dir(dataset, partition, run_id)
         files = self._scan_staging(stage)
         if not files:
             raise ManifestError("staging이 비어 있음")
-        vdir = self._version_dir(dataset, partition, run_id)
-        if vdir.exists() or self._tombstone(dataset, partition, run_id).exists():
+        if vdir.exists() or tombstone.exists():
             raise ManifestError(f"이미 쓰였던 버전 이름: {run_id}")
         vdir.parent.mkdir(parents=True, exist_ok=True)
         entries = []
@@ -211,7 +261,6 @@ class LocalBackend:
         _fsync_dir(vdir.parent)
         m = {"dataset": dataset, "partition": partition, "version": run_id,
              "files": entries, "published_at": time.time()}
-        ptr = self._pointer(dataset, partition)
         ptr.parent.mkdir(parents=True, exist_ok=True)
         tmp = ptr.with_name(f".{ptr.name}.{uuid.uuid4().hex}.tmp")
         with open(tmp, "w", encoding="utf-8") as f:
@@ -230,18 +279,30 @@ class LocalBackend:
         return Manifest(**m)
 
     def manifest(self, dataset: str, partition: str) -> Manifest | None:
+        _check_name(dataset, partition)
+        validate_dataset_name(dataset)
         ptr = self._pointer(dataset, partition)
         try:
             with open(ptr, encoding="utf-8") as f:
-                return Manifest(**json.load(f))
+                manifest = Manifest(**json.load(f))
         except FileNotFoundError:
             return None
+        _check_name(manifest.dataset, manifest.partition, manifest.version)
+        validate_dataset_name(manifest.dataset)
+        if (manifest.dataset, manifest.partition) != (dataset, partition):
+            raise ManifestError("manifest의 데이터셋·파티션이 요청과 일치하지 않음")
+        return manifest
 
     def files_of(self, m: Manifest, verify: bool = True) -> list[Path]:
+        _check_name(m.dataset, m.partition, m.version)
+        validate_dataset_name(m.dataset)
         vdir = self._version_dir(m.dataset, m.partition, m.version)
         out = []
         for e in m.files:
-            p = self._inside(vdir / e["path"], vdir)
+            path = vdir / e["path"]
+            if not path.is_relative_to(vdir):
+                raise PathEscapeError(f"버전 디렉터리 밖의 파일: {path}")
+            p = self._data_path(path)
             if verify and _sha256(p) != e["sha256"]:
                 raise ManifestError(f"해시 불일치: {p}")
             out.append(p)
@@ -250,7 +311,9 @@ class LocalBackend:
     # ---- 독자: pin(읽기 등록) ----
     def _pin_path(self, run_id: str, dataset: str, partition: str, version: str, token: str) -> Path:
         _check_name(run_id, dataset, partition, version, token)
-        return self.data / "_manifests" / "_readers" / run_id / dataset / partition / version / token
+        validate_dataset_name(dataset)
+        path = self.data / "_manifests" / "_readers" / run_id / dataset / partition / version / token
+        return self._data_path(path)
 
     def unpin(self, run_id: str, m: Manifest, token: str) -> None:
         """이 읽기(token)의 pin 만 지운다. 같은 버전을 읽는 다른 읽기의 pin 은 남는다."""
@@ -259,6 +322,7 @@ class LocalBackend:
     def pin_read(self, run_id: str, dataset: str, partition: str, *,
                  _between_read_and_pin: Callable[[], None] | None = None) -> tuple[Manifest, str]:
         """현재 게시본을 이 읽기의 고유 토큰으로 pin 하고 (Manifest, token) 을 돌려준다."""
+        _check_name(run_id)
         for _ in range(self.PIN_RETRIES):
             m = self.manifest(dataset, partition)
             if m is None:
@@ -289,23 +353,59 @@ class LocalBackend:
     def finish_run(self, run_id: str) -> None:
         """run 의 남은 pin 을 모두 지운다. 그 run 의 모든 읽기가 끝난 뒤에만 호출한다."""
         _check_name(run_id)
-        shutil.rmtree(self.data / "_manifests" / "_readers" / run_id, ignore_errors=True)
+        run = self._data_path(self.data / "_manifests" / "_readers" / run_id)
+        shutil.rmtree(run, ignore_errors=True)
 
     def _pinned_versions(self, dataset: str, partition: str) -> set[str]:
-        base = self.data / "_manifests" / "_readers"
-        if not base.exists():
+        base = self._data_path(self.data / "_manifests" / "_readers")
+        try:
+            base.lstat()
+        except FileNotFoundError:
             return set()
-        return {p.parent.name for p in base.glob(f"*/{dataset}/{partition}/*/*")}
+        def fail_pin_scan(error: OSError) -> None:
+            # 종료된 독자의 메타데이터 제거만 허용한다. 접근 오류 등은 정리를 중단한다.
+            if not isinstance(error, FileNotFoundError):
+                raise error
+
+        # glob은 접근 오류를 숨기므로 pin 트리를 직접 읽는다. 정상 unpin의 토큰
+        # 제거는 staging 후보 손실과 달리 끝난 독자의 보호 해제이므로 건너뛴다.
+        versions: set[str] = set()
+        for root, dirs, names in os.walk(base, followlinks=False, onerror=fail_pin_scan):
+            for name in dirs + names:
+                path = Path(root) / name
+                try:
+                    mode = path.lstat().st_mode
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISLNK(mode):
+                    raise PathEscapeError(f"pin 경로의 심볼릭 링크 거부: {path}")
+                if name in dirs:
+                    if not stat.S_ISDIR(mode):
+                        raise PathEscapeError(f"pin 디렉터리의 종류가 바뀜: {path}")
+                    continue
+                if not stat.S_ISREG(mode):
+                    raise PathEscapeError(f"일반 pin 파일이 아님: {path}")
+                parts = path.relative_to(base).parts
+                if len(parts) != 5:
+                    raise ManifestError("pin 경로 형식이 올바르지 않음")
+                _check_name(*parts)
+                _, pin_dataset, pin_partition, version, _ = parts
+                validate_dataset_name(pin_dataset)
+                self._data_path(path)
+                if (pin_dataset, pin_partition) == (dataset, partition):
+                    versions.add(version)
+        return versions
 
     # ---- 정리 ----
     def cleanup(self, dataset: str, partition: str, *, lock, retention_s: float = 7 * 86400,
                 now: float | None = None) -> list[str]:
         """현재 버전, 보존 기간 안의 직전 버전, pin 된 버전은 지우지 않는다.
         지운 버전은 tombstone 을 먼저 남겨 같은 이름의 재게시를 막는다."""
+        self.policy.validate_write("cleanup", dataset)
         self._require_lock(lock, dataset, partition)
         _check_name(dataset, partition)
         now = time.time() if now is None else now
-        base = self._inside(self.data / dataset / partition, self.data)
+        base = self._data_path(self.data / dataset / partition)
         if not base.exists():
             return []
         m = self.manifest(dataset, partition)            # 잠금 아래이므로 정리 동안 포인터 불변
@@ -323,13 +423,18 @@ class LocalBackend:
             if ver in keep:
                 continue
             self._require_lock(lock, dataset, partition)  # 삭제 직전 잠금 재확인
+            version = self._data_path(v)
             tomb = self._tombstone(dataset, partition, ver)
             tomb.parent.mkdir(parents=True, exist_ok=True)
             tomb.touch()
-            shutil.rmtree(self._inside(v, base))
+            shutil.rmtree(version)
             removed.append(ver)
         return removed
 
     def list_versions(self, dataset: str, partition: str) -> list[str]:
-        base = self.data / dataset / partition
-        return sorted(p.name[2:] for p in base.iterdir()) if base.exists() else []
+        _check_name(dataset, partition)
+        validate_dataset_name(dataset)
+        base = self._data_path(self.data / dataset / partition)
+        if not base.exists():
+            return []
+        return sorted(self._data_path(p).name[2:] for p in base.iterdir() if p.name.startswith("v="))
