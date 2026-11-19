@@ -8,6 +8,9 @@
 - 해제(unlock)가 실패하면 연결을 닫아 서버가 잠금을 풀게 한다. 본문에서 난 원래 예외는 그대로 전파한다.
 - 프로세스가 죽거나 연결이 끊기면 서버가 세션 잠금을 해제한다.
 - 이 클래스는 호출자의 업무 트랜잭션을 rollback 하지 않는다.
+- 잠금 연결은 업무 코드에서 닫지 않는다. assert_held() 는 서버의 pg_locks 로 실제 보유를 확인하고,
+  연결이 닫혔거나 잠금을 잃었으면 LockLostError 를 낸다. 저장소(publish/cleanup)가 이를 호출한다.
+  (네트워크 분할까지 막는 완전한 fencing 은 아니다. 관측 가능한 연결 종료·잠금 상실을 거부하는 수준이다.)
 """
 from __future__ import annotations
 
@@ -16,6 +19,12 @@ import hashlib
 
 class LockBusyError(RuntimeError):
     pass
+
+
+def _key_parts(key: int) -> tuple[int, int]:
+    """bigint advisory lock 키 → pg_locks 의 (classid, objid). 상위·하위 32비트."""
+    u = key & 0xFFFFFFFFFFFFFFFF
+    return u >> 32, u & 0xFFFFFFFF
 
 
 def lock_key(dataset: str, partition: str) -> int:
@@ -47,6 +56,23 @@ class PartitionLock:
             raise LockBusyError(f"다른 작성자가 잠금 보유 중 (key={self.key})")
         self.held = True
         return self
+
+    def assert_held(self) -> None:
+        from .local import LockLostError
+        if not self.held or self.conn.closed:
+            raise LockLostError("잠금 연결이 닫혔거나 잠금을 보유하지 않음")
+        classid, objid = _key_parts(self.key)
+        try:
+            with self.conn.cursor() as cur:
+                cur.execute(
+                    "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid()"
+                    " AND classid::bigint = %s AND objid::bigint = %s AND objsubid = 1 AND granted",
+                    (classid, objid))
+                n = cur.fetchone()[0]
+        except Exception as e:
+            raise LockLostError(f"잠금 확인 실패: {e!r}") from e
+        if n < 1:
+            raise LockLostError("서버에서 잠금이 확인되지 않음")
 
     def __exit__(self, exc_type, exc, tb):
         try:

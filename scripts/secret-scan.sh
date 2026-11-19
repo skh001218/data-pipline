@@ -32,6 +32,12 @@ gl -v "$ROOT:/repo:ro" -w /repo "$IMAGE" git --no-banner --redact /repo
 
 echo "== 작업 트리 (.gitignore 대상 제외)"
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+LIST="$(mktemp)"; trap 'rm -rf "$TMP" "$LIST"' EXIT
+# 파일 목록을 먼저 만들고 종료 코드를 직접 확인한다(process substitution 은 실패가 전달되지 않음).
+if ! git -C "$ROOT" ls-files -co --exclude-standard -z > "$LIST"; then
+  echo "secret-scan: 작업 트리 파일 목록 생성 실패" >&2
+  exit 2
+fi
 copied=0
 while IFS= read -r -d '' f; do
   if [ ! -e "$ROOT/$f" ] && [ ! -L "$ROOT/$f" ]; then
@@ -40,6 +46,6 @@ while IFS= read -r -d '' f; do
   mkdir -p "$TMP/$(dirname "$f")"
   cp -P "$ROOT/$f" "$TMP/$f"   # 복사 실패는 set -e 로 즉시 실패
   copied=$((copied + 1))
-done < <(git -C "$ROOT" ls-files -co --exclude-standard -z)
+done < "$LIST"
 echo "작업 트리 파일 ${copied}개 복사"
 gl -v "$TMP:/scan:ro" "$IMAGE" dir /scan --no-banner --redact

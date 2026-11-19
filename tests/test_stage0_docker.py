@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from conftest import compose_run
-from lake_io import LocalBackend, LockBusyError, PartitionLock
+from lake_io import LocalBackend, LockBusyError, LockLostError, LockRequiredError, PartitionLock
 
 pytestmark = pytest.mark.docker
 ROOT = Path(__file__).resolve().parents[1]
@@ -25,6 +25,7 @@ except OSError as e:
 from lake_io import LocalBackend, lock_key
 class OneWriter:  # 컨테이너 권한 시험이라 DB 잠금 대신 단일 작성자 표시만 사용
     held = True; key = lock_key('events', 'event_date=2019-10-01')
+    def assert_held(self): pass
 lk = LocalBackend('/lake')
 d = lk.staging_dir('events', 'event_date=2019-10-01', 'c1')
 (d / 'p.txt').write_text('c1')
@@ -164,3 +165,60 @@ def test_real_lock_serializes_publishers_across_processes(lake, pg_conninfo):
     assert a.stdout.readline().strip() == "published"
     a.wait(timeout=30)
     assert LocalBackend(lake).manifest(DS, PART).version == "ra"
+
+
+def _stage(lk, rid):
+    (lk.staging_dir(DS, PART, rid) / "p.txt").write_text(rid)
+
+
+def test_closed_lock_connection_rejected_for_publish_and_cleanup(lake, pg_conninfo):
+    """M1-R2 회귀: 잠금 연결이 닫히고 다른 연결이 잠금을 잡은 뒤, 예전 잠금 객체로는 게시·정리할 수 없다."""
+    psycopg = pytest.importorskip("psycopg")
+    lk = LocalBackend(lake)
+    _stage(lk, "r1")
+    with PartitionLock.connect(pg_conninfo, DS, PART) as lock:
+        lk.publish(DS, PART, "r1", lock=lock)
+    before = lk.manifest(DS, PART)
+
+    c = psycopg.connect(pg_conninfo, autocommit=True)
+    stale = PartitionLock(c, DS, PART).__enter__()
+    c.close()                                                   # 서버가 잠금 해제
+    other = PartitionLock.connect(pg_conninfo, DS, PART).__enter__()  # 다른 작성자가 잠금 획득
+    try:
+        _stage(lk, "r2")
+        with pytest.raises(LockLostError):
+            lk.publish(DS, PART, "r2", lock=stale)
+        with pytest.raises(LockLostError):
+            lk.cleanup(DS, PART, lock=stale, retention_s=0)
+        assert lk.manifest(DS, PART) == before
+        lk.publish(DS, PART, "r2", lock=other)                  # 실제 보유자는 가능
+    finally:
+        other.__exit__(None, None, None)
+
+
+def test_lock_lost_just_before_pointer_replace_keeps_pointer(lake, pg_conninfo):
+    """게시 도중(포인터 교체 직전) 잠금 연결이 끊기면 포인터를 바꾸지 않는다."""
+    psycopg = pytest.importorskip("psycopg")
+    lk = LocalBackend(lake)
+    _stage(lk, "r1")
+    with PartitionLock.connect(pg_conninfo, DS, PART) as lock:
+        lk.publish(DS, PART, "r1", lock=lock)
+    before = lk.manifest(DS, PART)
+    c = psycopg.connect(pg_conninfo, autocommit=True)
+    _stage(lk, "r2")
+    with pytest.raises(LockLostError):
+        with PartitionLock(c, DS, PART) as lock:
+            lk.publish(DS, PART, "r2", lock=lock, _hooks={"before_pointer_replace": c.close})
+    assert lk.manifest(DS, PART) == before
+    assert not list((lake / "data" / "_manifests" / DS).glob(f".{PART}.json.*.tmp"))
+
+
+def test_lock_object_without_server_check_rejected(lake):
+    """held·key 만 흉내 낸 객체(assert_held 없음)는 거부한다."""
+    class Fake:
+        held = True
+        key = __import__("lake_io").lock_key(DS, PART)
+    lk = LocalBackend(lake)
+    _stage(lk, "r1")
+    with pytest.raises(LockRequiredError):
+        lk.publish(DS, PART, "r1", lock=Fake())

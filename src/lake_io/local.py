@@ -9,8 +9,13 @@
 - 작성자 잠금: publish·cleanup 은 같은 파티션의 PartitionLock 을 잡은 상태에서만 호출할 수 있다
   (lock 인자로 강제). 그래서 정리 작업이 도는 동안 포인터는 바뀌지 않는다.
 - 버전 이름은 다시 쓰지 않는다. 정리로 지운 버전은 tombstone 으로 남겨 같은 이름의 재게시를 거부한다.
+- 작성자 잠금 유효성: 잠금 객체의 assert_held() 로 서버에서 실제로 잠금을 보유 중인지 확인한다.
+  publish 는 시작과 포인터 교체 직전에, cleanup 은 시작과 버전 삭제 직전마다 확인한다.
+  잠금 연결이 닫혔거나 잠금을 잃었으면 LockLostError 로 작업을 중단한다.
 - 독자: reading()/pin_read() 로 버전을 고정(pin)한 뒤 그 버전의 파일 목록만 읽는다. 독자는 잠금을 잡지 않는다.
-  pin 은 (run_id, dataset, partition, version) 마다 독립 파일이라 동시 등록이 서로를 덮어쓰지 않는다.
+  pin 은 읽기 획득마다 고유 토큰 파일(_readers/<run>/<dataset>/<partition>/<version>/<token>)이라
+  동시 등록이 서로를 덮어쓰지 않고, 한 읽기가 끝나도 같은 버전을 읽는 다른 읽기의 보호는 남는다.
+  finish_run(run) 은 그 run 의 모든 읽기가 끝난 뒤에만 호출한다.
   pin 을 만든 뒤 포인터를 다시 확인해, 그사이 포인터가 바뀌었으면 pin 을 지우고 다시 시도한다.
   정리 보호 근거: 정리는 잠금 아래에서 포인터 P를 읽은 뒤 pin 목록을 읽는다. 포인터는 같은 버전으로
   돌아오지 않으므로, "pin 생성 → 포인터 재확인"에 성공한 독자의 버전은 정리 시점에 현재 버전(P)이었거나
@@ -52,6 +57,10 @@ class ManifestError(RuntimeError):
 
 
 class LockRequiredError(RuntimeError):
+    pass
+
+
+class LockLostError(LockRequiredError):
     pass
 
 
@@ -109,8 +118,10 @@ class LocalBackend:
     @staticmethod
     def _require_lock(lock, dataset: str, partition: str) -> None:
         if (lock is None or getattr(lock, "held", False) is not True
-                or getattr(lock, "key", None) != lock_key(dataset, partition)):
+                or getattr(lock, "key", None) != lock_key(dataset, partition)
+                or not callable(getattr(lock, "assert_held", None))):
             raise LockRequiredError(f"{dataset}/{partition} 의 PartitionLock 을 잡은 상태에서만 호출할 수 있음")
+        lock.assert_held()  # 서버에서 실제 보유 확인. 잃었으면 LockLostError
 
     # ---- raw (수집기 전용) ----
     def ingest_raw(self, src: str | os.PathLike, name: str, expected_sha256: str | None = None) -> Path:
@@ -205,6 +216,11 @@ class LocalBackend:
             os.fsync(f.fileno())
         if "before_pointer_replace" in hooks:  # 시험용: 버전 이동·임시 포인터 작성 완료 지점
             hooks["before_pointer_replace"]()
+        try:
+            self._require_lock(lock, dataset, partition)  # 포인터 교체 직전 재확인
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
         os.replace(tmp, ptr)
         _fsync_dir(ptr.parent)
         return Manifest(**m)
@@ -228,42 +244,46 @@ class LocalBackend:
         return out
 
     # ---- 독자: pin(읽기 등록) ----
-    def _pin_path(self, run_id: str, dataset: str, partition: str, version: str) -> Path:
-        _check_name(run_id, dataset, partition, version)
-        return self.data / "_manifests" / "_readers" / run_id / dataset / partition / version
+    def _pin_path(self, run_id: str, dataset: str, partition: str, version: str, token: str) -> Path:
+        _check_name(run_id, dataset, partition, version, token)
+        return self.data / "_manifests" / "_readers" / run_id / dataset / partition / version / token
 
-    def unpin(self, run_id: str, dataset: str, partition: str, version: str) -> None:
-        self._pin_path(run_id, dataset, partition, version).unlink(missing_ok=True)
+    def unpin(self, run_id: str, m: Manifest, token: str) -> None:
+        """이 읽기(token)의 pin 만 지운다. 같은 버전을 읽는 다른 읽기의 pin 은 남는다."""
+        self._pin_path(run_id, m.dataset, m.partition, m.version, token).unlink(missing_ok=True)
 
     def pin_read(self, run_id: str, dataset: str, partition: str, *,
-                 _between_read_and_pin: Callable[[], None] | None = None) -> Manifest:
-        """현재 게시본을 이 run 이 읽는 버전으로 등록(pin)하고 그 Manifest 를 돌려준다."""
+                 _between_read_and_pin: Callable[[], None] | None = None) -> tuple[Manifest, str]:
+        """현재 게시본을 이 읽기의 고유 토큰으로 pin 하고 (Manifest, token) 을 돌려준다."""
         for _ in range(self.PIN_RETRIES):
             m = self.manifest(dataset, partition)
             if m is None:
                 raise ManifestError("게시본 없음")
             if _between_read_and_pin:
                 _between_read_and_pin()
-            pin = self._pin_path(run_id, dataset, partition, m.version)
+            token = uuid.uuid4().hex
+            pin = self._pin_path(run_id, dataset, partition, m.version, token)
             pin.parent.mkdir(parents=True, exist_ok=True)
-            os.close(os.open(pin, os.O_WRONLY | os.O_CREAT, 0o644))
+            os.close(os.open(pin, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644))
             now = self.manifest(dataset, partition)
             if now is not None and now.version == m.version:
-                return m
-            self.unpin(run_id, dataset, partition, m.version)
+                return m, token
+            self.unpin(run_id, m, token)
         raise ManifestError("포인터가 계속 바뀌어 pin 실패")
 
     @contextmanager
     def reading(self, run_id: str, dataset: str, partition: str,
                 verify: bool = True) -> Iterator[tuple[Manifest, list[Path]]]:
-        """with lk.reading(run, ds, part) as (m, files): ...  — 블록 동안 그 버전은 정리되지 않는다."""
-        m = self.pin_read(run_id, dataset, partition)
+        """with lk.reading(run, ds, part) as (m, files): ...  — 블록 동안 그 버전은 정리되지 않는다.
+        같은 run 안에서 중첩·병렬로 써도 각 읽기가 자기 pin 을 따로 가진다."""
+        m, token = self.pin_read(run_id, dataset, partition)
         try:
             yield m, self.files_of(m, verify=verify)
         finally:
-            self.unpin(run_id, dataset, partition, m.version)
+            self.unpin(run_id, m, token)
 
     def finish_run(self, run_id: str) -> None:
+        """run 의 남은 pin 을 모두 지운다. 그 run 의 모든 읽기가 끝난 뒤에만 호출한다."""
         _check_name(run_id)
         shutil.rmtree(self.data / "_manifests" / "_readers" / run_id, ignore_errors=True)
 
@@ -271,7 +291,7 @@ class LocalBackend:
         base = self.data / "_manifests" / "_readers"
         if not base.exists():
             return set()
-        return {p.name for p in base.glob(f"*/{dataset}/{partition}/*")}
+        return {p.parent.name for p in base.glob(f"*/{dataset}/{partition}/*/*")}
 
     # ---- 정리 ----
     def cleanup(self, dataset: str, partition: str, *, lock, retention_s: float = 7 * 86400,
@@ -298,6 +318,7 @@ class LocalBackend:
             ver = v.name[2:]
             if ver in keep:
                 continue
+            self._require_lock(lock, dataset, partition)  # 삭제 직전 잠금 재확인
             tomb = self._tombstone(dataset, partition, ver)
             tomb.parent.mkdir(parents=True, exist_ok=True)
             tomb.touch()

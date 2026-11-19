@@ -8,6 +8,11 @@ class HeldLock:
         self.key = lock_key(dataset, partition)
         self.held = True
 
+    def assert_held(self):
+        from lake_io import LockLostError
+        if not self.held:
+            raise LockLostError("released")
+
     def __enter__(self):
         return self
 

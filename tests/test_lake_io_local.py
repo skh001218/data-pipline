@@ -212,8 +212,8 @@ def test_cleanup_protects_current_previous_and_pinned(lake):
     for r in ["r1", "r2"]:
         os.utime(lake / "data" / DS / PART / f"v={r}", (old, old))
     # 실행 중 run 이 r1 을 읽고 있다고 등록 (r1 이 현재였을 때 pin 한 것과 같은 상태)
-    lk._pin_path("run-reader", DS, PART, "r1").parent.mkdir(parents=True)
-    lk._pin_path("run-reader", DS, PART, "r1").touch()
+    lk._pin_path("run-reader", DS, PART, "r1", "t1").parent.mkdir(parents=True)
+    lk._pin_path("run-reader", DS, PART, "r1", "t1").touch()
     with HeldLock(DS, PART) as lock:
         assert lk.cleanup(DS, PART, lock=lock, retention_s=7 * 86400) == ["r2"]
         assert lk.list_versions(DS, PART) == ["r1", "r3", "r4"]
@@ -248,6 +248,51 @@ def test_concurrent_pins_from_same_run_are_all_kept(lake):
         assert lk._pinned_versions(DS, p) == {"v1"}, p
 
 
+def test_nested_and_parallel_reads_of_same_version_keep_protection(lake):
+    """H1-R2 회귀: 같은 run·파티션·버전을 중첩/병렬로 읽을 때, 먼저 끝난 읽기가 나머지 읽기의 보호를 지우지 않는다."""
+    lk = LocalBackend(lake)
+    write_version(lk, "r1")
+    with lk.reading("run-x", DS, PART) as (outer_m, outer_files):
+        with lk.reading("run-x", DS, PART) as (inner_m, _):
+            assert inner_m.version == outer_m.version == "r1"
+        assert lk._pinned_versions(DS, PART) == {"r1"}       # 바깥 읽기의 pin 은 남아 있음
+        write_version(lk, "r2")
+        old = time.time() - 30 * 86400
+        os.utime(lake / "data" / DS / PART / "v=r1", (old, old))
+        with HeldLock(DS, PART) as lock:
+            assert lk.cleanup(DS, PART, lock=lock, retention_s=0) == []
+        assert all(f.read_text().startswith("r1") for f in outer_files)
+    with HeldLock(DS, PART) as lock:                           # 모든 읽기가 끝난 뒤에는 지울 수 있음
+        assert lk.cleanup(DS, PART, lock=lock, retention_s=0) == ["r1"]
+
+    # 병렬: 같은 버전을 20개 스레드가 읽고, 절반이 먼저 끝나도 나머지 보호는 유지
+    write_version(lk, "r3")
+    barrier = threading.Barrier(20)
+    hold = threading.Event()
+    errs = []
+
+    def reader(i):
+        try:
+            with LocalBackend(lake).reading("run-y", DS, PART) as (m, files):
+                barrier.wait()
+                if i % 2:
+                    hold.wait(10)
+                    assert all(f.exists() for f in files)
+        except Exception as e:  # noqa: BLE001
+            errs.append(repr(e))
+
+    ts = [threading.Thread(target=reader, args=(i,)) for i in range(20)]
+    for t in ts: t.start()
+    time.sleep(0.3)                                             # 짝수 스레드는 이미 끝남
+    write_version(lk, "r4")
+    with HeldLock(DS, PART) as lock:
+        removed = lk.cleanup(DS, PART, lock=lock, retention_s=0)
+    assert "r3" not in removed
+    hold.set()
+    for t in ts: t.join()
+    assert errs == []
+
+
 def test_reads_survive_concurrent_publish_and_cleanup(lake):
     """H1 경쟁 시험: 게시+정리(보존 0초)가 계속 도는 동안, pin 한 독자는 파일을 끝까지 읽을 수 있어야 한다.
     pin 직전에 지연을 넣어 '포인터 읽기 → pin' 사이 창을 일부러 넓힌다."""
@@ -255,14 +300,14 @@ def test_reads_survive_concurrent_publish_and_cleanup(lake):
     write_version(lk, "r0", n_files=5)
 
     def body(lk, run, seen):
-        m = lk.pin_read(run, DS, PART, _between_read_and_pin=lambda: time.sleep(0.003))
+        m, tok = lk.pin_read(run, DS, PART, _between_read_and_pin=lambda: time.sleep(0.003))
         try:
             time.sleep(0.002)
             files = lk.files_of(m)  # 해시 검증 포함: 파일이 지워졌으면 FileNotFoundError
             assert len(files) == 5
             seen.add(m.version)
         finally:
-            lk.unpin(run, DS, PART, m.version)
+            lk.unpin(run, m, tok)
 
     stop, ts, errors, seen, reads = _run_readers(lake, 6, body)
     subprocess.run([sys.executable, "-c", CONTINUOUS_PUBLISHER, str(lake), "150", "1"], env=ENV, check=True)

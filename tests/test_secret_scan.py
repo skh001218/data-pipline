@@ -79,3 +79,22 @@ def test_worktree_mode_detects_untracked_leak_and_skips_ignored(repo):
 def test_git_failure_is_not_treated_as_pass(tmp_path):
     r = subprocess.run(["bash", str(SCRIPT), "--staged"], cwd=tmp_path, capture_output=True, text=True)
     assert r.returncode != 0  # git 저장소가 아님 → 실패
+
+
+def test_file_listing_failure_is_not_treated_as_pass(repo, tmp_path):
+    """H2-R2 회귀: rev-parse 는 성공하고 ls-files 만 실패하면 검사 실패(exit != 0)로 끝나야 한다."""
+    (repo / "new.py").write_text(f'token = "{fake_token()}"\n')
+    real_git = shutil.which("git")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    wrapper = bindir / "git"
+    wrapper.write_text(f"""#!/usr/bin/env bash
+for a in "$@"; do [ "$a" = ls-files ] && exit 42; done
+exec {real_git} "$@"
+""")
+    wrapper.chmod(0o755)
+    import os
+    env = {**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}"}
+    r = subprocess.run(["bash", str(SCRIPT)], cwd=repo, env=env, capture_output=True, text=True, timeout=300)
+    assert r.returncode not in (0, 1), r.stdout + r.stderr   # 오류 코드(2)여야 함
+    assert "목록 생성 실패" in r.stderr
