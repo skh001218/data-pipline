@@ -771,3 +771,272 @@ def test_a3_preissue_accepts_when_both_directories_lack_matching_names(a3_preiss
     with ledger.verify_installed_bootstrap(a3_preissue_ledger["installed"]) as verified:
         assert verified["root_path"] == str(paths["root"])
     assert _a3_namespace_snapshot(base) == before
+
+
+@pytest.fixture
+def a2_parser_documents():
+    """실제 파일에 연결되지 않은 A2 문서와 독립 프로젝트 기준을 제공한다."""
+    return {
+        "path_decision": {
+            "schema": "elp-calibration-ledger-path-decision/v1",
+            "decision_id": "합성-경로",
+            "decided_at_utc": "2026-11-20T01:02:03Z",
+            "root_path": "/synthetic-a2/output/root",
+            "config_path": "/synthetic-a2/output/config",
+            "activation_path": "/synthetic-a2/output/activation",
+            "locator_path": "/synthetic-a2/output/locator",
+            "protected_checkout_roots": ["/synthetic-a2/checkout", "/synthetic-a2/checkout-second"],
+            "protected_lake_roots": ["/synthetic-a2/lake"],
+            "hermes_cache_roots": ["/synthetic-a2/cache"],
+            "temp_roots": ["/synthetic-a2/temp"],
+            "lake_root_source": {
+                "env_file": "/synthetic-a2/checkout/.env",
+                "anchor_dir": "/synthetic-a2/checkout",
+                "raw_value": "../lake/./",
+            },
+        },
+        "deployment_trust": {
+            "schema": "elp-calibration-trust/v1",
+            "path_decision_path": "/synthetic-a2/review/path-decision.json",
+            "path_decision_sha256": "c" * 64,
+            "locator_path": "/synthetic-a2/output/locator",
+        },
+        "project_basis": {
+            "path_decision_path": "/synthetic-a2/review/path-decision.json",
+            "path_decision_sha256": "c" * 64,
+            "locator_path": "/synthetic-a2/output/locator",
+        },
+    }
+
+
+@pytest.mark.parametrize("kind", ["path_decision", "deployment_trust"])
+def test_a2_parser_round_trips_strict_utf8_json(a2_parser_documents, kind):
+    payload = a2_parser_documents[kind]
+    raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    expected = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")) + "\n"
+    assert ledger.parse_document(kind, raw) == payload
+    assert ledger.encode_document(kind, payload) == expected.encode("utf-8")
+    assert payload == json.loads(raw)
+
+
+@pytest.mark.parametrize("kind", ["path_decision", "deployment_trust"])
+def test_a2_parser_rejects_strict_json_and_schema_violations(a2_parser_documents, kind):
+    payload = a2_parser_documents[kind]
+    raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    for invalid in (
+        b"\xef\xbb\xbf" + raw,
+        raw.decode().encode("utf-16"),
+        raw.replace(b'": "', b'": "\xff', 1),
+        b'{"schema":null,' + raw[1:],
+        raw.replace(b'": "', b'": NaN, "other": "', 1),
+        raw.replace(b'": "', b'": Infinity, "other": "', 1),
+        raw.decode(),
+        bytearray(raw),
+    ):
+        with pytest.raises(ValueError):
+            ledger.parse_document(kind, invalid)
+
+    variants = [{**payload, "extra": True}, {**payload, "schema": "not-approved"}]
+    variants.extend({name: payload[name] for name in payload if name != key} for key in payload)
+    for invalid in variants:
+        with pytest.raises(ValueError):
+            ledger.parse_document(kind, json.dumps(invalid).encode())
+        with pytest.raises(ValueError):
+            ledger.encode_document(kind, invalid)
+
+
+def test_a2_parser_rejects_duplicate_nested_source_key(a2_parser_documents):
+    raw = json.dumps(a2_parser_documents["path_decision"]).encode()
+    raw = raw.replace(b'"raw_value":', br'"raw_value": "unused", "raw\u005fvalue":')
+    with pytest.raises(ValueError, match="duplicate"):
+        ledger.parse_document("path_decision", raw)
+
+
+@pytest.mark.parametrize("raw_value", ["../lake/./", "/synthetic-a2//lake/./", "//synthetic-a2/lake"])
+def test_a2_parser_normalizes_lake_source_lexically_and_preserves_raw(
+    a2_parser_documents, monkeypatch, tmp_path, raw_value,
+):
+    decision = a2_parser_documents["path_decision"]
+    decision["lake_root_source"]["raw_value"] = raw_value
+    raw = json.dumps(decision).encode()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("LAKE_ROOT", "/synthetic-a2/different")
+    monkeypatch.setattr(sys, "argv", ["synthetic", "--path-decision", "/synthetic-a2/different"])
+
+    def deny_lookup(*_args, **_kwargs):
+        pytest.fail("정적 검증 중 파일 또는 환경 조회 시도")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("builtins.open", deny_lookup)
+        for name in ("open", "stat", "lstat", "getcwd", "getenv", "readlink", "mkdir"):
+            patch.setattr(ledger.os, name, deny_lookup)
+        parsed = ledger.parse_document("path_decision", raw)
+        encoded = ledger.encode_document("path_decision", decision)
+    assert parsed == json.loads(encoded) == json.loads(raw)
+    assert parsed["lake_root_source"]["raw_value"] == raw_value
+
+
+@pytest.mark.parametrize("group", [
+    "protected_checkout_roots", "protected_lake_roots", "hermes_cache_roots", "temp_roots",
+])
+def test_a2_parser_requires_nonempty_sorted_unique_canonical_root_lists(a2_parser_documents, group):
+    decision = a2_parser_documents["path_decision"]
+    path = decision[group][0]
+    for invalid in (
+        [], [path + "-z", path], [path, path], [path, True],
+        [path[1:]], [path + "/"], [path + "/../elsewhere"], [path + "//sub"], [path + "/./sub"],
+    ):
+        payload = {**decision, group: invalid}
+        with pytest.raises(ValueError):
+            ledger.parse_document("path_decision", json.dumps(payload).encode())
+        with pytest.raises(ValueError):
+            ledger.encode_document("path_decision", payload)
+    with pytest.raises(ValueError):
+        ledger.encode_document("path_decision", {**decision, group: (path,)})
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("decision_id", False),
+    ("decided_at_utc", "2026-11-20T01:02:03+00:00"),
+    ("decided_at_utc", "2026-02-30T01:02:03Z"),
+    ("root_path", "relative"),
+    ("config_path", "/synthetic-a2/./config"),
+    ("activation_path", "/synthetic-a2/activation/"),
+    ("locator_path", "/synthetic-a2/locator\0"),
+])
+def test_a2_parser_rejects_invalid_decision_scalar(a2_parser_documents, field, value):
+    payload = {**a2_parser_documents["path_decision"], field: value}
+    with pytest.raises(ValueError):
+        ledger.parse_document("path_decision", json.dumps(payload).encode())
+    with pytest.raises(ValueError):
+        ledger.encode_document("path_decision", payload)
+
+
+@pytest.mark.parametrize("update", [
+    {"env_file": "/synthetic-a2/checkout-second/.env"},
+    {"env_file": "/synthetic-a2/checkout/.env.example"},
+    {"env_file": "/synthetic-a2/checkout/sub/.env", "anchor_dir": "/synthetic-a2/checkout/sub"},
+    {"env_file": "relative/.env"},
+    {"anchor_dir": "/synthetic-a2/checkout/."},
+    {"raw_value": "../different-lake"},
+    {"raw_value": True},
+    {"extra": "unexpected"},
+])
+def test_a2_parser_rejects_invalid_lake_source(a2_parser_documents, update):
+    decision = a2_parser_documents["path_decision"]
+    payload = {**decision, "lake_root_source": {**decision["lake_root_source"], **update}}
+    with pytest.raises(ValueError):
+        ledger.parse_document("path_decision", json.dumps(payload).encode())
+
+
+@pytest.mark.parametrize("key", ["env_file", "anchor_dir", "raw_value"])
+def test_a2_parser_rejects_missing_lake_source_key(a2_parser_documents, key):
+    decision = a2_parser_documents["path_decision"]
+    del decision["lake_root_source"][key]
+    with pytest.raises(ValueError):
+        ledger.encode_document("path_decision", decision)
+
+
+@pytest.mark.parametrize("target", ["root_path", "config_path", "activation_path", "locator_path"])
+def test_a2_parser_rejects_protected_or_repeated_target_paths(a2_parser_documents, target):
+    decision = a2_parser_documents["path_decision"]
+    for root in ("/synthetic-a2/checkout", "/synthetic-a2/lake", "/synthetic-a2/cache", "/synthetic-a2/temp"):
+        for path in (root, root + "/nested"):
+            with pytest.raises(ValueError):
+                ledger.parse_document("path_decision", json.dumps({**decision, target: path}).encode())
+        assert ledger.parse_document(
+            "path_decision", json.dumps({**decision, target: root + "-sibling"}).encode(),
+        )[target] == root + "-sibling"
+    for other in ("root_path", "config_path", "activation_path", "locator_path"):
+        if target != other:
+            with pytest.raises(ValueError):
+                ledger.encode_document("path_decision", {**decision, target: decision[other]})
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("path_decision_path", "relative"),
+    ("path_decision_path", "/synthetic-a2//path-decision"),
+    ("path_decision_sha256", "A" * 64),
+    ("path_decision_sha256", "a" * 63),
+    ("path_decision_sha256", True),
+    ("locator_path", "/synthetic-a2/../locator"),
+])
+def test_a2_parser_rejects_invalid_deployment_trust_value(a2_parser_documents, field, value):
+    trust = {**a2_parser_documents["deployment_trust"], field: value}
+    with pytest.raises(ValueError):
+        ledger.parse_document("deployment_trust", json.dumps(trust).encode())
+    with pytest.raises(ValueError):
+        ledger.encode_document("deployment_trust", trust)
+
+
+def test_a2_parser_binds_deployment_copy_to_all_three_external_values(a2_parser_documents):
+    validate = _require_ledger_behavior("validate_project_binding")
+    basis = a2_parser_documents["project_basis"]
+    trust = a2_parser_documents["deployment_trust"]
+    before = json.dumps(a2_parser_documents, sort_keys=True)
+    assert validate(basis, trust) is None
+    assert json.dumps(a2_parser_documents, sort_keys=True) == before
+
+    for field, other_value in (
+        ("path_decision_path", "/synthetic-a2/review/different-decision.json"),
+        ("path_decision_sha256", "e" * 64),
+        ("locator_path", "/synthetic-a2/output/different-locator"),
+    ):
+        with pytest.raises(ValueError):
+            validate(basis, {**trust, field: other_value})
+        with pytest.raises(ValueError):
+            validate({key: value for key, value in basis.items() if key != field}, trust)
+    for invalid in (None, {}, trust, {**basis, "path_decision_sha256": True}):
+        with pytest.raises(ValueError):
+            validate(invalid, trust)
+    with pytest.raises(ValueError):
+        validate(basis, None)
+
+
+@pytest.fixture
+def a2_binding_documents():
+    """A2-2의 소비 문서와 locator 선택 인자를 제공한다."""
+    return {
+        **_document_examples(Path("/synthetic-a2/output")),
+        "locator_path": "/synthetic-a2/output/locator",
+    }
+
+
+def test_a2_parser_accepts_all_decision_bindings_without_mutation(a2_parser_documents, a2_binding_documents):
+    validate = _require_ledger_behavior("validate_decision_bindings")
+    decision = a2_parser_documents["path_decision"]
+    before = json.dumps([decision, a2_binding_documents], sort_keys=True)
+    assert validate(decision, **a2_binding_documents) is None
+    assert json.dumps([decision, a2_binding_documents], sort_keys=True) == before
+
+
+@pytest.mark.parametrize(("document", "field", "value"), [
+    ("record", "root", "/synthetic-a2/different"),
+    ("config", "root", "/synthetic-a2/different"),
+    ("activation", "root_path", "/synthetic-a2/different"),
+    ("record", "config_path", "/synthetic-a2/different"),
+    ("activation", "config_path", "/synthetic-a2/different"),
+    ("locator", "activation_path", "/synthetic-a2/different"),
+    ("record", "path_decision_id", "다른-경로"),
+    ("config", "path_decision_id", "다른-경로"),
+    ("activation", "path_decision_id", "다른-경로"),
+])
+def test_a2_parser_rejects_each_mismatched_decision_document_binding(
+    a2_parser_documents, a2_binding_documents, document, field, value,
+):
+    validate = _require_ledger_behavior("validate_decision_bindings")
+    decision = a2_parser_documents["path_decision"]
+    a2_binding_documents[document][field] = value
+    with pytest.raises(ValueError):
+        validate(decision, **a2_binding_documents)
+    del a2_binding_documents[document][field]
+    with pytest.raises(ValueError):
+        validate(decision, **a2_binding_documents)
+
+
+def test_a2_parser_requires_the_explicit_locator_path(a2_parser_documents, a2_binding_documents):
+    validate = _require_ledger_behavior("validate_decision_bindings")
+    for value in (None, "/synthetic-a2/different", "/synthetic-a2/output/./locator"):
+        a2_binding_documents["locator_path"] = value
+        with pytest.raises(ValueError):
+            validate(a2_parser_documents["path_decision"], **a2_binding_documents)
