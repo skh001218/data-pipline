@@ -31,6 +31,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--raw-name", required=True)
     parser.add_argument("--expected-sha256", required=True)
     parser.add_argument("--run-id", required=True)
+    parser.add_argument("--code-version", required=True, help="실행 코드 버전")
     parser.add_argument("--conninfo-env", required=True, type=_env_name, help="DB 연결 정보의 환경 변수 이름")
     parser.add_argument("--spill-dir-name", required=True)
     for option in (
@@ -51,7 +52,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         backend = LocalBackend(args.lake_root, policy=DatasetPolicy("real"))
         result = run_monthly_pipeline(
-            backend, args.raw_name, args.expected_sha256, args.run_id, conninfo=conninfo,
+            backend, args.raw_name, args.expected_sha256, args.run_id,
+            code_version=args.code_version, conninfo=conninfo,
             batch_rows=args.batch_rows, max_uncompressed_bytes=args.max_uncompressed_bytes,
             memory_limit_bytes=args.memory_limit_bytes, max_spill_bytes=args.max_spill_bytes,
             max_output_bytes=args.max_output_bytes, min_free_bytes=args.min_free_bytes,
@@ -64,11 +66,11 @@ def main(argv: list[str] | None = None) -> int:
             "diagnostic_types": [type(item).__name__ for item in error.diagnostics],
         }), file=sys.stderr)
         return 1
-    except Exception as error:
+    except (Exception, KeyboardInterrupt) as error:
         print(json.dumps({
             "error": "execution_error", "run_id": args.run_id, "cause_type": type(error).__name__,
         }), file=sys.stderr)
-        return 1
+        return 130 if isinstance(error, KeyboardInterrupt) else 1
 
     print(json.dumps({
         "state": result.state.value, "run_id": result.run.run_id,

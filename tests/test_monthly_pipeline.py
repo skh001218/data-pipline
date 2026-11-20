@@ -16,7 +16,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from lake_io import (
-    ActivationState, DatasetPolicy, LocalBackend, active_bronze_run, read_bronze_run,
+    ActivationState, BronzePublishError, DatasetPolicy, LocalBackend, active_bronze_run, read_bronze_run,
     reading_bronze_snapshot,
 )
 from lake_io import run_budget
@@ -44,6 +44,7 @@ LIMITS = {
     "spill_dir_name": "duckdb",
 }
 CONNINFO = "fixture-only"
+CODE_VERSION = "synthetic-monthly-v15"
 
 
 @pytest.fixture
@@ -90,7 +91,8 @@ def run(backend, raw, digest, run_id="fixture-run", **limits):
     from ingest.pipeline import run_monthly_pipeline
 
     return run_monthly_pipeline(
-        backend, raw.name, digest, run_id, conninfo=CONNINFO, **(LIMITS | limits),
+        backend, raw.name, digest, run_id, conninfo=CONNINFO,
+        **({"code_version": CODE_VERSION} | LIMITS | limits),
     )
 
 
@@ -121,6 +123,9 @@ def test_round_trip_from_raw_after_context_exit(backend, tmp_path, local_lock_do
 
     assert result.state is ActivationState.CONFIRMED
     assert not result.diagnostics
+    namespace = backend.data / "_manifests"
+    assert (namespace / "_claims" / "fixture-run.json").is_file()
+    assert not (namespace / "_bronze_run_ids" / "fixture-run.json").exists()
     with reading_bronze_snapshot(backend, "fixture-reader", digest) as snapshot:
         assert snapshot.run == result.run
         assert snapshot.run.checks.source_records == len(ROWS)
@@ -277,6 +282,26 @@ def test_raw_change_at_exit_stops_before_intermediate_read(backend, prior, monke
     with pytest.raises(RawIntegrityError, match="SHA-256"):
         run(backend, raw, digest)
     list_files.assert_not_called()
+
+
+def test_partial_csv_consumption_stops_before_intermediate_read(backend, tmp_path, monkeypatch):
+    from ingest import pipeline
+    from ingest.intermediate import IntermediateStageResult
+
+    raw, digest = store(backend, tmp_path, "gzip", csv_bytes(ROWS))
+    list_files, publish = Mock(), Mock()
+
+    def stop_early(backend, run_id, source_file_id, records, **kwargs):
+        next(records)
+        return IntermediateStageResult(row_count=1, file_count=1)
+
+    monkeypatch.setattr(pipeline, "stage_records", stop_early)
+    monkeypatch.setattr(pipeline, "list_staging_parquets", list_files)
+    monkeypatch.setattr(pipeline, "publish_bronze_run", publish)
+    with pytest.raises(ValueError, match="전체 CSV"):
+        run(backend, raw, digest)
+    list_files.assert_not_called()
+    publish.assert_not_called()
 
 
 @pytest.mark.parametrize("when", ["initial", "intermediate", "final"])
@@ -440,3 +465,85 @@ def test_final_batch_crosses_output_limit_at_run_budget_checkpoint(backend, prio
         ("bronze_real", f"source_file_id={digest}"), ("bronze_real", "event_date=2019-10-01"),
         ("quarantine_bronze_split", f"source_file_id={digest}"),
     }
+
+
+def test_baseline_change_during_gate_rejects_stale_run(backend, tmp_path, local_lock_doubles, monkeypatch):
+    from ingest import pipeline
+    from ingest.run_execution import ExecutionState, RunExecutionError
+
+    raw, digest = store(backend, tmp_path, "zip", csv_bytes(ROWS))
+    original = run(backend, raw, digest, "original").run
+    gate, publish = pipeline.validate_split_staging, pipeline.publish_bronze_run
+    executions, winners = [], []
+
+    def activate_during_gate(backend, run_id, source, **kwargs):
+        checked = gate(backend, run_id, source, **kwargs)
+        if run_id == "stale":
+            assert active_bronze_run(backend, digest) == original
+            winners.append(run(backend, raw, digest, "winner").run)
+        return checked
+
+    def capture(*args, execution, **kwargs):
+        if execution.run_id == "stale":
+            executions.append(execution)
+        return publish(*args, execution=execution, **kwargs)
+
+    monkeypatch.setattr(pipeline, "validate_split_staging", activate_during_gate)
+    monkeypatch.setattr(pipeline, "publish_bronze_run", capture)
+    with pytest.raises(BronzePublishError) as caught:
+        run(backend, raw, digest, "stale")
+
+    assert caught.value.state is ActivationState.NOT_ACTIVATED
+    assert isinstance(caught.value.__cause__, RunExecutionError)
+    assert "기준값" in str(caught.value.__cause__)
+    assert len(executions) == 1
+    assert executions[0].state is ExecutionState.ABORTED
+    assert len(winners) == 1
+    with reading_bronze_snapshot(backend, "baseline-reader", digest) as snapshot:
+        assert snapshot.run == winners[0]
+        assert all(path.is_file() for files in snapshot.files for path in files)
+    assert local_lock_doubles == []
+
+
+def test_actual_publication_failure_cannot_retry_same_execution(
+    backend, tmp_path, local_lock_doubles, monkeypatch,
+):
+    from ingest import pipeline
+    from ingest.run_execution import ExecutionState, RunExecutionError
+    from lake_io import bronze_runs
+
+    raw, digest = store(backend, tmp_path, "zip", csv_bytes(ROWS))
+    original = run(backend, raw, digest, "original").run
+    publish, move = pipeline.publish_bronze_run, backend._publish
+    calls, publications = [], []
+    error = OSError("synthetic failure between partition publications")
+    replace_pointer = Mock(side_effect=AssertionError("실패 실행의 포인터 교체 시도"))
+
+    def fail_after_move(*args, **kwargs):
+        calls.append(args)
+        if len(calls) == 2:
+            raise error
+        return move(*args, **kwargs)
+
+    def capture(*args, **kwargs):
+        publications.append((args, kwargs))
+        return publish(*args, **kwargs)
+
+    monkeypatch.setattr(backend, "_publish", fail_after_move)
+    monkeypatch.setattr(pipeline, "publish_bronze_run", capture)
+    monkeypatch.setattr(bronze_runs._Activation, "replace", replace_pointer)
+    with pytest.raises(BronzePublishError) as caught:
+        run(backend, raw, digest, "failed")
+
+    assert caught.value.state is ActivationState.NOT_ACTIVATED
+    assert caught.value.__cause__ is error
+    assert len(publications) == 1
+    args, kwargs = publications[0]
+    assert kwargs["execution"].state is ExecutionState.ABORTED
+    with pytest.raises(RunExecutionError):
+        publish(*args, **kwargs)
+    replace_pointer.assert_not_called()
+    assert len(calls) == 2
+    assert read_bronze_run(backend, "failed") is None
+    assert active_bronze_run(backend, digest) == original
+    assert local_lock_doubles == []
