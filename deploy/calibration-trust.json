@@ -1,0 +1,6 @@
+{
+  "schema": "elp-calibration-trust/v1",
+  "path_decision_path": "/home/skh/.local/state/elp-calibration/decision/path-decision.json",
+  "path_decision_sha256": "007ac20796e7d64e85cbd44c93d8dafc36045aa8f53e5f28e0bca9ab8fcaa274",
+  "locator_path": "/home/skh/.local/state/elp-calibration/locator/locator.json"
+}
