@@ -13,6 +13,7 @@ from threading import Barrier, Lock
 import pytest
 
 from scripts import resource_calibration_once as once
+from test_resource_calibration_once import install_synthetic_ledger
 
 
 def test_limits_preserve_output_and_recalculate_for_u():
@@ -586,7 +587,7 @@ def synthetic_packet(tmp_path, v1_documents):
     project = Path(__file__).resolve().parents[1]
     code = tmp_path / "synthetic-code"
     files = {}
-    for name in sorted(once._REQUIRED_DEPLOYMENT):
+    for name in sorted(once._REQUIRED_DEPLOYMENT - {"deploy/calibration-trust.json"}):
         copy = code / name
         copy.parent.mkdir(parents=True, exist_ok=True)
         copy.write_bytes((project / name).read_bytes())
@@ -594,10 +595,16 @@ def synthetic_packet(tmp_path, v1_documents):
     receipt["deployment"].update(code_root=str(code), files_sha256=files)
     for name in ("source", "diag", "ledger", "result"):
         (tmp_path / name).mkdir()
+    files["deploy/calibration-trust.json"] = install_synthetic_ledger(
+        code, tmp_path / "ledger", tmp_path / "source",
+    )
     plan["source"].update(root=str(tmp_path / "source"), raw_name="synthetic.zip", sha256="a" * 64)
     plan.update(diagnostic_root=str(tmp_path / "diag/new"), output_fs_anchor=str(tmp_path / "diag"),
                 result_path=str(tmp_path / "result/new.json"))
-    receipt["single_use"]["marker_path"] = str(tmp_path / "ledger/new.json")
+    allowance = receipt["operating_authorization"]["allowance_id"]
+    receipt["single_use"]["marker_path"] = str(
+        tmp_path / "ledger" / f"allowance-{sha256(allowance.encode('utf-8')).hexdigest()}.json"
+    )
     previous = _previous_success(plan["source"])
     previous["parameters"]["diagnostic_root"] = str(tmp_path / "diag/historical-5m")
     # 이 부수 포인터가 존재하지 않아도 검증 시 열지 않는다.
@@ -846,10 +853,10 @@ def test_staged_concurrent_claim_never_reloads_replaced_plan(staged_runtime, mon
     original = module.acquire_marker
     calls = []
 
-    def claim(path, payload):
+    def claim(path, payload, *, parent_fd):
         """두 합성 실행자가 실제 O_EXCL 경계에서 경쟁하도록 맞춘다."""
         barrier.wait()
-        return original(path, payload)
+        return original(path, payload, parent_fd=parent_fd)
 
     def fake_launch(argv, *, env, cwd):
         """검증 시 고정된 인자만 도달했는지 보고 종료를 흉내 낸다."""
@@ -888,9 +895,12 @@ def test_public_execute_requires_distinct_project_bootstrap(staged_runtime, tmp_
         pytest.fail("프로젝트 ledger 없이 기동했습니다")
 
     monkeypatch.setattr(module, "launch_startup", forbid)
+    trust = json.loads((checked.code_root / "deploy/calibration-trust.json").read_bytes())
+    Path(trust["locator_path"]).unlink()
     config = _repin_synthetic_receipt(tmp_path, receipt)
     assert module.main(["--config", str(config), "--execute"]) == 1
-    assert json.loads(capsys.readouterr().err)["reason"] == "trusted_ledger_root_unconfigured"
+    failure = json.loads(capsys.readouterr().err)
+    assert (failure["reason"], failure["error_type"]) == ("controller_preflight_failed", "FileNotFoundError")
     assert not checked.marker_path.exists() and not checked.result_path.exists()
 
 
@@ -912,7 +922,6 @@ def test_public_execute_uses_exact_allowance_slot_and_does_not_accept_reissued_a
         calls.append(argv)
         return subprocess.CompletedProcess(argv, -15, "", "")
 
-    monkeypatch.setattr(module, "load_trusted_context", lambda: module.TrustedContext(ledger), raising=False)
     monkeypatch.setattr(module, "observe_resources", lambda path: (10_000_000_001, 100_000_000_001, 50_000_000_000))
     monkeypatch.setattr(module, "launch_startup", fake_launch)
     assert module.main(["--config", str(config), "--execute"]) == 1
@@ -1024,7 +1033,7 @@ def test_result_close_error_keeps_child_failure(staged_runtime, monkeypatch):
 def test_claim_unknown_probe_error_preserves_open_failure(staged_runtime, monkeypatch):
     """생성 응답과 재조회가 모두 실패하면 미소진으로 단정하지 않는다."""
     module, checked, _, _ = staged_runtime
-    real_open, real_lstat = os.open, Path.lstat
+    real_open, real_stat = os.open, os.stat
     calls = []
     opening_failed = False
 
@@ -1036,14 +1045,14 @@ def test_claim_unknown_probe_error_preserves_open_failure(staged_runtime, monkey
             raise InterruptedError("synthetic-private-open")
         return real_open(path, flags, *args, **kwargs)
 
-    def lstat(path, *args, **kwargs):
-        """실패 이후 marker 상태를 볼 수 없는 경계를 만든다."""
-        if opening_failed and Path(path) == checked.marker_path:
+    def stat(path, *args, **kwargs):
+        """실패 이후 같은 root FD에서 marker 상태를 볼 수 없는 경계를 만든다."""
+        if opening_failed and path == checked.marker_path.name and kwargs.get("dir_fd") is not None:
             raise PermissionError("synthetic-private-probe")
-        return real_lstat(path, *args, **kwargs)
+        return real_stat(path, *args, **kwargs)
 
     monkeypatch.setattr(module.os, "open", open_path)
-    monkeypatch.setattr(Path, "lstat", lstat)
+    monkeypatch.setattr(module.os, "stat", stat)
     monkeypatch.setattr(module, "observe_resources", lambda _: calls.append("live"))
     monkeypatch.setattr(module, "launch_startup", lambda *args, **kwargs: calls.append("launch"))
     result = module._consume_authorized_attempt(checked)
@@ -1079,7 +1088,6 @@ def test_c2_public_execute_keeps_inconsistent_sample_success_and_consumes_marker
                         data_free_bytes=50_000_000_000)
         return subprocess.CompletedProcess(argv, 0, json.dumps(measured), "")
 
-    monkeypatch.setattr(module, "load_trusted_context", lambda: module.TrustedContext(ledger))
     monkeypatch.setattr(module, "observe_resources", lambda _: (12_000_000_000, 100_000_000_001, 50_000_000_000))
     monkeypatch.setattr(module, "launch_startup", fake_launch)
     arguments = ["--config", str(config), "--execute"]
@@ -1096,3 +1104,24 @@ def test_c2_public_execute_keeps_inconsistent_sample_success_and_consumes_marker
     assert result["allowed_attempt_consumed"] is True and result["automatic_retry"] is False
     assert marker.is_file() and not checked.diagnostic_root.exists()
     assert module.main(arguments) == 1 and len(calls) == 1
+
+
+def test_a5_directory_walk_preserves_open_failure_across_close_failure(tmp_path, monkeypatch):
+    """경로 성분 열기 실패와 검증 부모 close 실패가 겹쳐도 최초 오류를 유지한다."""
+    observed = tmp_path.stat()
+    real_close = os.close
+    closed = []
+
+    def close(fd):
+        """합성 부모 FD를 실제 닫은 뒤 반환 오류를 한 번 주입한다."""
+        info = os.fstat(fd)
+        real_close(fd)
+        if (info.st_dev, info.st_ino) == (observed.st_dev, observed.st_ino):
+            closed.append(fd)
+            raise PermissionError("synthetic-private-parent-close")
+
+    monkeypatch.setattr(os, "close", close)
+    with pytest.raises(FileNotFoundError):
+        with once._open_directory_path(tmp_path / "missing"):
+            pytest.fail("없는 합성 디렉터리가 열렸습니다")
+    assert len(closed) == 1
