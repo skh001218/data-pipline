@@ -1,9 +1,11 @@
 """일반 합성 파일에 대해 ledger의 fd I/O 경계를 검산한다."""
 
 from hashlib import sha256
+import json
 import os
 from pathlib import Path
 import stat
+import sys
 
 import pytest
 
@@ -161,3 +163,611 @@ def test_file_fsync_primary_beats_actual_close_then_error(tmp_path, monkeypatch)
     assert state["cleanup_error_types"] == ["PermissionError"]
     assert state["install_attempted"] is False and not (tmp_path / "sample").exists()
     assert (tmp_path / state["temp_name"]).is_file()
+
+
+def _require_ledger_behavior(name):
+    """신규 공개 동작을 시험 본문에서만 호출해 수집 오류와 구분한다."""
+    implementation = getattr(ledger, name, None)
+    if implementation is None:
+        pytest.fail(f"{name} 동작 미구현", pytrace=False)
+    return implementation
+
+
+def _synthetic_policy(base):
+    """격리된 합성 namespace의 보호 집합을 준비한다."""
+    return {
+        key: [str(base / name)]
+        for key, name in (
+            ("protected_checkout_roots", "other-checkout"),
+            ("protected_lake_roots", "lake"),
+            ("hermes_cache_roots", "cache"),
+            ("temp_roots", "temp"),
+        )
+    }
+
+
+def _document_examples(base):
+    """v4의 네 문서와 SHA가 아닌 tool revision 예시를 반환한다."""
+    config = str(base / "config")
+    root = str(base / "root")
+    return {
+        "record": {
+            "schema": "elp-calibration-ledger-bootstrap/v1",
+            "root": root, "config_path": config, "created_at_utc": "2026-11-20T01:02:03Z",
+            "uid": os.getuid(), "path_decision_id": "합성-경로",
+            "tool": {"path": "scripts/example.py", "sha256": "a" * 64, "git_commit": "e8cb72b9"},
+        },
+        "config": {
+            "schema": "elp-calibration-ledger-config/v1", "root": root,
+            "bootstrap_record_sha256": "a" * 64, "path_decision_id": "합성-경로",
+        },
+        "activation": {
+            "schema": "elp-calibration-ledger-activation/v1", "decision_id": "합성-발급",
+            "path_decision_id": "합성-경로", "config_path": config, "config_sha256": "b" * 64,
+            "record_sha256": "a" * 64, "root_path": root, "root_dev": 1, "root_ino": 2,
+            "verified_at_utc": "2026-11-20T01:02:03.123456789Z",
+        },
+        "locator": {
+            "schema": "elp-calibration-ledger-locator/v1",
+            "activation_path": str(base / "activation"), "activation_sha256": "c" * 64,
+        },
+    }
+
+
+def test_policy_protects_equal_and_descendant_paths_independently(tmp_path, monkeypatch):
+    validate = _require_ledger_behavior("validate_protected_paths")
+    protected = _synthetic_policy(tmp_path)
+    code_root = str(tmp_path / "synthetic-code-root")
+    for name in ("HOME", "TMPDIR", "TMP", "TEMP"):
+        monkeypatch.setenv(name, str(tmp_path / "different-ambient-value"))
+    monkeypatch.chdir(tmp_path)
+    # 경로 정책은 현재 실행 환경을 다시 조회하지 않는다.
+    monkeypatch.setattr(sys, "argv", ["synthetic", "--root", str(tmp_path / "elsewhere")])
+    roots = [value[0] for value in protected.values()] + [code_root]
+    for root in roots:
+        for path in (root, root + "/nested/path"):
+            with pytest.raises(ValueError, match="protected"):
+                validate([path], protected_sets=protected, code_root=code_root)
+        validate([root + "-sibling/file"], protected_sets=protected, code_root=code_root)
+    checkout = Path(__file__).resolve().parents[1]
+    target = str(checkout / "synthetic-protected-probe")
+    with pytest.raises(ValueError, match="protected"):
+        validate([target], protected_sets=protected, code_root=str(checkout))
+    sibling = checkout.with_name(checkout.name + "-sibling")
+    validate([str(sibling / "synthetic-unprotected-probe")], protected_sets=protected, code_root=str(checkout))
+
+
+@pytest.mark.parametrize("invalid", ["missing", "extra", "empty", "string", "integer",
+                                    "relative", "double_slash", "dot", "trailing_slash"])
+def test_policy_rejects_each_malformed_protection_group(tmp_path, invalid):
+    validate = _require_ledger_behavior("validate_protected_paths")
+    protected = _synthetic_policy(tmp_path)
+    for group in protected:
+        supplied = protected.copy()
+        if invalid == "missing":
+            supplied.pop(group)
+        elif invalid == "extra":
+            supplied["unknown"] = [str(tmp_path)]
+        else:
+            supplied[group] = {
+                "empty": [], "string": str(tmp_path), "integer": [1], "relative": ["relative"],
+                "double_slash": [f"{tmp_path}//alias"], "dot": [f"{tmp_path}/../other"],
+                "trailing_slash": [f"{tmp_path}/"],
+            }[invalid]
+        with pytest.raises(ValueError):
+            validate([str(tmp_path / "target")], protected_sets=supplied,
+                     code_root=str(tmp_path / "synthetic-code-root"))
+
+
+@pytest.mark.parametrize("kind", ["record", "config", "activation", "locator"])
+def test_documents_canonical_round_trip(tmp_path, kind):
+    encode = _require_ledger_behavior("encode_document")
+    parse = _require_ledger_behavior("parse_document")
+    payload = _document_examples(tmp_path)[kind]
+    expected = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    assert encode(kind, payload) == (expected + "\n").encode("utf-8")
+    assert parse(kind, encode(kind, payload)) == payload
+
+
+@pytest.mark.parametrize("kind", ["record", "config", "activation", "locator"])
+def test_documents_reject_non_exact_shape_and_strict_byte_violations(tmp_path, kind):
+    parse = _require_ledger_behavior("parse_document")
+    encode = _require_ledger_behavior("encode_document")
+    payload = _document_examples(tmp_path)[kind]
+    raw = json.dumps(payload).encode()
+    invalid_payloads = [
+        dict(payload, extra=1), dict(payload, schema=payload["schema"].replace("v1", "v2")),
+        {k: v for k, v in payload.items() if k != "schema"},
+    ]
+    for changed in invalid_payloads:
+        with pytest.raises(ValueError):
+            parse(kind, json.dumps(changed).encode())
+        with pytest.raises(ValueError):
+            encode(kind, changed)
+    forms = [b"\xef\xbb\xbf" + raw, b"\xff" + raw, raw.decode().encode("utf-16"), b"[]",
+             b'{"schema":null,' + raw[1:], b'{"bad":NaN}', b'{"bad":Infinity}',
+             b'{"bad":-Infinity}', raw + b"{}", bytearray(raw)]
+    for invalid in forms:
+        with pytest.raises(ValueError):
+            parse(kind, invalid)
+    with pytest.raises(ValueError):
+        parse("unsupported", raw)
+
+
+@pytest.mark.parametrize(("kind", "field", "value"), [
+    ("record", "uid", True), ("activation", "root_dev", False), ("activation", "root_ino", 2.0),
+    ("record", "created_at_utc", "2026-02-30T01:02:03Z"),
+    ("record", "created_at_utc", "2026-11-20T01:02:03+00:00"),
+    ("activation", "verified_at_utc", "2026-11-20 01:02:03Z"),
+    ("activation", "verified_at_utc", "2026-11-20Z"),
+    ("config", "bootstrap_record_sha256", "A" * 64),
+    ("activation", "config_sha256", "a" * 63), ("activation", "record_sha256", "g" * 64),
+    ("locator", "activation_sha256", "a" * 64 + "\n"), ("locator", "activation_path", "relative"),
+    ("config", "root", "/relative/../alias"), ("record", "path_decision_id", "\ud800"),
+    ("record", "tool", {"path": "test", "sha256": "a" * 64, "git_commit": 42}),
+    ("record", "tool", {"path": "test", "sha256": "A" * 64, "git_commit": "rev"}),
+    ("record", "tool", {"path": "test", "sha256": "a" * 64, "git_commit": "rev", "extra": 1}),
+    ("record", "tool", {"path": "test", "sha256": "a" * 64}),
+])
+def test_documents_reject_invalid_field_values(tmp_path, kind, field, value):
+    parse = _require_ledger_behavior("parse_document")
+    encode = _require_ledger_behavior("encode_document")
+    payload = dict(_document_examples(tmp_path)[kind], **{field: value})
+    with pytest.raises(ValueError):
+        parse(kind, json.dumps(payload).encode())
+    with pytest.raises(ValueError):
+        encode(kind, payload)
+
+
+def test_documents_reject_duplicate_key_inside_tool(tmp_path):
+    parse = _require_ledger_behavior("parse_document")
+    raw = json.dumps(_document_examples(tmp_path)["record"]).encode()
+    raw = raw.replace(b'"tool": {', b'"tool": {"path": "duplicate",')
+    with pytest.raises(ValueError, match="duplicate"):
+        parse("record", raw)
+
+
+def _fixture_document(path, payload):
+    """검증기와 독립적으로 합성 문서 바이트와 시험 기대 SHA를 만든다."""
+    content = json.dumps(payload, ensure_ascii=False).encode()
+    path.write_bytes(content)
+    path.chmod(0o600)
+    return sha256(content).hexdigest()
+
+
+@pytest.fixture
+def synthetic_ledger(tmp_path):
+    """격리된 합성 namespace에 분리된 네 경로를 준비한다."""
+    docs = _document_examples(tmp_path)
+    root = tmp_path / "root"
+    root.mkdir(mode=0o700)
+    paths = {
+        "root": root, "record": root / "bootstrap-record.json", "config": tmp_path / "config",
+        "activation": tmp_path / "activation", "locator": tmp_path / "locator",
+    }
+
+    def write_chain():
+        """바이트 기대값과 identity가 서로 연결된 시험 데이터를 쓴다."""
+        docs["config"]["bootstrap_record_sha256"] = _fixture_document(paths["record"], docs["record"])
+        config_sha = _fixture_document(paths["config"], docs["config"])
+        info = root.stat()
+        docs["activation"].update(config_sha256=config_sha, root_dev=info.st_dev, root_ino=info.st_ino,
+                                  record_sha256=docs["config"]["bootstrap_record_sha256"])
+        docs["locator"]["activation_sha256"] = _fixture_document(paths["activation"], docs["activation"])
+        _fixture_document(paths["locator"], docs["locator"])
+
+    write_chain()
+    common = {
+        "config_path": str(paths["config"]), "path_decision_id": docs["config"]["path_decision_id"],
+        "protected_sets": _synthetic_policy(tmp_path), "code_root": str(tmp_path / "synthetic-code"),
+    }
+    return {
+        "docs": docs, "paths": paths, "write_chain": write_chain,
+        "activated": dict(common, locator_path=str(paths["locator"])),
+        "installed": dict(
+            common, root_path=str(root), expected_config_sha256=docs["activation"]["config_sha256"],
+            expected_record_sha256=docs["activation"]["record_sha256"],
+            expected_root_dev=docs["activation"]["root_dev"], expected_root_ino=docs["activation"]["root_ino"],
+        ),
+    }
+
+
+def test_verify_installed_holds_root_fd_until_context_exit(synthetic_ledger):
+    verify = _require_ledger_behavior("verify_installed_bootstrap")
+    paths, context = synthetic_ledger["paths"], synthetic_ledger["installed"]
+    paths["locator"].unlink()
+    paths["activation"].unlink()
+    with verify(context) as verified:
+        fd = verified["root_fd"]
+        info = os.fstat(fd)
+        assert (info.st_dev, info.st_ino) == (context["expected_root_dev"], context["expected_root_ino"])
+        assert verified["record_sha256"] == context["expected_record_sha256"]
+        assert verified["config_sha256"] == context["expected_config_sha256"]
+    with pytest.raises(OSError):
+        os.fstat(fd)
+    assert not paths["locator"].exists() and not paths["activation"].exists()
+
+
+@pytest.mark.parametrize("fault", ["root_temp", "config_temp", "record_sha", "config_sha", "dev", "ino",
+                                   "config_mode", "root_mode", "record_uid", "decision"])
+def test_verify_installed_rejects_inconsistent_preissue_state(synthetic_ledger, fault):
+    verify = _require_ledger_behavior("verify_installed_bootstrap")
+    paths, context = synthetic_ledger["paths"], synthetic_ledger["installed"]
+    if fault in {"root_temp", "config_temp"}:
+        parent = paths["root"] if fault == "root_temp" else paths["config"].parent
+        (parent / ".ledger-synthetic.tmp").touch()
+    elif fault in {"record_sha", "config_sha"}:
+        context["expected_" + fault + "256"] = "0" * 64
+    elif fault in {"dev", "ino"}:
+        context["expected_root_" + fault] += 1
+    elif fault in {"config_mode", "root_mode"}:
+        paths[fault.removesuffix("_mode")].chmod(0o700 if fault == "config_mode" else 0o750)
+    elif fault == "record_uid":
+        record = synthetic_ledger["docs"]["record"]
+        record["uid"] += 1
+        synthetic_ledger["write_chain"]()
+        context["expected_record_sha256"] = synthetic_ledger["docs"]["activation"]["record_sha256"]
+        context["expected_config_sha256"] = synthetic_ledger["docs"]["activation"]["config_sha256"]
+    else:
+        context["path_decision_id"] = "다른 결정"
+    with pytest.raises((ValueError, OSError)):
+        with verify(context):
+            pytest.fail("부적합한 선행 설치가 노출됐습니다")
+
+
+def test_verify_activated_opens_fixed_chain_and_keeps_root_pinned(synthetic_ledger, monkeypatch):
+    verify = _require_ledger_behavior("verify_activated_ledger")
+    paths, context = synthetic_ledger["paths"], synthetic_ledger["activated"]
+    marker = "allowance-" + sha256("합성 허용".encode()).hexdigest() + ".json"
+    (paths["root"] / marker).write_bytes(b"synthetic-marker")
+    actual_open = os.open
+    events = []
+    by_name = {path.name for path in paths.values()}
+
+    def observe_open(name, flags, *args, **kwargs):
+        """문서와 root가 dirfd 및 no-follow로 열리는 순서를 기록한다."""
+        if name in by_name:
+            assert flags & os.O_NOFOLLOW and flags & os.O_CLOEXEC
+            assert not flags & (os.O_RDWR | os.O_WRONLY | os.O_CREAT)
+            assert kwargs["dir_fd"] >= 0
+            events.append(name)
+        return actual_open(name, flags, *args, **kwargs)
+
+    context["root_path"] = str(paths["root"].parent / "ignore")
+    with monkeypatch.context() as patch:
+        patch.chdir(paths["root"])
+        patch.setattr(ledger.os, "open", observe_open)
+        with verify(context) as verified:
+            assert events == [paths[k].name for k in ("locator", "activation", "config", "root", "record")]
+            assert verified["root_path"] == str(paths["root"])
+            assert verified["activation_sha256"] == synthetic_ledger["docs"]["locator"]["activation_sha256"]
+            fd = verified["root_fd"]
+            paths["root"].rename(paths["root"].with_suffix(".held"))
+            paths["root"].mkdir(mode=0o700)
+            assert os.stat(marker, dir_fd=fd).st_size == len(b"synthetic-marker")
+    with pytest.raises(OSError):
+        os.fstat(fd)
+
+
+@pytest.mark.parametrize("fault", [
+    "locator_missing", "activation_missing", "config_missing", "root_missing", "record_missing",
+    "locator_bom", "activation_bom_rehashed", "config_bom_rehashed", "activation_digest", "config_digest",
+    "record_digest", "root_dev", "root_ino", "decision", "activation_config_path", "activation_root_path",
+    "activation_record_sha", "root_symlink", "record_symlink", "config_symlink", "record_fifo",
+    "locator_mode", "activation_mode", "config_mode", "record_mode", "root_mode",
+    "record_uid_rehashed", "record_schema_rehashed", "record_type_rehashed", "record_root_rehashed",
+    "record_config_rehashed", "record_decision_rehashed", "wrong_owner", "protected_root",
+    "protected_config", "protected_activation", "protected_locator", "marker_record_tamper",
+])
+def test_verify_activated_rejects_bad_chain_without_mutation(synthetic_ledger, fault, monkeypatch):
+    verify = _require_ledger_behavior("verify_activated_ledger")
+    paths, docs = synthetic_ledger["paths"], synthetic_ledger["docs"]
+    context = synthetic_ledger["activated"]
+    kind, _, action = fault.partition("_")
+    if action == "missing":
+        paths[kind].rename(paths[kind].with_suffix(".hidden"))
+    elif action == "symlink":
+        moved = paths[kind].with_suffix(".moved")
+        paths[kind].rename(moved)
+        paths[kind].symlink_to(moved)
+    elif action == "mode":
+        paths[kind].chmod(0o755 if kind == "root" else 0o644)
+    elif fault == "record_fifo":
+        paths["record"].unlink()
+        os.mkfifo(paths["record"], mode=0o600)
+    elif fault in {"locator_bom", "activation_digest", "config_digest", "record_digest", "marker_record_tamper"}:
+        if fault == "marker_record_tamper":
+            (paths["root"] / ("allowance-" + "0" * 64 + ".json")).touch()
+            kind = "record"
+        paths[kind].write_bytes(b"\xef\xbb\xbf" + paths[kind].read_bytes())
+    elif fault in {"activation_bom_rehashed", "config_bom_rehashed"}:
+        raw = b"\xef\xbb\xbf" + paths[kind].read_bytes()
+        paths[kind].write_bytes(raw)
+        if kind == "config":
+            docs["activation"]["config_sha256"] = sha256(raw).hexdigest()
+            docs["locator"]["activation_sha256"] = _fixture_document(paths["activation"], docs["activation"])
+        else:
+            docs["locator"]["activation_sha256"] = sha256(raw).hexdigest()
+        _fixture_document(paths["locator"], docs["locator"])
+    elif fault.startswith("protected_"):
+        context["protected_sets"]["temp_roots"].append(str(paths[action]))
+    elif fault == "wrong_owner":
+        actual_fstat = os.fstat
+        activation_info = paths["activation"].stat()
+
+        def fstat(fd):
+            """활성화 파일을 연 fd의 uid 불일치를 주입한다."""
+            info = actual_fstat(fd)
+            if (info.st_dev, info.st_ino) == (activation_info.st_dev, activation_info.st_ino):
+                fields = list(info)
+                fields[4] = os.getuid() + 1
+                return os.stat_result(fields)
+            return info
+
+        monkeypatch.setattr(ledger.os, "fstat", fstat)
+    elif action.endswith("_rehashed"):
+        field, value = {
+            "uid": ("uid", os.getuid() + 1), "schema": ("schema", "unsupported"), "type": ("uid", True),
+            "root": ("root", str(paths["root"].with_suffix(".other"))),
+            "config": ("config_path", str(paths["config"].with_suffix(".other"))),
+            "decision": ("path_decision_id", "다른 기록 결정"),
+        }[action.removesuffix("_rehashed")]
+        docs["record"][field] = value
+        synthetic_ledger["write_chain"]()
+    else:
+        field, value = {
+            "root_dev": ("root_dev", docs["activation"]["root_dev"] + 1),
+            "root_ino": ("root_ino", docs["activation"]["root_ino"] + 1),
+            "decision": ("path_decision_id", "다른 활성화 결정"),
+            "activation_config_path": ("config_path", str(paths["config"].with_suffix(".other"))),
+            "activation_root_path": ("root_path", str(paths["root"].with_suffix(".other"))),
+            "activation_record_sha": ("record_sha256", "0" * 64),
+        }[fault]
+        docs["activation"][field] = value
+        docs["locator"]["activation_sha256"] = _fixture_document(paths["activation"], docs["activation"])
+        _fixture_document(paths["locator"], docs["locator"])
+    base = paths["root"].parent
+
+    def snapshot():
+        """합성 namespace의 이름과 메타데이터를 읽는다."""
+        return sorted((p.relative_to(base), p.lstat().st_ino, p.lstat().st_mtime_ns, p.lstat().st_mode)
+                      for p in base.rglob("*"))
+
+    before = snapshot()
+    with pytest.raises((ValueError, OSError)):
+        with verify(context):
+            pytest.fail("검증이 끊긴 ledger가 노출됐습니다")
+    assert snapshot() == before
+
+
+@pytest.mark.parametrize("api, mode", [
+    ("verify_installed_bootstrap", "installed"), ("verify_activated_ledger", "activated"),
+])
+def test_verify_preserves_primary_when_root_fd_close_fails(synthetic_ledger, monkeypatch, api, mode):
+    verify = _require_ledger_behavior(api)
+    real_close = os.close
+    root_fd = None
+    primary = RuntimeError("synthetic-primary")
+    events = []
+
+    def close(fd):
+        """root fd를 실제로 닫고 추가 정리 예외를 한 번 발생시킨다."""
+        real_close(fd)
+        if fd == root_fd:
+            events.append(fd)
+            raise PermissionError("synthetic-cleanup")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ledger.os, "close", close)
+        with pytest.raises(RuntimeError) as caught:
+            with verify(synthetic_ledger[mode]) as verified:
+                root_fd = verified["root_fd"]
+                raise primary
+    assert caught.value is primary and events == [root_fd]
+    assert primary.ledger_io_state["cleanup_error_types"] == ["PermissionError"]
+    with pytest.raises(OSError):
+        os.fstat(root_fd)
+
+
+def test_verify_activated_copies_context_before_opening_locator(synthetic_ledger, monkeypatch):
+    verify = _require_ledger_behavior("verify_activated_ledger")
+    context, paths = synthetic_ledger["activated"], synthetic_ledger["paths"]
+    real_open = os.open
+
+    def open_then_mutate(name, *args, **kwargs):
+        """파일을 열기 시작한 뒤 호출자가 넘긴 입력을 바꾼다."""
+        fd = real_open(name, *args, **kwargs)
+        if name == paths["locator"].name:
+            context["config_path"] = str(paths["config"].with_suffix(".changed"))
+            context["protected_sets"]["temp_roots"].append(str(paths["root"]))
+        return fd
+
+    monkeypatch.setattr(ledger.os, "open", open_then_mutate)
+    with verify(context) as verified:
+        assert verified["config_path"] == str(paths["config"])
+
+
+def test_policy_does_not_apply_a2_order_or_uniqueness_requirements(tmp_path):
+    protected = _synthetic_policy(tmp_path)
+    protected["temp_roots"] = [str(tmp_path / name) for name in ("z-temp", "a-temp", "z-temp")]
+    code_root = str(tmp_path / "synthetic-code")
+    ledger.validate_protected_paths([str(tmp_path / "other")], protected_sets=protected, code_root=code_root)
+    protected["temp_roots"] = ["/"]
+    with pytest.raises(ValueError, match="protected"):
+        ledger.validate_protected_paths([str(tmp_path / "other")], protected_sets=protected, code_root=code_root)
+
+
+@pytest.mark.parametrize("fault", ["symlink_parent", "writable_parent"])
+def test_verify_activated_checks_fixed_locator_parent(synthetic_ledger, fault):
+    context, paths = synthetic_ledger["activated"], synthetic_ledger["paths"]
+    base = paths["locator"].parent
+    parent = base / "locator-parent"
+    if fault == "symlink_parent":
+        parent.symlink_to(base, target_is_directory=True)
+    else:
+        parent.mkdir(mode=0o700)
+        paths["locator"].rename(parent / paths["locator"].name)
+        parent.chmod(0o770)
+    context["locator_path"] = str(parent / paths["locator"].name)
+    with pytest.raises(OSError):
+        with ledger.verify_activated_ledger(context):
+            pytest.fail("부적합한 경로의 locator가 노출됐습니다")
+
+
+def test_verify_activated_rejects_root_name_replacement_during_record_check(synthetic_ledger, monkeypatch):
+    context, paths = synthetic_ledger["activated"], synthetic_ledger["paths"]
+    real_open = os.open
+    moved = paths["root"].with_suffix(".held")
+
+    def open_then_replace_root(name, *args, **kwargs):
+        """기록 fd가 속한 root를 다른 디렉터리로 바꿔치기한다."""
+        fd = real_open(name, *args, **kwargs)
+        if name == paths["record"].name:
+            paths["root"].rename(moved)
+            paths["root"].mkdir(mode=0o700)
+        return fd
+
+    monkeypatch.setattr(ledger.os, "open", open_then_replace_root)
+    with pytest.raises(OSError, match="identity"):
+        with ledger.verify_activated_ledger(context):
+            pytest.fail("교체된 이름을 가진 root가 노출됐습니다")
+    assert (moved / paths["record"].name).is_file()
+    assert not list(paths["root"].iterdir())
+
+
+@pytest.fixture
+def a3_preissue_ledger(synthetic_ledger):
+    """발급 전 상태를 시험할 수 있도록 합성 활성화 문서와 locator를 치운다."""
+    paths = synthetic_ledger["paths"]
+    paths["activation"].unlink()
+    paths["locator"].unlink()
+    return synthetic_ledger
+
+
+def _a3_namespace_snapshot(base):
+    """특수 파일을 열거나 링크를 따라가지 않고 이름·상태·일반 파일 바이트를 읽는다."""
+    snapshot = {}
+    for path in base.rglob("*"):
+        info = path.lstat()
+        data = None
+        if stat.S_ISREG(info.st_mode):
+            data = path.read_bytes()
+        elif stat.S_ISLNK(info.st_mode):
+            data = os.readlink(path)
+        snapshot[path.relative_to(base)] = (info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, data)
+    return snapshot
+
+
+@pytest.mark.parametrize("location", ["root", "config_parent"])
+@pytest.mark.parametrize("entry_type", ["regular", "symlink", "broken_symlink", "fifo", "directory"])
+def test_a3_preissue_rejects_every_matching_entry_without_opening_or_mutation(
+    a3_preissue_ledger, monkeypatch, location, entry_type,
+):
+    """두 fd에서 일치하는 이름은 객체 종류나 귀속에 관계없이 보존하고 거부한다."""
+    paths = a3_preissue_ledger["paths"]
+    base = paths["config"].parent
+    directory = paths["root"] if location == "root" else base
+    entry = directory / ".ledger-unattributed.tmp"
+    if entry_type == "regular":
+        entry.write_bytes(b"synthetic-residue\x00")
+    elif entry_type == "symlink":
+        entry.symlink_to(paths["record"])
+    elif entry_type == "broken_symlink":
+        entry.symlink_to(base / "missing-synthetic-target")
+    elif entry_type == "fifo":
+        os.mkfifo(entry, mode=0o600)
+    else:
+        entry.mkdir(mode=0o700)
+        (entry / "payload").write_bytes(b"synthetic-directory-residue")
+
+    before = _a3_namespace_snapshot(base)
+    target_info = directory.stat()
+    actual_open, actual_listdir = os.open, os.listdir
+    scans = []
+
+    def read_only_open(name, flags, *args, **kwargs):
+        """임시 엔트리 이름이나 쓰기 플래그로 열려고 하면 검증기를 중단한다."""
+        assert Path(name).name != entry.name
+        assert not flags & (os.O_RDWR | os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
+        return actual_open(name, flags, *args, **kwargs)
+
+    def listdir(fd):
+        """경로 문자열 대신 열린 디렉터리 fd를 열거하는지 확인한다."""
+        assert type(fd) is int
+        info = os.fstat(fd)
+        scans.append((info.st_dev, info.st_ino))
+        return actual_listdir(fd)
+
+    def deny_mutation(*_args, **_kwargs):
+        """실패 뒤 자동 삭제·이동·생성은 한 번도 허용하지 않는다."""
+        pytest.fail("발급 전 검증 중 파일 변경 시도")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ledger.os, "open", read_only_open)
+        patch.setattr(ledger.os, "listdir", listdir)
+        for name in ("mkdir", "unlink", "remove", "rmdir", "rename", "replace", "link"):
+            patch.setattr(ledger.os, name, deny_mutation)
+        with pytest.raises(ValueError, match="ledger_bootstrap_temp_present"):
+            with ledger.verify_installed_bootstrap(a3_preissue_ledger["installed"]):
+                pytest.fail("임시 엔트리가 남은 설치를 발급 단계에 넘겼습니다")
+
+    assert (target_info.st_dev, target_info.st_ino) in scans
+    assert _a3_namespace_snapshot(base) == before
+
+
+@pytest.mark.parametrize("location", ["root", "config_parent"])
+def test_a3_preissue_preserves_enumeration_failure_and_cleanup_diagnostic(
+    a3_preissue_ledger, monkeypatch, location,
+):
+    """fd 열거 실패를 빈 목록으로 간주하지 않고 최초 예외와 정리 오류를 보존한다."""
+    paths = a3_preissue_ledger["paths"]
+    base = paths["config"].parent
+    directory = paths["root"] if location == "root" else base
+    target = directory.stat()
+    before = _a3_namespace_snapshot(base)
+    primary = OSError("synthetic-enumeration-failure")
+    actual_close, actual_listdir = os.close, os.listdir
+    failed_fds, closed_fds = [], []
+
+    def listdir(fd):
+        """선택한 디렉터리 fd에서만 열거 오류를 주입한다."""
+        assert type(fd) is int
+        info = os.fstat(fd)
+        if (info.st_dev, info.st_ino) == (target.st_dev, target.st_ino):
+            failed_fds.append(fd)
+            raise primary
+        return actual_listdir(fd)
+
+    def close(fd):
+        """열거에 실패한 fd를 실제로 닫고 별도의 정리 오류를 주입한다."""
+        actual_close(fd)
+        if fd in failed_fds:
+            closed_fds.append(fd)
+            raise PermissionError("synthetic-close-after-enumeration")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ledger.os, "listdir", listdir)
+        patch.setattr(ledger.os, "close", close)
+        with pytest.raises(OSError) as caught:
+            with ledger.verify_installed_bootstrap(a3_preissue_ledger["installed"]):
+                pytest.fail("열거에 실패한 설치를 발급 단계에 넘겼습니다")
+
+    assert caught.value is primary
+    assert len(failed_fds) == 1 and closed_fds == failed_fds
+    assert primary.ledger_io_state["cleanup_error_types"] == ["PermissionError"]
+    with pytest.raises(OSError):
+        os.fstat(failed_fds[0])
+    assert _a3_namespace_snapshot(base) == before
+
+
+def test_a3_preissue_accepts_when_both_directories_lack_matching_names(a3_preissue_ledger):
+    """접두사 또는 접미사만 일치하는 이름을 보존한 채 검증을 완료한다."""
+    paths = a3_preissue_ledger["paths"]
+    base = paths["config"].parent
+    (paths["root"] / ".ledger-synthetic.txt").write_bytes(b"synthetic-nonmatch")
+    (base / "synthetic.tmp").write_bytes(b"synthetic-nonmatch")
+    before = _a3_namespace_snapshot(base)
+
+    with ledger.verify_installed_bootstrap(a3_preissue_ledger["installed"]) as verified:
+        assert verified["root_path"] == str(paths["root"])
+    assert _a3_namespace_snapshot(base) == before
