@@ -373,6 +373,10 @@ _DOCUMENT_SPECS = {
         "temp_roots": _validate_decision_roots, "lake_root_source": _validate_lake_root_source,
     }),
     "deployment_trust": ("elp-calibration-trust/v1", {"schema": _require_text, **_PROJECT_BINDING_FIELDS}),
+    "basis_attestation": ("elp-calibration-project-basis/v1", {
+        "schema": _require_text, "decision_id": _require_text, **_PROJECT_BINDING_FIELDS,
+        "expected_trust_copy_sha256": _require_digest,
+    }),
 }
 
 

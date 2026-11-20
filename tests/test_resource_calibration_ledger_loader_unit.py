@@ -270,6 +270,94 @@ def test_execution_requires_deployment_code_root_and_trust_coverage(context_file
         loader.load_execution_context(checkout, deployment, basis)
 
 
+@pytest.mark.parametrize("basis_args", [(), (None,)], ids=["omitted", "none"])
+def test_execution_without_basis_returns_documents_only(context_files, monkeypatch, basis_args):
+    """독립 기준을 생략해도 두 문서만 반환하며 controller는 fail-closed 상태를 유지한다."""
+    from scripts import resource_calibration_ledger_loader as loader
+    from scripts import resource_calibration_once as controller
+
+    trust_path, digest, _, trust, decision = context_files
+    checkout = str(trust_path.parent.parent)
+    deployment = {"code_root": checkout, "files_sha256": {_TRUST_RELATIVE: digest}, "verified": True}
+
+    def unexpected_binding(*_args):
+        """기준을 생략한 호출에서 배포 사본으로 기준을 재구성하면 실패한다."""
+        pytest.fail("독립 기준 없이 프로젝트 기준을 대조했습니다")
+
+    monkeypatch.setattr(common, "validate_project_binding", unexpected_binding)
+    assert controller._PROJECT_TRUSTED_CONTEXT is None
+    assert loader.load_execution_context(checkout, deployment, *basis_args) == {
+        "deployment_trust": trust,
+        "path_decision": decision,
+    }
+    assert controller._PROJECT_TRUSTED_CONTEXT is None
+    with pytest.raises(controller._ControllerError):
+        controller.load_trusted_context()
+
+
+@pytest.mark.parametrize(("problem", "reason"), [
+    ("trust_pin", "sha256_mismatch"),
+    ("decision_pin", "sha256_mismatch"),
+    ("locator", "locator_mismatch"),
+])
+def test_execution_without_basis_still_checks_document_chain(context_files, problem, reason):
+    """기준을 생략해도 두 문서의 핀과 locator 결속을 검증한다."""
+    from scripts import resource_calibration_ledger_loader as loader
+
+    trust_path, digest, _, trust, decision = context_files
+    checkout = str(trust_path.parent.parent)
+    if problem == "trust_pin":
+        digest = "0" * 64
+    else:
+        if problem == "decision_pin":
+            trust["path_decision_sha256"] = "0" * 64
+        else:
+            trust["locator_path"] = decision["config_path"]
+        raw = common.encode_document("deployment_trust", trust)
+        trust_path.write_bytes(raw)
+        digest = sha256(raw).hexdigest()
+    deployment = {"code_root": checkout, "files_sha256": {_TRUST_RELATIVE: digest}}
+
+    with pytest.raises(ValueError) as caught:
+        loader.load_execution_context(checkout, deployment)
+    assert caught.value.ledger_io_state["reason"] == reason
+    assert caught.value.ledger_io_state["phase"] == {
+        "trust_pin": "deployment_trust",
+        "decision_pin": "path_decision",
+        "locator": "locator_binding",
+    }[problem]
+
+
+@pytest.mark.parametrize("basis", [{}, False, {"schema": "elp-calibration-trust/v1"}])
+def test_execution_checks_present_but_invalid_basis(context_files, basis):
+    """제공된 기준은 비어 있거나 거짓으로 평가되어도 검증에서 제외하지 않는다."""
+    trust_path, digest, _, _, _ = context_files
+    with pytest.raises(ValueError) as caught:
+        _load_context("execution", trust_path.parent.parent, digest, basis)
+    assert caught.value.ledger_io_state["reason"] == "project_binding_mismatch"
+
+
+def test_preparation_requires_pin_and_basis_in_public_and_shared_loaders(context_files):
+    """준비 단계의 공개 함수와 하위 검증 경로에서 두 입력의 생략과 None을 거부한다."""
+    from scripts import resource_calibration_ledger_loader as loader
+
+    trust_path, digest, basis, _, _ = context_files
+    checkout = str(trust_path.parent.parent)
+    with pytest.raises(TypeError):
+        loader.load_preparation_context(checkout, project_basis=basis)
+    with pytest.raises(TypeError):
+        loader.load_preparation_context(checkout, digest)
+    for pin, project_basis, error in (
+        (None, basis, "invalid_ledger_sha256"),
+        (digest, None, "invalid_ledger_project_binding"),
+    ):
+        with pytest.raises(ValueError, match=error):
+            loader.load_preparation_context(checkout, pin, project_basis)
+        with pytest.raises(ValueError, match=error):
+            with loader._LoadAttempt() as (held, state):
+                loader._load_context(checkout, pin, project_basis, held, state)
+
+
 @pytest.mark.parametrize("phase", ["preparation", "execution"])
 def test_code_root_is_an_additional_protected_location(context_files, phase):
     trust_path, _, basis, trust, decision = context_files

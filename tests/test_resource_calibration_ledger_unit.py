@@ -12,6 +12,82 @@ import pytest
 from scripts import resource_calibration_ledger as ledger
 
 
+@pytest.fixture
+def basis_attestation():
+    """A5-2의 고정 필드로 합성 기준 증명 문서를 만든다."""
+    return {
+        "schema": "elp-calibration-project-basis/v1",
+        "decision_id": "합성-결정",
+        "path_decision_path": "/synthetic/decision.json",
+        "path_decision_sha256": "a" * 64,
+        "locator_path": "/synthetic/locator.json",
+        "expected_trust_copy_sha256": "b" * 64,
+    }
+
+
+def test_basis_attestation_parses_external_json_and_encodes_a_round_trip(basis_attestation):
+    """외부 JSON을 해석하고 같은 필드로 UTF-8 문서를 직렬화한다."""
+    raw = json.dumps(basis_attestation, ensure_ascii=False, indent=2).encode("utf-8")
+    assert ledger.parse_document("basis_attestation", raw) == basis_attestation
+    encoded = ledger.encode_document("basis_attestation", basis_attestation)
+    assert encoded.endswith(b"\n")
+    assert json.loads(encoded) == basis_attestation
+
+
+@pytest.mark.parametrize(("field", "value", "error"), [
+    ("schema", "elp-calibration-project-basis/v2", "unsupported_ledger_document_schema"),
+    ("decision_id", False, "invalid_ledger_string"),
+    ("path_decision_path", "decision.json", "invalid_ledger_absolute_path"),
+    ("locator_path", "/synthetic//locator.json", "invalid_ledger_leaf_name"),
+    ("path_decision_sha256", "A" * 64, "invalid_ledger_sha256"),
+    ("expected_trust_copy_sha256", "a" * 63, "invalid_ledger_sha256"),
+    ("receipt", {}, "invalid_ledger_document_keys"),
+])
+def test_basis_attestation_parser_and_encoder_enforce_schema(basis_attestation, field, value, error):
+    """허용되지 않는 schema, 필드 값, 추가 키를 양쪽 API에서 거부한다."""
+    invalid = {**basis_attestation, field: value}
+    with pytest.raises(ValueError, match=error):
+        ledger.parse_document("basis_attestation", json.dumps(invalid).encode("utf-8"))
+    with pytest.raises(ValueError, match=error):
+        ledger.encode_document("basis_attestation", invalid)
+
+
+@pytest.mark.parametrize("field", [
+    "schema", "decision_id", "path_decision_path", "path_decision_sha256",
+    "locator_path", "expected_trust_copy_sha256",
+])
+def test_basis_attestation_parser_and_encoder_require_every_key(basis_attestation, field):
+    """필수 키 하나라도 빠지면 파서와 인코더가 거부한다."""
+    del basis_attestation[field]
+    with pytest.raises(ValueError, match="invalid_ledger_document_keys"):
+        ledger.parse_document("basis_attestation", json.dumps(basis_attestation).encode("utf-8"))
+    with pytest.raises(ValueError, match="invalid_ledger_document_keys"):
+        ledger.encode_document("basis_attestation", basis_attestation)
+
+
+@pytest.mark.parametrize(("transform", "error"), [
+    ("bom", "invalid_ledger_document_bytes"),
+    ("duplicate", "duplicate_ledger_document_key"),
+    ("nan", "nonfinite_ledger_document_number"),
+    ("infinity", "nonfinite_ledger_document_number"),
+    ("array", "invalid_ledger_document_keys"),
+    ("invalid_utf8", "invalid_ledger_document_json"),
+])
+def test_basis_attestation_rejects_invalid_raw_json(basis_attestation, transform, error):
+    """원본 바이트의 엄격한 JSON 검사를 기준 증명에도 적용한다."""
+    raw = json.dumps(basis_attestation).encode("utf-8")
+    invalid = {
+        "bom": b"\xef\xbb\xbf" + raw,
+        "duplicate": b'{"decision_id":"duplicate",' + raw[1:],
+        "nan": raw[:-1] + b',"number":NaN}',
+        "infinity": raw[:-1] + b',"number":Infinity}',
+        "array": b"[" + raw + b"]",
+        "invalid_utf8": raw.replace(b"synthetic", b"\xff"),
+    }[transform]
+    with pytest.raises(ValueError, match=error):
+        ledger.parse_document("basis_attestation", invalid)
+
+
 @pytest.mark.parametrize("invalid", ["symlink", "write_mode", "noncanonical", "missing"])
 def test_parent_validation_rejects_both_parent_pair_before_mutation(tmp_path, invalid):
     """두 번째 부모가 잘못되면 호출자에게 첫 번째 부모도 넘기지 않는다."""

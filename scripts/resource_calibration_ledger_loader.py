@@ -101,11 +101,16 @@ def _read_trust(code_root, expected_sha, held, state):
 
 
 def _load_context(code_root, expected_sha, project_basis, held, state):
-    """프로젝트 결속을 마친 뒤에 배포 사본에 적힌 결정 경로를 사용한다."""
+    """필수 SHA와 독립 프로젝트 기준을 검증한 뒤 결정 문서를 읽는다."""
     common._require_digest(expected_sha)
     trust = _read_trust(code_root, expected_sha, held, state)
     state.update(phase="project_binding", reason="project_binding_mismatch")
     common.validate_project_binding(project_basis, trust)
+    return _load_decision_context(code_root, trust, held, state)
+
+
+def _load_decision_context(code_root, trust, held, state):
+    """핀 검증을 마친 배포 사본에서 결정 문서의 경로와 SHA를 얻는다."""
     decision = _read_path_decision(trust["path_decision_path"], trust["path_decision_sha256"], held, state)
 
     state.update(phase="target_paths", reason="protected_path")
@@ -122,14 +127,14 @@ def _load_context(code_root, expected_sha, project_basis, held, state):
 
 
 def load_preparation_context(code_root: str, expected_trust_sha256: str, project_basis: dict) -> dict:
-    """독립적으로 고정된 배포 사본 SHA로 준비 단계의 두 문서를 확인한다."""
+    """준비 단계의 필수 배포 사본 SHA와 독립 프로젝트 기준을 대조한다."""
     with _LoadAttempt() as (held, state):
         common._require_path(code_root)
         return _load_context(code_root, expected_trust_sha256, project_basis, held, state)
 
 
-def load_execution_context(code_root: str, deployment: dict, project_basis: dict) -> dict:
-    """상위 단계가 검증한 배포 입력에서 필수 사본의 SHA를 확인하고 사용한다."""
+def load_execution_context(code_root: str, deployment: dict, project_basis: dict | None = None) -> dict:
+    """배포 입력의 핀으로 두 문서를 검증해 반환한다. 운영 권위는 상위 receipt 검증에 달려 있다."""
     with _LoadAttempt() as (held, state):
         common._require_path(code_root)
         state.update(phase="deployment_input", reason="invalid_deployment")
@@ -143,4 +148,9 @@ def load_execution_context(code_root: str, deployment: dict, project_basis: dict
         files = snapshot.get("files_sha256")
         if type(files) is not dict:
             raise ValueError("ledger_loader_missing_trust_coverage")
-        return _load_context(code_root, files.get(_TRUST_RELATIVE), project_basis, held, state)
+        expected_sha = files.get(_TRUST_RELATIVE)
+        if project_basis is not None:
+            return _load_context(code_root, expected_sha, project_basis, held, state)
+        common._require_digest(expected_sha)
+        trust = _read_trust(code_root, expected_sha, held, state)
+        return _load_decision_context(code_root, trust, held, state)
