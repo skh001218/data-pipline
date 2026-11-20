@@ -1,8 +1,11 @@
 """15M 일회성 controller의 역사·한도·표식 계약을 검증한다."""
 
 import argparse
+import builtins
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
+import errno
 from fractions import Fraction
 from hashlib import sha256
 from importlib.machinery import PathFinder
@@ -11,8 +14,11 @@ import math
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
+from threading import Lock
+from types import ModuleType, SimpleNamespace
 
 
 PREFIX_ROWS = 15_000_000
@@ -30,6 +36,13 @@ APPROVED_SOURCE_SHA256 = {
     STARTUP_FILE: "6ca4fc1f27754c25fcf2c624040de4547838ed5fdf80a1cd33f46e35821a3a14",
 }
 CONTROLLER_FILE = "scripts/resource_calibration_once.py"
+_LEDGER_COMMON_FILE = "scripts/resource_calibration_ledger.py"
+_LEDGER_LOADER_FILE = "scripts/resource_calibration_ledger_loader.py"
+_LEDGER_TRUST_FILE = "deploy/calibration-trust.json"
+_APPROVED_LEDGER_SHA256 = {
+    _LEDGER_COMMON_FILE: "831c9a230338d2c6ff16ea22945382fc1108340ba0e5a5a45fbbc27e7eef94dc",
+    _LEDGER_LOADER_FILE: "d3488bcbf2c3aaf2333cf0a87ee0b6fecbc5fc71e59e1fe91be81bb7e7ead7e0",
+}
 _PROJECT_MODULES = {
     "ingest": (
         "archive", "bronze_classification", "bronze_output", "gzip_archive", "identity", "intermediate",
@@ -42,6 +55,7 @@ _PROJECT_MODULES = {
 }
 _REQUIRED_DEPLOYMENT = frozenset((
     CONTROLLER_FILE, STARTUP_FILE, RUNNER_FILE, "pyproject.toml", "uv.lock",
+    _LEDGER_TRUST_FILE, _LEDGER_COMMON_FILE, _LEDGER_LOADER_FILE,
     *(f"src/{package}/{name}.py" for package, modules in _PROJECT_MODULES.items()
       for name in ("__init__", *modules)),
 ))
@@ -113,18 +127,22 @@ class ReceiptPreflight:
     result_path: Path
     previous_success: dict
     retained_documents: tuple[dict, ...]
+    ledger_sources: tuple[bytes, bytes] = ()
 
 
 @dataclass(frozen=True)
 class TrustedContext:
-    """operator 입력과 독립적으로 설치된 프로젝트 ledger 및 정리 제외 기준."""
+    """이번 호출에서 검증한 ledger 디렉터리와 보호 경계를 담는다."""
 
     trusted_ledger_root: Path | str
     cleanup_roots: tuple[Path | str, ...] = ()
+    root_fd: int | None = None
 
 
-# 프로젝트 설치의 별도 설정이 공급하기 전에는 실제 ledger 위치를 추정하지 않는다.
+# 설치는 같은 호출의 allowance 대조 구간에 한정한다.
 _PROJECT_TRUSTED_CONTEXT: TrustedContext | None = None
+_CONTEXT_LOCK = Lock()
+_LEDGER_PROTECTION_FIELDS = ("protected_checkout_roots", "protected_lake_roots", "hermes_cache_roots", "temp_roots")
 
 
 class _ControllerError(ValueError):
@@ -405,12 +423,12 @@ def validate_history(previous, failed, stopped, old_marker, authorization):
     )
 
 
-def acquire_marker(path, payload):
+def acquire_marker(path, payload, *, parent_fd=None):
     """새 표식을 배타 생성하고 성공 또는 부분 실패 뒤에도 제거하거나 재사용하지 않는다."""
-    _write_new_record(path, payload)
+    _write_new_record(path, payload, parent_fd=parent_fd)
 
 
-def _write_new_record(path, payload):
+def _write_new_record(path, payload, *, parent_fd=None):
     """기존 부모 디스크립터 아래에서 파일을 배타 생성하고 두 단계로 동기화한다."""
     encoded = (json.dumps(payload, ensure_ascii=False, allow_nan=False, sort_keys=True) + "\n").encode("utf-8")
     parent = descriptor = None
@@ -418,7 +436,9 @@ def _write_new_record(path, payload):
     primary = None
     close_errors = {}
     try:
-        parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        parent = (os.dup(parent_fd) if parent_fd is not None else os.open(
+            path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+        ))
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
         # 생성 호출의 응답을 받기 전에는 이 호출의 생성 여부를 확정할 수 없다.
         created = None
@@ -652,7 +672,9 @@ def _verify_project_origins(root, bound_files):
             origin = directory / "__init__.py"
             _require(spec.origin == str(origin) and origin.relative_to(root).as_posix() in bound_files,
                      "deployment_origin_mismatch")
-        modules = ("resource_calibration",) if package == "scripts" else _PROJECT_MODULES[package]
+        modules = (
+            "resource_calibration", "resource_calibration_ledger", "resource_calibration_ledger_loader",
+        ) if package == "scripts" else _PROJECT_MODULES[package]
         for name in modules:
             child = PathFinder.find_spec(f"{package}.{name}", [str(directory)])
             origin = directory / f"{name}.py"
@@ -660,26 +682,103 @@ def _verify_project_origins(root, bound_files):
                      and child.submodule_search_locations is None, "deployment_origin_mismatch")
 
 
-def verify_deployment(deployment):
-    """실행 의존성 map, 배포 파일, 실제 로드된 controller와 자식 import 출처를 대조한다."""
-    root = canonical_path(deployment["code_root"])
+@contextmanager
+def _open_directory_path(path, *, root_fd=None):
+    """슬래시 또는 빌린 루트 FD부터 디렉터리 성분을 no-follow로 연다."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    held = []
+    primary = None
+    current = root_fd
+    try:
+        if current is None:
+            current = os.open("/", flags)
+            held.append(current)
+        for name in path.parts[1:] if root_fd is None else path.parts:
+            current = os.open(name, flags, dir_fd=current)
+            held.append(current)
+        yield current
+    except BaseException as error:
+        primary = error
+    finally:
+        for fd in reversed(held):
+            try:
+                os.close(fd)
+            except BaseException as error:
+                if primary is None:
+                    primary = error
+        if primary is not None:
+            raise primary
+
+
+def _fd_identity(info):
+    """같은 FD 및 이름에 결속된 파일의 장치와 inode를 반환한다."""
+    return info.st_dev, info.st_ino
+
+
+def _read_deployment_file(root_fd, name, expected_sha):
+    """검증한 배포 트리의 동일 파일 FD에서 관측하고 읽은 바이트를 반환한다."""
+    _require(_relative_file(name) and _valid_sha256(expected_sha), "deployment_hash_mismatch")
+    relative = Path(name)
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+    try:
+        with _open_directory_path(relative.parent, root_fd=root_fd) as parent:
+            fd = os.open(relative.name, flags, dir_fd=parent)
+            primary = None
+            try:
+                info = os.fstat(fd)
+                _require(stat.S_ISREG(info.st_mode), "referenced_file_unavailable")
+                raw = b"".join(iter(lambda: os.read(fd, 64 * 1024), b""))
+                _require(sha256(raw).hexdigest() == expected_sha, "deployment_hash_mismatch")
+                observed = os.stat(relative.name, dir_fd=parent, follow_symlinks=False)
+                _require(_fd_identity(observed) == _fd_identity(info), "deployment_origin_mismatch")
+            except BaseException as error:
+                primary = error
+            finally:
+                try:
+                    os.close(fd)
+                except BaseException as error:
+                    if primary is None:
+                        primary = error
+                if primary is not None:
+                    raise primary
+            return raw, _fd_identity(info)
+    except FileNotFoundError as error:
+        raise _ControllerError("referenced_file_unavailable") from error
+    except OSError as error:
+        if error.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise _ControllerError("deployment_origin_mismatch") from error
+        raise
+
+
+def verify_deployment(deployment, *, ledger_sources=None):
+    """필수 배포 map, FD 바이트, 실제 controller 코드 및 모듈 출처를 대조한다."""
+    declared = deployment["code_root"]
+    root = Path(declared)
+    _require(root.anchor == "/" and str(root) == declared and ".." not in root.parts, "noncanonical_path")
     files = deployment["files_sha256"]
     _require(deployment["entrypoint"] == CONTROLLER_FILE and _REQUIRED_DEPLOYMENT <= files.keys(),
              "deployment_coverage_mismatch")
-    for name, digest in APPROVED_SOURCE_SHA256.items():
+    for name, digest in (APPROVED_SOURCE_SHA256 | _APPROVED_LEDGER_SHA256).items():
         _require(files.get(name) == digest, "deployment_hash_mismatch")
-    _require(root.is_dir() and canonical_path(__file__) == root / CONTROLLER_FILE,
-             "deployment_origin_mismatch")
-    paths = []
-    for name, digest in files.items():
-        path = root / name
-        payload = read_pinned_file({"path": str(path), "sha256": digest}, reason="deployment_hash_mismatch")
-        paths.append(path)
-        if name == CONTROLLER_FILE:
-            loaded = compile(payload, str(path), "exec", dont_inherit=True, optimize=0)
-            _require(_LOADED_CONTROLLER_CODE == loaded, "controller_loaded_code_mismatch")
-    reject_file_aliases(paths)
-    _verify_project_origins(root, files)
+    identities = set()
+    sources = {}
+    try:
+        with _open_directory_path(root) as root_fd:
+            _require(canonical_path(__file__) == root / CONTROLLER_FILE, "deployment_origin_mismatch")
+            for name, digest in files.items():
+                payload, identity = _read_deployment_file(root_fd, name, digest)
+                _require(identity not in identities, "evidence_file_alias")
+                identities.add(identity)
+                if name == CONTROLLER_FILE:
+                    loaded = compile(payload, str(root / name), "exec", dont_inherit=True, optimize=0)
+                    _require(_LOADED_CONTROLLER_CODE == loaded, "controller_loaded_code_mismatch")
+                if ledger_sources is not None and name in _APPROVED_LEDGER_SHA256:
+                    sources[name] = payload
+            _verify_project_origins(root, files)
+    except OSError as error:
+        raise _ControllerError("deployment_origin_mismatch") from error
+    if ledger_sources is not None:
+        ledger_sources.extend((sources[_LEDGER_COMMON_FILE], sources[_LEDGER_LOADER_FILE]))
     return root
 
 
@@ -769,7 +868,8 @@ def prepare_run(config_path):
     reject_file_aliases(used)
     _, _, plan_bytes = (read_pinned_file(reference, reason=reason) for reference, reason in evidence)
 
-    code_root = verify_deployment(receipt["deployment"])
+    ledger_sources = []
+    code_root = verify_deployment(receipt["deployment"], ledger_sources=ledger_sources)
     plan = _decode_json(plan_bytes, integers_only=True)
     validate_plan_shape(plan)
     _require(plan["allowance_id"] == authorization["allowance_id"], "allowance_id_mismatch")
@@ -832,7 +932,71 @@ def prepare_run(config_path):
     _require(anchor.is_dir() and diagnostic.is_relative_to(anchor)
              and anchor.stat().st_dev == diagnostic.parent.stat().st_dev, "output_fs_anchor_mismatch")
     return ReceiptPreflight(receipt_reference["sha256"], receipt, plan, code_root, marker, diagnostic, anchor,
-                            result, previous, tuple(historical_data))
+                            result, previous, tuple(historical_data), tuple(ledger_sources))
+
+
+def _verified_ledger_modules(checked):
+    """해시 검증에 사용한 두 소스 바이트를 캐시·재읽기 없이 직접 실행한다."""
+    # 적재된 코드의 실행 원본을 증명할 수 없는 캐시는 교체하거나 재사용하지 않는다.
+    package = sys.modules.get("scripts")
+    cached_children = vars(package) if isinstance(package, ModuleType) else {}
+    for relative in _APPROVED_LEDGER_SHA256:
+        name = Path(relative).stem
+        _require(f"scripts.{name}" not in sys.modules and name not in cached_children,
+                 "ledger_helper_cached_module")
+    common_source, loader_source = checked.ledger_sources
+    common = ModuleType("scripts.resource_calibration_ledger")
+    common.__file__ = str(checked.code_root / _LEDGER_COMMON_FILE)
+    exec(compile(common_source, common.__file__, "exec", dont_inherit=True, optimize=0), vars(common))
+    loader = ModuleType("scripts.resource_calibration_ledger_loader")
+    loader.__file__ = str(checked.code_root / _LEDGER_LOADER_FILE)
+
+    def import_ledger_dependency(name, globals=None, locals=None, fromlist=(), level=0):
+        """로더의 승인된 common import만 위에서 실행한 동일 배포 모듈에 결속한다."""
+        if name == "scripts" and fromlist == ("resource_calibration_ledger",) and level == 0:
+            return SimpleNamespace(resource_calibration_ledger=common)
+        return builtins.__import__(name, globals, locals, fromlist, level)
+
+    loader.__dict__["__builtins__"] = {**vars(builtins), "__import__": import_ledger_dependency}
+    exec(compile(loader_source, loader.__file__, "exec", dont_inherit=True, optimize=0), vars(loader))
+    return common, loader
+
+
+@contextmanager
+def _activated_execution_ledger(checked):
+    """receipt에 묶인 결정과 v4 파일을 대조하고 claim에 쓸 FD 수명을 유지한다."""
+    common, loader = _verified_ledger_modules(checked)
+    loaded = loader.load_execution_context(str(checked.code_root), checked.receipt["deployment"])
+    decision = loaded["path_decision"]
+    protected = {field: decision[field] for field in _LEDGER_PROTECTION_FIELDS}
+    context = {
+        "config_path": decision["config_path"], "locator_path": decision["locator_path"],
+        "path_decision_id": decision["decision_id"], "protected_sets": protected,
+        "code_root": str(checked.code_root),
+    }
+    with common.verify_activated_ledger(context) as verified:
+        _require(verified["root_path"] == decision["root_path"]
+                 and verified["activation_path"] == decision["activation_path"], "ledger_decision_binding_mismatch")
+        cleanup = tuple(dict.fromkeys(path for paths in protected.values() for path in paths))
+        yield TrustedContext(Path(verified["root_path"]), cleanup, verified["root_fd"])
+
+
+def _reset_trusted_context():
+    """이전 호출이 남긴 context를 공개 검증 전에 폐기한다."""
+    global _PROJECT_TRUSTED_CONTEXT
+    with _CONTEXT_LOCK:
+        _PROJECT_TRUSTED_CONTEXT = None
+
+
+def _verify_installed_allowance_slot(checked, trusted):
+    """현재 검증 결과만 allowance 검사 동안 설치한 뒤 즉시 폐기한다."""
+    global _PROJECT_TRUSTED_CONTEXT
+    with _CONTEXT_LOCK:
+        _PROJECT_TRUSTED_CONTEXT = trusted
+        try:
+            verify_allowance_slot(checked, trusted)
+        finally:
+            _PROJECT_TRUSTED_CONTEXT = None
 
 
 def load_trusted_context():
@@ -865,7 +1029,13 @@ def verify_allowance_slot(checked, trusted_context):
     expected = ledger / f"allowance-{sha256(allowance.encode('utf-8')).hexdigest()}.json"
     _require(single["marker_path"] == str(expected) and checked.marker_path == expected,
              "allowance_marker_path_mismatch")
-    return _new_output_path(expected)
+    if trusted_context.root_fd is None:
+        return _new_output_path(expected)
+    try:
+        os.stat(expected.name, dir_fd=trusted_context.root_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return expected
+    raise _ControllerError("run_path_already_used")
 
 
 def launch_startup(argv, *, env, cwd) -> subprocess.CompletedProcess[str]:
@@ -1041,7 +1211,7 @@ def _controller_failure(error, phase, fallback):
     return failure
 
 
-def _record_claim_failure(result, path, error):
+def _record_claim_failure(result, path, error, *, parent_fd=None):
     """생성 확인과 불명 상태를 나누고 재조회 오류는 부가 정보로만 남긴다."""
     created = getattr(error, "exclusive_record_created", None)
     already_present = created is False and isinstance(error, FileExistsError)
@@ -1059,7 +1229,10 @@ def _record_claim_failure(result, path, error):
         failure["marker_path_exists"] = None
         failure["marker_path_probe_error_type"] = None
         try:
-            path.lstat()
+            if parent_fd is None:
+                path.lstat()
+            else:
+                os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
         except FileNotFoundError:
             failure["marker_path_exists"] = False
         except (Exception, KeyboardInterrupt) as probe_error:
@@ -1141,6 +1314,35 @@ def _attempt_record(checked):
     }
 
 
+def _claim_verified_allowance(checked, result):
+    """검증한 root FD로만 배타 생성하고 정리 실패에서도 소비 증거를 보존한다."""
+    marker = checked.marker_path
+    payload = {
+        **{key: result[key] for key in ("receipt_sha256", "approval_id", "allowance_id", "run_id")},
+        "status": "claimed", "allowed_attempt_consumed": True, "automatic_retry": False,
+    }
+    try:
+        with _activated_execution_ledger(checked) as trusted:
+            _verify_installed_allowance_slot(checked, trusted)
+            with _open_directory_path(marker.parent) as current:
+                original, observed = os.fstat(trusted.root_fd), os.fstat(current)
+                _require(_fd_identity(original) == _fd_identity(observed), "ledger_root_identity_mismatch")
+            try:
+                acquire_marker(marker, payload, parent_fd=trusted.root_fd)
+            except (Exception, KeyboardInterrupt) as error:
+                _record_claim_failure(result, marker, error, parent_fd=trusted.root_fd)
+            else:
+                result.update(allowed_attempt_consumed=True, marker_state="durable")
+    except (Exception, KeyboardInterrupt) as error:
+        if "failure" not in result and result["marker_state"] == "unclaimed":
+            raise
+        if "failure" in result:
+            result["failure"]["ledger_cleanup_error_type"] = _error_type(error)
+        else:
+            result["failure"] = _controller_failure(error, "claim", "ledger_cleanup_failed")
+    return "failure" not in result
+
+
 def _consume_authorized_attempt(checked):
     """의미 검증을 마친 객체에서만 호출하는 claim 이후의 단일 상태기계."""
     python = _absolute_python()
@@ -1149,18 +1351,10 @@ def _consume_authorized_attempt(checked):
              "deployment_origin_mismatch")
     _new_output_path(checked.diagnostic_root)
     _new_output_path(checked.result_path)
-    canonical_path(checked.marker_path)
     result = _attempt_record(checked)
-    try:
-        acquire_marker(checked.marker_path, {
-            **{key: result[key] for key in ("receipt_sha256", "approval_id", "allowance_id", "run_id")},
-            "status": "claimed", "allowed_attempt_consumed": True, "automatic_retry": False,
-        })
-    except (Exception, KeyboardInterrupt) as error:
-        _record_claim_failure(result, checked.marker_path, error)
+    if not _claim_verified_allowance(checked, result):
         return result
 
-    result.update(allowed_attempt_consumed=True, marker_state="durable")
     phase = "deployment_recheck"
     try:
         # 이 재검사는 승인 plan/receipt를 다시 읽거나 실행 인자를 새 값으로 바꾸지 않는다.
@@ -1213,6 +1407,7 @@ class _ArgumentParser(argparse.ArgumentParser):
 
 def main(argv=None) -> int:
     """읽기 전용 검산과 독립 ledger를 검증한 단일 실제 실행 분기를 제공한다."""
+    _reset_trusted_context()
     try:
         _require(sys.flags.optimize == 0, "controller_optimized_mode")
         parser = _ArgumentParser(description=__doc__, allow_abbrev=False)
@@ -1222,7 +1417,6 @@ def main(argv=None) -> int:
         checked = prepare_run(args.config)
         if args.execute:
             # Alf 허용과 판정문 내용의 대조는 별도 pin을 전달하는 발급자의 책임이다.
-            verify_allowance_slot(checked, load_trusted_context())
             result = _consume_authorized_attempt(checked)
             passed = (result["sample_status"] == "passed_diagnostic_sample"
                       and "failure" not in result and "result_write_failure" not in result)

@@ -532,7 +532,10 @@ def receipt_format_fixture(configured):
     """합성 receipt·plan의 형식만 구성하고 운영 의미 검증은 주장하지 않는다."""
     fixture = configured["source"].parent
     deployment = configured["deployment"]
-    for relative in ("scripts/resource_calibration_once.py", "uv.lock", "pyproject.toml"):
+    for relative in (
+        "scripts/resource_calibration_once.py", "scripts/resource_calibration_ledger.py",
+        "scripts/resource_calibration_ledger_loader.py", "uv.lock", "pyproject.toml",
+    ):
         shutil.copyfile(ROOT / relative, deployment / relative)
     files_sha256 = {
         path.relative_to(deployment).as_posix(): sha256(path.read_bytes()).hexdigest()
@@ -599,9 +602,82 @@ def receipt_format_fixture(configured):
     }
 
 
-def test_receipt_format_fixture_carries_no_live_or_execution_evidence(receipt_format_fixture):
+def install_synthetic_ledger(code, root, source):
+    """발급 도구 없이 테스트 전용 v4 메타데이터와 배포 사본의 원본 바이트를 만든다."""
+    code.chmod(0o700)
+    root.chmod(0o700)
+    parent = root.with_name("synthetic-v4-metadata")
+    parent.mkdir(mode=0o700)
+    config, activation, locator, decision = [
+        parent / name for name in ("config.json", "activation.json", "locator.json", "decision.json")
+    ]
+    decision_id = "synthetic-v4-decision"
+
+    def document(path, fields):
+        """합성 JSON을 쓰고 고정 모드와 바이트 digest를 반환한다."""
+        write_metadata(path, fields).chmod(0o600)
+        return file_reference(path)["sha256"]
+
+    record_sha = document(root / "bootstrap-record.json", {
+        "schema": "elp-calibration-ledger-bootstrap/v1",
+        "root": str(root), "config_path": str(config), "created_at_utc": "2026-11-20T00:00:00Z",
+        "uid": os.getuid(), "path_decision_id": decision_id,
+        "tool": {"path": "synthetic-tool.py", "sha256": "a" * 64, "git_commit": "b" * 40},
+    })
+    config_sha = document(config, {
+        "schema": "elp-calibration-ledger-config/v1", "root": str(root),
+        "bootstrap_record_sha256": record_sha, "path_decision_id": decision_id,
+    })
+    info = root.stat()
+    activation_sha = document(activation, {
+        "schema": "elp-calibration-ledger-activation/v1", "decision_id": "synthetic-activation",
+        "path_decision_id": decision_id, "config_path": str(config),
+        "config_sha256": config_sha, "record_sha256": record_sha, "root_path": str(root),
+        "root_dev": info.st_dev, "root_ino": info.st_ino, "verified_at_utc": "2026-11-20T00:01:00Z",
+    })
+    document(locator, {
+        "schema": "elp-calibration-ledger-locator/v1",
+        "activation_path": str(activation), "activation_sha256": activation_sha,
+    })
+    decision_sha = document(decision, {
+        "schema": "elp-calibration-ledger-path-decision/v1", "decision_id": decision_id,
+        "decided_at_utc": "2026-11-20T00:00:00Z", "root_path": str(root), "config_path": str(config),
+        "activation_path": str(activation), "locator_path": str(locator),
+        "protected_checkout_roots": [str(code)], "protected_lake_roots": [str(source)],
+        "hermes_cache_roots": [str(root.parent / "synthetic-cache")],
+        "temp_roots": [str(root.parent / "synthetic-temp")],
+        "lake_root_source": {"env_file": str(code / ".env"), "anchor_dir": str(code),
+                             "raw_value": str(source)},
+    })
+    trust = code / "deploy/calibration-trust.json"
+    trust.parent.mkdir(mode=0o700)
+    return document(trust, {
+        "schema": "elp-calibration-trust/v1", "path_decision_path": str(decision),
+        "path_decision_sha256": decision_sha, "locator_path": str(locator),
+    })
+
+
+def bind_synthetic_ledger(case):
+    """합성 receipt와 기존 설정 채널에 별도로 받은 기대값의 모형을 구성한다."""
+    trust_sha = install_synthetic_ledger(case["deployment"], case["trusted_ledger"], case["source"])
+    receipt = read_metadata(case["receipt"])
+    receipt["deployment"]["files_sha256"]["deploy/calibration-trust.json"] = trust_sha
+    write_metadata(case["receipt"], receipt)
+    write_metadata(case["receipt_config"], {
+        "receipt_path": str(case["receipt"]), "expected_receipt_sha256": file_reference(case["receipt"])["sha256"],
+    })
+    return case
+
+
+@pytest.fixture
+def bound_receipt_format_fixture(receipt_format_fixture):
+    """기존 검산 시험에 A5 필수 배포 파일을 담은 합성 입력을 제공한다."""
+    return bind_synthetic_ledger(receipt_format_fixture)
+
+
+def test_receipt_format_fixture_carries_no_live_or_execution_evidence(bound_receipt_format_fixture):
     """시험 합성 문서의 결속 형태만 검산하고 실제 허용 증거를 만들지 않는다."""
-    case = receipt_format_fixture
+    case = bound_receipt_format_fixture
     receipt = read_metadata(case["receipt"])
     plan = read_metadata(case["plan"])
     assert receipt["approval_id"].startswith("synthetic-")
@@ -646,9 +722,9 @@ def replace_previous_and_repins(case, previous):
     replace_plan_and_repins(case, plan)
 
 
-def test_pinned_plan_v2_checks_5m_without_following_previous_result(controller, receipt_format_fixture, tmp_path):
+def test_pinned_plan_v2_checks_5m_without_following_previous_result(controller, bound_receipt_format_fixture, tmp_path):
     """정상 5M의 유한 타이밍을 보존하고 비결속 이전 문서를 따라가지 않는다."""
-    case = receipt_format_fixture
+    case = bound_receipt_format_fixture
     unpinned = tmp_path / "never-follow.json"
     unpinned.write_text(PRIVATE_MARKER, encoding="utf-8")
     previous = read_metadata(case["previous"])
@@ -671,10 +747,10 @@ def test_pinned_plan_v2_checks_5m_without_following_previous_result(controller, 
 
 @pytest.mark.parametrize("fault", ["v1", "missing-history", "missing-sha", "extra-history"])
 def test_missing_or_old_plan_lineage_cannot_reach_claim(
-    controller, receipt_format_fixture, tmp_path, fault,
+    controller, bound_receipt_format_fixture, tmp_path, fault,
 ):
     """파일 해시가 맞아도 v1·누락·추가 5M 참조는 허용하지 않는다."""
-    case = receipt_format_fixture
+    case = bound_receipt_format_fixture
     plan = read_metadata(case["plan"])
     if fault == "v1":
         plan["schema_version"] = "elp.s1_21.prefix15m_plan.v1"
@@ -692,9 +768,9 @@ def test_missing_or_old_plan_lineage_cannot_reach_claim(
     assert_no_mutation(case)
 
 
-def test_5m_file_hash_is_checked_without_repinning(controller, receipt_format_fixture, tmp_path):
+def test_5m_file_hash_is_checked_without_repinning(controller, bound_receipt_format_fixture, tmp_path):
     """plan과 receipt가 그대로면 5M 원문 바이트 변경을 발견한다."""
-    case = receipt_format_fixture
+    case = bound_receipt_format_fixture
     with case["previous"].open("a", encoding="utf-8") as output:
         output.write("\n")
     completed = run_receipt_check(case, tmp_path)
@@ -702,9 +778,9 @@ def test_5m_file_hash_is_checked_without_repinning(controller, receipt_format_fi
     assert_no_mutation(case)
 
 
-def test_pinned_5m_file_must_exist(controller, receipt_format_fixture, tmp_path):
+def test_pinned_5m_file_must_exist(controller, bound_receipt_format_fixture, tmp_path):
     """검증 대상의 합성 5M 파일이 사라져도 현재 값이나 다른 기록으로 대체하지 않는다."""
-    case = receipt_format_fixture
+    case = bound_receipt_format_fixture
     case["previous"].unlink()
     completed = run_receipt_check(case, tmp_path)
     assert safe_cli_error(completed)["reason"] == "referenced_file_unavailable"
@@ -714,9 +790,9 @@ def test_pinned_5m_file_must_exist(controller, receipt_format_fixture, tmp_path)
 @pytest.mark.parametrize(("kind", "reason"), [
     ("symlink", "noncanonical_path"), ("source", "evidence_overlaps_source"),
 ])
-def test_5m_reference_refuses_unsafe_paths_before_open(controller, receipt_format_fixture, tmp_path, kind, reason):
+def test_5m_reference_refuses_unsafe_paths_before_open(controller, bound_receipt_format_fixture, tmp_path, kind, reason):
     """5M 참조의 경로 별칭과 원본 디렉터리 내부 입력을 열기 전에 거부한다."""
-    case = receipt_format_fixture
+    case = bound_receipt_format_fixture
     plan = read_metadata(case["plan"])
     if kind == "symlink":
         unacceptable = tmp_path / "synthetic-5m-alias.json"
@@ -748,10 +824,10 @@ def test_5m_reference_refuses_unsafe_paths_before_open(controller, receipt_forma
     ("full-crc", "historical_measurement_scope_mismatch"),
 ])
 def test_5m_metadata_faults_cannot_reach_claim_even_with_correct_hashes(
-    controller, receipt_format_fixture, tmp_path, fault, reason,
+    controller, bound_receipt_format_fixture, tmp_path, fault, reason,
 ):
     """파일 pin이 모두 맞아도 5M 식별·실측·샘플 경계가 잘못되면 거부한다."""
-    case = receipt_format_fixture
+    case = bound_receipt_format_fixture
     previous = read_metadata(case["previous"])
     measured = previous["measurement"]
     if fault == "status":
@@ -799,10 +875,10 @@ def test_exact_output_projection_rounds_up_then_caps_at_u(controller):
 
 @pytest.mark.parametrize("source_of_input", ["format-schema", "operator-boolean"])
 def test_format_material_and_self_approval_are_not_bootstrap_inputs(
-    controller, receipt_format_fixture, tmp_path, source_of_input,
+    controller, bound_receipt_format_fixture, tmp_path, source_of_input,
 ):
     """형식 문서나 운영자가 주장한 bool로 합성 실행 자격을 대체할 수 없다."""
-    case = receipt_format_fixture
+    case = bound_receipt_format_fixture
     if source_of_input == "format-schema":
         config = ROOT / "diagnostics/operator-approval-format-v1/operator-execution-approval-v1.schema.json"
     else:
@@ -819,10 +895,10 @@ def test_format_material_and_self_approval_are_not_bootstrap_inputs(
 
 @pytest.mark.parametrize("override", ["--run-id", "--max-spill-bytes", "--source-root", "--trusted-ledger-root"])
 def test_external_cli_has_no_plan_override(
-    controller, receipt_format_fixture, tmp_path, override,
+    controller, bound_receipt_format_fixture, tmp_path, override,
 ):
     """외부 CLI로 심사된 run·한도·원본 경로를 덮어쓸 수 없다."""
-    case = receipt_format_fixture
+    case = bound_receipt_format_fixture
     completed = isolated_cli(
         tmp_path, ["--config", str(case["receipt_config"]), override, PRIVATE_MARKER],
         no_read=case["source"] / "raw" / "synthetic.zip",
@@ -831,9 +907,9 @@ def test_external_cli_has_no_plan_override(
     assert_no_mutation(case)
 
 
-def test_receipt_byte_pin_precedes_json_parse(controller, receipt_format_fixture, tmp_path):
+def test_receipt_byte_pin_precedes_json_parse(controller, bound_receipt_format_fixture, tmp_path):
     """잘못된 바이트 pin은 JSON 원문을 파싱하기 전에 거부한다."""
-    case = receipt_format_fixture
+    case = bound_receipt_format_fixture
     case["receipt"].write_text('{"' + PRIVATE_MARKER + '"', encoding="utf-8")
     completed = isolated_cli(tmp_path, ["--config", str(case["receipt_config"])])
     reason = safe_cli_error(completed)["reason"]
@@ -841,9 +917,9 @@ def test_receipt_byte_pin_precedes_json_parse(controller, receipt_format_fixture
     assert_no_mutation(case)
 
 
-def test_receipt_duplicate_keys_rejected_even_with_matching_byte_pin(controller, receipt_format_fixture, tmp_path):
+def test_receipt_duplicate_keys_rejected_even_with_matching_byte_pin(controller, bound_receipt_format_fixture, tmp_path):
     """바이트 pin이 맞아도 중복 reviewer로 앞의 값을 덮어쓰지 못한다."""
-    case = receipt_format_fixture
+    case = bound_receipt_format_fixture
     original = case["receipt"].read_text(encoding="utf-8")
     case["receipt"].write_text('{"reviewer": "' + PRIVATE_MARKER + '", ' + original[1:], encoding="utf-8")
     config = read_metadata(case["receipt_config"])
@@ -856,10 +932,10 @@ def test_receipt_duplicate_keys_rejected_even_with_matching_byte_pin(controller,
 
 @pytest.mark.parametrize("artifact", ["review", "alf_evidence", "plan"])
 def test_receipt_binds_each_referenced_artifact_without_writes(
-    controller, receipt_format_fixture, tmp_path, artifact,
+    controller, bound_receipt_format_fixture, tmp_path, artifact,
 ):
     """receipt가 유효한 바이트여도 판정문·Alf 근거·plan의 변조를 별도로 거부한다."""
-    case = receipt_format_fixture
+    case = bound_receipt_format_fixture
     with case[artifact].open("a", encoding="utf-8") as target:
         target.write(PRIVATE_MARKER)
     completed = isolated_cli(tmp_path, ["--config", str(case["receipt_config"])])
@@ -869,9 +945,9 @@ def test_receipt_binds_each_referenced_artifact_without_writes(
 
 
 @pytest.mark.parametrize("bad", [True, 1.0, None], ids=["bool", "float", "null"])
-def test_receipt_max_attempts_requires_actual_integer_one(controller, receipt_format_fixture, bad):
+def test_receipt_max_attempts_requires_actual_integer_one(controller, bound_receipt_format_fixture, bad):
     """형식 검증에서 bool, float, 미정값을 허용 횟수 1로 해석하지 않는다."""
-    case = receipt_format_fixture
+    case = bound_receipt_format_fixture
     receipt = read_metadata(case["receipt"])
     receipt["single_use"]["max_attempts"] = bad
     with pytest.raises(ValueError):
@@ -879,9 +955,9 @@ def test_receipt_max_attempts_requires_actual_integer_one(controller, receipt_fo
     assert_no_mutation(case)
 
 
-def test_approval_shape_does_not_add_live_values_to_plan(controller, receipt_format_fixture):
+def test_approval_shape_does_not_add_live_values_to_plan(controller, bound_receipt_format_fixture):
     """형식은 원래 정적 plan만 허용하며 시작 자원 값의 덮어쓰기를 거부한다."""
-    case = receipt_format_fixture
+    case = bound_receipt_format_fixture
     receipt = read_metadata(case["receipt"])
     plan = read_metadata(case["plan"])
     controller.validate_receipt_shape(receipt)
@@ -915,11 +991,10 @@ def unconfigured_execution_runtime(receipt_format_fixture, monkeypatch):
 
 
 @pytest.fixture
-def execution_runtime(unconfigured_execution_runtime, monkeypatch):
-    """프로젝트 설치 공급점으로만 합성 신뢰 root를 독립 주입한다."""
+def execution_runtime(unconfigured_execution_runtime):
+    """공개 실행의 권위 사슬을 합성 원본 바이트와 pin으로 구성한다."""
     instance, case = unconfigured_execution_runtime
-    monkeypatch.setattr(instance, "load_trusted_context", lambda: instance.TrustedContext(case["trusted_ledger"]))
-    return instance, case
+    return instance, bind_synthetic_ledger(case)
 
 
 def call_synthetic_execute(runtime, case):
@@ -1299,7 +1374,7 @@ def test_public_execute_preserves_record_creation_and_primary_failure(
             invalid_closes.append(fd)
             raise
         real_close(fd)
-        if path == record.parent and writes:
+        if path == record.parent and writes == ["file-fsync"]:
             writes.append("parent-close")
             raise SyntheticCloseError(PRIVATE_MARKER)
 
@@ -1368,11 +1443,11 @@ def test_public_execute_claim_race_calls_fake_launcher_at_most_once(execution_ru
     original_acquire = runtime.acquire_marker
     calls = []
 
-    def acquire(path, payload):
+    def acquire(path, payload, *, parent_fd):
         """두 preflight가 같은 미소진 표식을 확인한 뒤 동시에 경쟁시킨다."""
         if Path(path) == case["new_marker"]:
             synchronize_claim.wait()
-        return original_acquire(path, payload)
+        return original_acquire(path, payload, parent_fd=parent_fd)
 
     def fake_launch(argv, *, env, cwd):
         """승자만 합성 child 실패를 반환하도록 기록한다."""
@@ -1535,55 +1610,84 @@ def test_public_execute_requires_bootstrap_external_to_the_receipt(
     monkeypatch.setenv("XDG_STATE_HOME", str(state))
     assert call_synthetic_execute(runtime, case) == 1
     failure = json.loads(capsys.readouterr().err)
-    assert (failure["phase"], failure["reason"]) == ("preflight", "trusted_ledger_root_unconfigured")
+    assert (failure["phase"], failure["reason"]) == ("preflight", "deployment_coverage_mismatch")
     assert_no_mutation(case, calls)
     assert not home.exists() and not state.exists()
 
 
-@pytest.mark.parametrize(("kind", "reason"), [
-    ("missing", "trusted_ledger_root_unavailable"), ("file", "trusted_ledger_root_unavailable"),
-    ("symlink", "noncanonical_path"),
-    ("clone", "unsafe_trusted_ledger_root"), ("cleanup", "unsafe_trusted_ledger_root"),
+@pytest.mark.parametrize(("kind", "error_type"), [
+    ("missing", "FileNotFoundError"), ("file", "NotADirectoryError"),
+    ("symlink", "NotADirectoryError"), ("clone", "ValueError"), ("cleanup", "ValueError"),
 ])
-def test_public_execute_refuses_invalid_installed_root(execution_runtime, monkeypatch, capsys, kind, reason):
-    """독립 신뢰 context라도 소실·별칭·배포 내부·정리 대상이면 거부한다."""
+def test_public_execute_refuses_invalid_installed_root(execution_runtime, monkeypatch, capsys, kind, error_type):
+    """핀을 통과해도 실제 v4 root가 소실·별칭·배포 내부·정리 대상이면 거부한다."""
     runtime, case = execution_runtime
-    cleanup = ()
-    if kind == "missing":
-        ledger = case["trusted_ledger"].with_name("synthetic-missing-ledger")
-    elif kind == "file":
-        ledger = case["trusted_ledger"].with_name("synthetic-damaged-ledger")
-        ledger.write_bytes(b"synthetic non-directory ledger")
-    elif kind == "symlink":
-        ledger = case["trusted_ledger"].with_name("synthetic-ledger-alias")
-        ledger.symlink_to(case["trusted_ledger"], target_is_directory=True)
-    elif kind == "clone":
-        ledger = case["deployment"] / "synthetic-clone-ledger"
-        ledger.mkdir()
+    ledger = case["trusted_ledger"]
+    if kind in ("missing", "file", "symlink"):
+        saved = ledger.with_name("synthetic-saved-ledger")
+        prepare = runtime.prepare_run
+
+        def prepare_then_change_root(config_path):
+            """실제 preflight 뒤 합성 root를 바꿔 v4 읽기 경계에서 거부를 검산한다."""
+            checked = prepare(config_path)
+            ledger.rename(saved)
+            if kind == "file":
+                ledger.write_bytes(b"synthetic non-directory ledger")
+            elif kind == "symlink":
+                ledger.symlink_to(saved, target_is_directory=True)
+            return checked
+
+        monkeypatch.setattr(runtime, "prepare_run", prepare_then_change_root)
     else:
-        ledger = case["trusted_ledger"]
-        cleanup = (ledger,)
+        trust_path = case["deployment"] / "deploy/calibration-trust.json"
+        trust = read_metadata(trust_path)
+        decision_path = Path(trust["path_decision_path"])
+        decision = read_metadata(decision_path)
+        if kind == "clone":
+            clone_root = case["deployment"] / "synthetic-clone-ledger"
+            clone_root.mkdir(mode=0o700)
+            decision["root_path"] = str(clone_root)
+        else:
+            decision["temp_roots"] = [str(ledger)]
+        trust["path_decision_sha256"] = file_reference(write_metadata(decision_path, decision))["sha256"]
+        receipt = read_metadata(case["receipt"])
+        receipt["deployment"]["files_sha256"]["deploy/calibration-trust.json"] = file_reference(
+            write_metadata(trust_path, trust)
+        )["sha256"]
+        write_metadata(case["receipt"], receipt)
+        write_metadata(case["receipt_config"], {
+            "receipt_path": str(case["receipt"]), "expected_receipt_sha256": file_reference(case["receipt"])["sha256"],
+        })
 
     def forbidden(*args, **kwargs):
         """잘못된 신뢰 root를 자동 복구하거나 기동에 사용하지 않는다."""
         pytest.fail("안전하지 않은 신뢰 root에서 관측 또는 기동했습니다")
 
-    monkeypatch.setattr(runtime, "load_trusted_context", lambda: runtime.TrustedContext(ledger, cleanup_roots=cleanup))
     monkeypatch.setattr(runtime, "observe_resources", forbidden)
     monkeypatch.setattr(runtime, "launch_startup", forbidden)
     assert call_synthetic_execute(runtime, case) == 1
     failure = json.loads(capsys.readouterr().err)
-    assert (failure["phase"], failure["reason"]) == ("preflight", reason)
+    assert (failure["phase"], failure["reason"], failure["error_type"]) == (
+        "preflight", "controller_preflight_failed", error_type,
+    )
+    assert runtime._PROJECT_TRUSTED_CONTEXT is None
     if kind == "missing":
-        assert not ledger.exists()
+        assert not ledger.exists() and (saved / "bootstrap-record.json").exists()
     elif kind == "file":
         assert ledger.read_bytes() == b"synthetic non-directory ledger"
-    assert_no_mutation(case)
+    elif kind == "symlink":
+        assert ledger.is_symlink()
+    elif kind == "clone":
+        assert not list(clone_root.iterdir())
+    if kind != "file":
+        assert_no_mutation(case)
+    else:
+        assert not case["result"].exists() and not case["diag"].exists()
 
 
-def test_config_cannot_override_installed_ledger(controller, receipt_format_fixture, tmp_path):
+def test_config_cannot_override_installed_ledger(controller, bound_receipt_format_fixture, tmp_path):
     """정상 두 pin에 root override를 추가해도 그 값을 신뢰 공급점으로 쓰지 않는다."""
-    case = receipt_format_fixture
+    case = bound_receipt_format_fixture
     config = read_metadata(case["receipt_config"])
     config["trusted_ledger_root"] = str(case["trusted_ledger"])
     write_metadata(case["receipt_config"], config)
@@ -1683,7 +1787,7 @@ def test_private_attempt_fails_closed_without_repairing_marker_or_ledger(executi
     launches = []
     reads = []
     if stage == "ledger-missing":
-        case["new_marker"].parent.rmdir()
+        case["trusted_ledger"].rename(case["trusted_ledger"].with_name("synthetic-saved-ledger"))
 
     def fsync(fd):
         """시험 전용 표식 또는 부모에서 하나의 OSError만 발생시킨다."""
@@ -1706,24 +1810,27 @@ def test_private_attempt_fails_closed_without_repairing_marker_or_ledger(executi
     monkeypatch.setattr(runtime.os, "fsync", fsync)
     monkeypatch.setattr(runtime, "observe_resources", observe)
     monkeypatch.setattr(runtime, "launch_startup", forbid_launch)
+    if stage == "ledger-missing":
+        with pytest.raises(FileNotFoundError):
+            runtime._consume_authorized_attempt(checked)
+        assert not case["trusted_ledger"].exists()
+        assert not launches and not reads
+        assert_no_mutation(case)
+        return
+
     result = runtime._consume_authorized_attempt(checked)
     assert launches == [] and result["process_state"] == "not_started"
     assert result["sample_status"] is None and result["automatic_retry"] is False
     assert PRIVATE_MARKER not in json.dumps(result)
     assert not case["diag"].exists()
-    if stage == "ledger-missing":
-        assert result["allowed_attempt_consumed"] is False
-        assert not case["new_marker"].parent.exists()
-        assert reads == []
+    assert result["allowed_attempt_consumed"] is True and case["new_marker"].is_file()
+    assert len(reads) == (1 if stage.startswith("live-") else 0)
+    assert result["failure"]["phase"] == ("live_resources" if stage.startswith("live-") else "claim")
+    if stage == "live-low-free":
+        assert result["failure"]["reason"] == "data_free_below_minimum"
+        assert result["output_fs_free_bytes_before_launch"] == 1
     else:
-        assert result["allowed_attempt_consumed"] is True and case["new_marker"].is_file()
-        assert len(reads) == (1 if stage.startswith("live-") else 0)
-        assert result["failure"]["phase"] == ("live_resources" if stage.startswith("live-") else "claim")
-        if stage == "live-low-free":
-            assert result["failure"]["reason"] == "data_free_below_minimum"
-            assert result["output_fs_free_bytes_before_launch"] == 1
-        else:
-            assert "output_fs_free_bytes_before_launch" not in result
+        assert "output_fs_free_bytes_before_launch" not in result
 
 
 def test_private_attempt_contention_has_one_synthetic_launcher(execution_runtime, monkeypatch):
@@ -1732,11 +1839,18 @@ def test_private_attempt_contention_has_one_synthetic_launcher(execution_runtime
     checked = runtime.prepare_run(case["receipt_config"])
     synchronized = Barrier(2, timeout=5)
     calls = []
+    acquire_marker = runtime.acquire_marker
+
+    def acquire(path, payload, *, parent_fd):
+        """두 합성 요청을 검증 FD의 실제 O_EXCL 호출 직전에 맞춘다."""
+        synchronized.wait()
+        return acquire_marker(path, payload, parent_fd=parent_fd)
 
     def run_once():
-        """두 합성 요청을 동시에 시작한다."""
-        synchronized.wait()
+        """같은 검증 스냅샷으로 합성 시도를 시작한다."""
         return runtime._consume_authorized_attempt(checked)
+
+    monkeypatch.setattr(runtime, "acquire_marker", acquire)
 
     def fake_launch(argv, *, env, cwd):
         """실제 프로세스 없이 승자의 자식 종료만 기록한다."""
@@ -1755,3 +1869,156 @@ def test_private_attempt_contention_has_one_synthetic_launcher(execution_runtime
     }
     assert read_metadata(case["new_marker"])["allowance_id"] == ALLOWANCE
     assert not case["diag"].exists()
+
+
+@pytest.mark.parametrize("relative", [
+    "scripts/resource_calibration_ledger.py",
+    "scripts/resource_calibration_ledger_loader.py",
+])
+def test_a5_deployment_requires_ledger_source_coverage(bound_receipt_format_fixture, tmp_path, relative):
+    """실제 모듈 파일이 있어도 배포 영수증의 필수 집합에서 빠지면 거부한다."""
+    case = bound_receipt_format_fixture
+    receipt = read_metadata(case["receipt"])
+    del receipt["deployment"]["files_sha256"][relative]
+    assert (case["deployment"] / relative).is_file()
+    write_metadata(case["receipt"], receipt)
+    write_metadata(case["receipt_config"], {
+        "receipt_path": str(case["receipt"]), "expected_receipt_sha256": file_reference(case["receipt"])["sha256"],
+    })
+    completed = run_receipt_check(case, tmp_path)
+    assert safe_cli_error(completed)["reason"] == "deployment_coverage_mismatch"
+    assert_no_mutation(case)
+
+
+def test_a5_claim_preserves_duplicate_failure_if_verified_root_close_also_fails(execution_runtime, monkeypatch, capsys):
+    """claim 전 root FD 복제 실패를 이후 v4 FD 정리 오류가 덮지 못한다."""
+    runtime, case = execution_runtime
+    root_info = case["trusted_ledger"].stat()
+    real_dup, real_close = os.dup, os.close
+    original_fd = None
+    closed = []
+
+    def dup(fd):
+        """검증한 ledger의 duplicate만 생성 전 실패시킨다."""
+        nonlocal original_fd
+        info = os.fstat(fd)
+        if (info.st_dev, info.st_ino) == (root_info.st_dev, root_info.st_ino):
+            original_fd = fd
+            raise InterruptedError(PRIVATE_MARKER)
+        return real_dup(fd)
+
+    def close(fd):
+        """원래 검증 FD는 실제로 한 번 닫고 후속 실패를 보고한다."""
+        real_close(fd)
+        if fd == original_fd:
+            closed.append(fd)
+            raise PermissionError(PRIVATE_MARKER)
+
+    monkeypatch.setattr(os, "dup", dup)
+    monkeypatch.setattr(os, "close", close)
+    assert call_synthetic_execute(runtime, case) == 1
+    output = capsys.readouterr()
+    assert not output.out and PRIVATE_MARKER not in output.err
+    report = json.loads(output.err)
+    assert report["failure"]["error_type"] == "InterruptedError"
+    assert report["failure"]["ledger_cleanup_error_type"] == "PermissionError"
+    assert report["allowed_attempt_consumed"] is False and report["marker_state"] == "unclaimed"
+    assert closed == [original_fd]
+    assert runtime._PROJECT_TRUSTED_CONTEXT is None
+    assert_no_mutation(case)
+
+
+def test_a5_declared_checkout_with_symlink_ancestor_is_rejected(execution_runtime, capsys):
+    """같은 배포 inode로 해석되는 별칭이어도 선언 경로는 성분별로 거부한다."""
+    runtime, case = execution_runtime
+    code = case["deployment"]
+    alias = code.with_name("synthetic-ancestor-alias")
+    alias.symlink_to(code.parent, target_is_directory=True)
+    declared = alias / code.name
+    assert declared.resolve() == code
+    receipt = read_metadata(case["receipt"])
+    receipt["deployment"]["code_root"] = str(declared)
+    write_metadata(case["receipt"], receipt)
+    write_metadata(case["receipt_config"], {
+        "receipt_path": str(case["receipt"]), "expected_receipt_sha256": file_reference(case["receipt"])["sha256"],
+    })
+    assert call_synthetic_execute(runtime, case) == 1
+    assert json.loads(capsys.readouterr().err)["reason"] == "deployment_origin_mismatch"
+    assert runtime._PROJECT_TRUSTED_CONTEXT is None
+    assert_no_mutation(case)
+
+
+@pytest.mark.parametrize("name", ["resource_calibration_ledger", "resource_calibration_ledger_loader"])
+def test_a5_changed_ledger_source_is_refused_before_import(execution_runtime, capsys, name):
+    """receipt가 고정한 코드에 어긋나는 common·loader 원본은 로드하지 않는다."""
+    runtime, case = execution_runtime
+    path = case["deployment"] / "scripts" / f"{name}.py"
+    path.write_bytes(path.read_bytes() + b"\nraise AssertionError('synthetic stale ledger code')\n")
+    assert call_synthetic_execute(runtime, case) == 1
+    assert json.loads(capsys.readouterr().err)["reason"] == "deployment_hash_mismatch"
+    assert runtime._PROJECT_TRUSTED_CONTEXT is None
+    assert_no_mutation(case)
+
+
+def test_a5_public_claim_uses_verified_fd(execution_runtime, monkeypatch, capsys):
+    """실제 배포 바이트를 사용하고 검증한 inode에만 claim한다."""
+    runtime, case = execution_runtime
+    observed = []
+    real_verify, real_open = runtime.verify_allowance_slot, os.open
+
+    def verify(checked, trusted):
+        """실제 슬롯 검증 때 열려 있는 검증 FD와 inode를 기록한다."""
+        result = real_verify(checked, trusted)
+        info = os.fstat(trusted.root_fd)
+        observed.append((trusted.root_fd, info.st_dev, info.st_ino))
+        return result
+
+    def open_file(path, flags, *args, **kwargs):
+        """claim의 실제 FD가 v4 검증에서 잡은 inode를 가리키는지 대조한다."""
+        if path == case["new_marker"].name and flags & os.O_EXCL:
+            fd, dev, ino = observed[0]
+            original, claim = os.fstat(fd), os.fstat(kwargs["dir_fd"])
+            assert (original.st_dev, original.st_ino) == (claim.st_dev, claim.st_ino) == (dev, ino)
+            observed.append("claim")
+        return real_open(path, flags, *args, **kwargs)
+
+    def fake_launch(argv, *, env, cwd):
+        """실제 claim 이후 합성 workload의 종료만 반환한다."""
+        assert observed[1:] == ["claim"]
+        assert read_metadata(case["new_marker"])["status"] == "claimed"
+        return subprocess.CompletedProcess(argv, 1, "", "")
+
+    monkeypatch.setattr(runtime, "verify_allowance_slot", verify)
+    monkeypatch.setattr(os, "open", open_file)
+    monkeypatch.setattr(runtime, "launch_startup", fake_launch)
+    assert call_synthetic_execute(runtime, case) == 1
+    report = json.loads(capsys.readouterr().err)
+    assert report["failure"]["reason"] == "child_failed_without_report"
+    assert report["marker_state"] == "durable" and read_metadata(case["result"]) == report
+    assert runtime._PROJECT_TRUSTED_CONTEXT is None
+
+
+def test_a5_public_claim_rejects_observed_root_replacement_after_slot_validation(
+    execution_runtime, monkeypatch, capsys,
+):
+    """검증한 root 이름이 바뀌면 원래 inode와 대체 inode 모두에 claim하지 않는다."""
+    runtime, case = execution_runtime
+    root = case["trusted_ledger"]
+    saved = root.with_name("synthetic-held-ledger")
+    real_verify = runtime.verify_allowance_slot
+
+    def verify(checked, trusted):
+        """실제 검증의 결과는 보존하고 claim 이전에 합성 이름 교체만 주입한다."""
+        result = real_verify(checked, trusted)
+        root.rename(saved)
+        root.mkdir(mode=0o700)
+        assert os.fstat(trusted.root_fd).st_ino == saved.stat().st_ino
+        return result
+
+    monkeypatch.setattr(runtime, "verify_allowance_slot", verify)
+    assert call_synthetic_execute(runtime, case) == 1
+    assert json.loads(capsys.readouterr().err)["reason"] == "ledger_root_identity_mismatch"
+    assert runtime._PROJECT_TRUSTED_CONTEXT is None
+    assert {path.name for path in saved.iterdir()} == {"bootstrap-record.json"}
+    assert not list(root.iterdir())
+    assert_no_mutation(case)
