@@ -4,8 +4,8 @@
 
 ## 호출 계약
 
-1. 부모 월분할 진입점은 로컬 backend의 `data`가 초기화된 상태에서 `RunExecution.claim(backend, run_id, source_file_id, code_version=..., read_current_active=...)`를 첫 입력 조회나 staging 쓰기 전에 호출한다. `read_current_active(source_file_id)`는 활성 포인터의 검증된 run ID 또는 포인터가 없는 경우에만 `None`을 반환한다. 조회 오류는 전파한다. 이 함수는 예약의 디렉터리 fsync 직후에 한 번 호출되고 활성화 시 현재값 확인에 다시 호출된다. 첫 조회 결과는 실행 내내 고정된다.
-2. `with execution.running():`으로 첫 입력 처리부터 게시 결과 판정과 정리까지 감싼다. 입력 처리와 staging 변경 작업은 `execution.stage(operation)`, 파티션 게시와 불변 manifest 쓰기는 `execution.publish(operation)`으로 감싼다. 작업에 전달할 저장소와 식별자는 예약에 쓴 backend 및 `execution.run_id`, `execution.source_file_id`에 맞춘다. 보호된 호출에서 빠져나오는 예외는 호출자가 이후 잡더라도 실행 자격을 이미 폐기한다. 보호된 호출 내부에서 예외를 잡거나 실패 값을 받은 경우에는 그 자리에서 `execution.abort()`를 호출한다. 잠금 상실이나 예외로 격리한 정리 오류도 이 방식으로 전달한다.
+1. 부모 월분할 진입점은 로컬 backend의 `data`가 초기화된 상태에서 `RunExecution.claim(backend, run_id, source_file_id, code_version=..., read_current_active=...)`를 첫 입력 조회나 staging 쓰기 전에 호출한다. `read_current_active(source_file_id)`는 활성 포인터의 검증된 run ID 또는 포인터가 없는 경우에만 `None`을 반환한다. 조회 오류는 전파한다. 예약의 디렉터리 fsync 직후 `data`의 해석된 경로·장치 번호·inode를 고정하고 첫 조회를 호출한다. 조회 반환 후 같은 `data`인지 검사하고 최초 조회 결과를 실행 내내 유지한다. 활성화 시 현재값 확인을 위해 조회를 다시 호출한다.
+2. `with execution.running():`으로 첫 입력 처리부터 게시 결과 판정과 정리까지 감싼다. 입력 처리와 staging 변경 작업은 `execution.stage(operation)`, 파티션 게시와 불변 manifest 쓰기는 `execution.publish(operation)`으로 감싼다. backend를 전달받는 쓰기 진입점과 포인터 교체 콜백은 `execution.require_backend(backend)`로 상태·소유 PID·영속 예약과 두 backend의 현재 `data` 정체성을 검사한다. 이 확인은 `RUNNING`과 `ACTIVATION_ATTEMPTED`에서 가능하다. 동일 루트의 별도 인스턴스도 사용할 수 있다. 다른 루트나 확인 실패는 `RunExecutionError`로 거부하고 실행을 영구 폐기한다. 작업 식별자는 `execution.run_id`, `execution.source_file_id`에 맞춘다. 보호된 호출에서 빠져나오는 예외는 호출자가 이후 잡더라도 실행 자격을 이미 폐기한다. 보호된 호출 내부에서 예외를 잡거나 실패 값을 받은 경우에는 그 자리에서 `execution.abort()`를 호출한다. 잠금 상실이나 예외로 격리한 정리 오류도 이 방식으로 전달한다.
 3. 활성 포인터 교체 바로 앞에서 `execution.attempt_activation(replace, input_validated=..., split_gate_passed=..., partitions_published=..., manifest_verified=..., verify_locks=..., verify_budget=...)`를 호출한다. 앞의 네 인자는 완료된 입력 전체 검사(CRC·CSV·행 수·ID 고유성), 분할 합계 게이트, 전체 파티션 게시, 불변 manifest 기록 및 재조회 일치를 각각 입증한 경우에만 `True`로 전달한다. 두 검증 함수는 호출 시 전체 잠금의 실제 보유와 `lake_io.run_budget.check_run_budget`을 각각 확인하고 성공하면 `True`를 반환한다. 오류는 전파한다. 빈 출력도 전역 잠금 확인과 manifest 확인이 필요하다.
 4. 모든 진입 조건을 통과하면 상태가 `ACTIVATION_ATTEMPTED`로 바뀌고 `replace` 콜백이 한 번 실행된다. 콜백 진입이 실제 포인터 교체 시점에 해당하도록 교체용 임시 파일 준비는 먼저 끝낸다. 콜백이 예외를 발생시키면 실행은 `ABORTED`가 된다. 정상 교체 후 실행 범위를 정상 종료하면 `FINISHED`, 교체 시도 없이 범위를 종료하면 `ABORTED`가 된다. `ABORTED`와 `FINISHED` 모두 재사용을 거부한다. 콜백 미호출이 확인된 진입 거부와 교체 시작 후 예외를 구분하고, 저장 계층의 v14 결과 3분류는 부모가 적용한다. 확인된 활성화 뒤의 정리 실패가 관측되면 실행 자격은 폐기하고 활성화 결과는 v14대로 보존한다.
 
@@ -68,3 +68,41 @@ TMPDIR=/home/skh/.hermes/profiles/ub370-ube0c/cache/scratch/v15-claims-profile-d
 최종 수정본의 실제 재실행은 fork 표적 `12 passed, 29 deselected in 6.07s`, 컴포넌트 `67 passed in 6.44s`, 로컬 회귀 `759 passed in 24.62s`였고 skip·경고는 없었다. 전체 회귀 제외 파일은 기존과 동일한 `test_stage0_docker.py`, `test_bronze_runs_postgres.py`, `test_monthly_pipeline_postgres.py`, `test_secret_scan.py`다. 과거 55/747 결과를 이번 수정 증거로 재사용하지 않았다.
 
 실제 변경은 `src/ingest/run_execution.py`, `tests/test_run_execution.py`, 이 보고서 세 파일이다. 재검토 묶음은 기존 `src/lake_io/run_claims.py`와 `tests/test_run_claims.py`까지 포함한 정확한 다섯 파일이며 두 파일은 원래 바이트 그대로다. 새 고정본은 부모 scratch `run-execution-fork-m1-review`, 전체 해시와 최종 검산 기록은 `run-execution-fork-m1-review-hashes.json`으로 인계한다. 승인 전 코드 저장·Git·원본·서비스·기획·다른 작업 파일 변경은 수행하지 않았다. 월 단위 진입점 및 A 게시 연결, 실제 PG와 교체 전후 프로세스 강제 종료, v15 전체 통합 게이트는 여전히 별도 검증 대상이다.
+
+## backend 결속 M1
+
+작업 사본의 기준은 `dbb0d3e`와 검토 A3R2/C7/process2다. Runtime의 진행 진입과 stage·publish·활성화 진입에서 원래 backend의 현재 `data`와 예약을 대조한다. stage·publish 작업 및 활성화 검증 콜백이 성공해 반환하면 데이터 루트를 다시 확인한다. 포인터 교체 직전에는 영속 예약 재조회 전후로 정체성을 확인한다. 공개 `require_backend`는 전달된 backend에게도 이 정체성을 요구한다. 식별 실패와 공개 API의 예약 확인 실패는 내부 예외 메시지를 숨긴 `RunExecutionError`를 사용한다. 내부 진입점의 기존 예약 불일치 `ManifestError`와 작업 콜백의 예외 전파 계약을 유지한다. 예약 JSON 형식은 기존과 동일하다.
+
+컴포넌트 시험은 동일 예약을 복사한 별도 lake, 동일 루트 별도 인스턴스, 동일 inode를 새 경로로 옮긴 경우, 같은 경로에 예약을 복사한 새 디렉터리를 놓은 경우를 사용한다. 기존 backend의 루트만 바뀐 경우, 조회 오류, 소유 PID가 다른 fork, 활성화 검증 중 교체 호출 0회 및 원래 backend로 돌아간 뒤 재사용 거부도 확인한다. 단일 작성자 계약에서 각 검사 경계의 정체성을 대조하며 검사와 실제 파일 교체 사이를 원자적으로 묶지는 않는다.
+
+작업 루트 `v15-backend-binding-m1-dev`에서 다음 명령을 사용했다.
+
+```bash
+PYTHONPATH="$PWD/src" PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
+  /home/skh/projects/ecommerce-log-data-platform-main-722c025/.venv/bin/python \
+  -m pytest -c pyproject.toml -p no:cacheprovider -q --tb=no --show-capture=no \
+  tests/test_run_execution.py -k 'require_backend or replaced_data_root or different_data_path or data_identity_lookup'
+```
+
+구현 전 RED는 종료 코드 1, `18 failed, 41 deselected in 0.82s`였다. 같은 명령의 최종 GREEN은 종료 코드 0, `18 passed, 41 deselected in 0.79s`였다. 첫 구현 실행에서는 이미 abort된 실행의 `running` 종료에서도 루트를 재검사해 오류가 중복 발생했다. 그 실행 중에는 공유 import 또는 fixture의 변경도 감지됐다. 종료 시 기존 소유 PID 검사를 복원하고 공유 입력의 실행 전후 바이트가 일치한 재실행을 GREEN으로 기록했다.
+
+```bash
+PYTHONPATH="$PWD/src" PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
+  /home/skh/projects/ecommerce-log-data-platform-main-722c025/.venv/bin/python \
+  -m pytest -c pyproject.toml -p no:cacheprovider -q --tb=no --show-capture=no \
+  tests/test_run_execution.py tests/test_run_claims.py
+```
+
+컴포넌트 회귀는 종료 코드 0으로 `85 passed in 7.15s`였다. 실행 전후 공유 import와 fixture 바이트가 일치했다. 게시 파일을 편집하는 별도 작업과 검증이 겹치지 않도록 Runtime·예약 직접 시험을 실행했다. 실제 게시 연결, 원반례 재실행 및 독립 검산·검토는 부모 검증 범위다.
+
+## Runtime3 교체 직전 backend 확인 호환
+
+A3의 `replace_pointer`는 Runtime이 `ACTIVATION_ATTEMPTED`로 전이한 뒤 교체 직전에 `require_backend`를 호출한다. 공개 확인 API의 허용 상태를 `RUNNING`, `ACTIVATION_ATTEMPTED`로 지정했다. 확인에 성공하면 현재 상태를 유지한다. `CLAIMED`, `ABORTED`, `FINISHED`는 확인 요청을 거부한다. `stage`, `publish`, `attempt_activation`은 계속 `RUNNING`을 요구한다. 교체 콜백 안에서 이 세 진입점을 다시 호출한 경우를 각각 독립 실행으로 검증했다. 추가 작업 콜백 호출은 0회이며 실행은 영구적으로 `ABORTED`가 됐다. 다른 backend로 확인을 요청한 경우에는 교체 호출과 원래 backend로 복귀한 뒤 재교체 호출이 모두 0회였다.
+
+작업 사본에서 위와 같은 Python 및 pytest 옵션으로 실행했다.
+
+| 시험 인자 | 결과 |
+|---|---|
+| `tests/test_run_execution.py -k 'require_backend and inside_replace_callback'` | 구현 전 RED `5 failed, 59 deselected in 0.16s`, 구현 후 GREEN `5 passed, 59 deselected in 0.37s` |
+| `tests/test_run_execution.py tests/test_run_claims.py` | 기존 85건과 신규 5건 `90 passed in 7.22s` |
+| `tests/test_v15_publication_execution.py::test_same_data_root_accepts_another_backend_instance` | A3 동일 루트 별도 인스턴스 게시 `1 passed in 0.37s` |
