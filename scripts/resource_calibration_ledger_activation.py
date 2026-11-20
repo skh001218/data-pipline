@@ -21,6 +21,13 @@ def issue_activation(verified_bootstrap_summary, request, *, protected_sets, cod
         protected_sets = deepcopy(protected_sets)
         if summary["status"] != "installed_unverified":
             raise ValueError("ledger_bootstrap_summary_not_installed")
+        # 기존 B5 호출은 둘 다 생략할 수 있다. A6 호출은 독립 요약의 두 값을 함께 보낸다.
+        has_expected_tool = "tool_sha256" in summary
+        if has_expected_tool != ("tool_git_commit" in summary):
+            raise ValueError("ledger_bootstrap_tool_expectations_incomplete")
+        if has_expected_tool:
+            common._require_digest(summary["tool_sha256"])
+            common._require_git_commit(summary["tool_git_commit"])
         root = summary["root_path"]
         config = summary["config_path"]
         activation = request["activation_path"]
@@ -55,7 +62,12 @@ def issue_activation(verified_bootstrap_summary, request, *, protected_sets, cod
             work.phase = "check_locator_absent"
             _require_absent(pair["config_parent_fd"], pair["config_name"])
             work.phase = "verify_installed_bootstrap"
-            with common.verify_installed_bootstrap(context):
+            with common.verify_installed_bootstrap(context) as verified:
+                if has_expected_tool:
+                    # 현재 설치 SHA를 확인한 동일 record 객체에서 provenance를 대조한다.
+                    tool = verified["record"]["tool"]
+                    if (tool["sha256"], tool["git_commit"]) != (summary["tool_sha256"], summary["tool_git_commit"]):
+                        raise ValueError("ledger_bootstrap_tool_binding_mismatch")
                 with work.creation_mask():
                     # 원형은 해당 부모의 fsync와 임시 fd close까지 수행한다.
                     work.install("activation", pair["root_parent_fd"], activation_bytes)

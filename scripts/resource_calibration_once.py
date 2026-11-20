@@ -40,7 +40,8 @@ _LEDGER_COMMON_FILE = "scripts/resource_calibration_ledger.py"
 _LEDGER_LOADER_FILE = "scripts/resource_calibration_ledger_loader.py"
 _LEDGER_TRUST_FILE = "deploy/calibration-trust.json"
 _APPROVED_LEDGER_SHA256 = {
-    _LEDGER_COMMON_FILE: "831c9a230338d2c6ff16ea22945382fc1108340ba0e5a5a45fbbc27e7eef94dc",
+    # Veri A6 B 구성요소 판정의 승인 바이트에 고정한다.
+    _LEDGER_COMMON_FILE: "31c0350e9c2d257a1274165ef10d24272db6de04697578e01f712246f37786ba",
     _LEDGER_LOADER_FILE: "d3488bcbf2c3aaf2333cf0a87ee0b6fecbc5fc71e59e1fe91be81bb7e7ead7e0",
 }
 _PROJECT_MODULES = {
