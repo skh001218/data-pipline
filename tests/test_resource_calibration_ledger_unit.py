@@ -1116,3 +1116,141 @@ def test_a2_parser_requires_the_explicit_locator_path(a2_parser_documents, a2_bi
         a2_binding_documents["locator_path"] = value
         with pytest.raises(ValueError):
             validate(a2_parser_documents["path_decision"], **a2_binding_documents)
+
+
+@pytest.fixture
+def verified_install_document():
+    """A6-5 요약의 고정 12개 필드를 외부 JSON과 같은 형태로 제공한다."""
+    return {
+        "schema": "elp-calibration-ledger-verified-install/v1",
+        "activation_decision_id": "VERI-LEDGER-ACT-20261120-001",
+        "path_decision_id": "합성-경로",
+        "root_path": "/synthetic/root",
+        "root_dev": 0,
+        "root_ino": 0,
+        "config_path": "/synthetic/config",
+        "config_sha256": "a" * 64,
+        "record_sha256": "b" * 64,
+        "tool_sha256": "c" * 64,
+        "tool_git_commit": "d" * 40,
+        "temp_absent_checked": True,
+    }
+
+
+@pytest.mark.parametrize("git_commit", ["d" * 40, "D" * 40])
+def test_verified_install_accepts_exact_external_json(verified_install_document, git_commit):
+    """외부 UTF-8 바이트를 보존된 값으로 파싱하고 직렬화도 동일한 스키마를 적용한다."""
+    verified_install_document["tool_git_commit"] = git_commit
+    raw = json.dumps(verified_install_document, ensure_ascii=False, indent=2).encode("utf-8")
+    assert ledger.parse_document("verified_install", raw) == verified_install_document
+    assert json.loads(ledger.encode_document("verified_install", verified_install_document)) == verified_install_document
+
+
+def test_verified_install_requires_each_of_twelve_keys(verified_install_document):
+    """모든 필수 키와 미정의 키의 경계에서 정확한 스키마 오류를 요구한다."""
+    for key in verified_install_document:
+        payload = {name: value for name, value in verified_install_document.items() if name != key}
+        with pytest.raises(ValueError, match="^invalid_ledger_document_keys$"):
+            ledger.parse_document("verified_install", json.dumps(payload).encode("utf-8"))
+    payload = dict(verified_install_document, extra=None)
+    with pytest.raises(ValueError, match="^invalid_ledger_document_keys$"):
+        ledger.parse_document("verified_install", json.dumps(payload).encode("utf-8"))
+
+
+@pytest.mark.parametrize(("field", "value", "message"), [
+    ("schema", "elp-calibration-ledger-verified-install/v2", "unsupported_ledger_document_schema"),
+    ("activation_decision_id", "VERI-LEDGER-ACT-２０２６１１２０-001", "invalid_ledger_activation_decision_id"),
+    ("activation_decision_id", "VERI-LEDGER-ACT-20261120-01", "invalid_ledger_activation_decision_id"),
+    ("activation_decision_id", "VERI-LEDGER-ACT-20261120-001\n", "invalid_ledger_activation_decision_id"),
+    ("activation_decision_id", False, "invalid_ledger_activation_decision_id"),
+    ("path_decision_id", 42, "invalid_ledger_string"),
+    ("path_decision_id", "\ud800", "invalid_ledger_string"),
+    ("root_path", "synthetic/root", "invalid_ledger_absolute_path"),
+    ("config_path", "/synthetic/../config", "invalid_ledger_leaf_name"),
+    ("root_dev", True, "invalid_ledger_integer"),
+    ("root_ino", 1.0, "invalid_ledger_integer"),
+    ("config_sha256", "A" * 64, "invalid_ledger_sha256"),
+    ("record_sha256", "b" * 63, "invalid_ledger_sha256"),
+    ("tool_sha256", None, "invalid_ledger_sha256"),
+    ("tool_git_commit", "G" * 40, "invalid_ledger_git_commit"),
+    ("tool_git_commit", "d" * 39, "invalid_ledger_git_commit"),
+    ("tool_git_commit", 1, "invalid_ledger_git_commit"),
+    ("temp_absent_checked", False, "invalid_ledger_temp_absent_checked"),
+    ("temp_absent_checked", 1, "invalid_ledger_temp_absent_checked"),
+    ("temp_absent_checked", "true", "invalid_ledger_temp_absent_checked"),
+])
+def test_verified_install_rejects_invalid_field(verified_install_document, field, value, message):
+    """정확한 타입·형식과 true 전용 필드를 강제한다."""
+    payload = dict(verified_install_document, **{field: value})
+    with pytest.raises(ValueError, match=f"^{message}$"):
+        ledger.parse_document("verified_install", json.dumps(payload).encode("utf-8"))
+
+
+@pytest.mark.parametrize(("variant", "message"), [
+    ("text", "invalid_ledger_document_bytes"),
+    ("bytearray", "invalid_ledger_document_bytes"),
+    ("bom", "invalid_ledger_document_bytes"),
+    ("utf16", "invalid_ledger_document_json"),
+    ("invalid_utf8", "invalid_ledger_document_json"),
+    ("duplicate", "duplicate_ledger_document_key"),
+    ("nonfinite", "nonfinite_ledger_document_number"),
+    ("array", "invalid_ledger_document_keys"),
+])
+def test_verified_install_requires_strict_raw_bytes(verified_install_document, variant, message):
+    """원본 바이트 타입과 UTF-8, JSON 구문 및 디코딩 후 중복 키를 검사한다."""
+    source = json.dumps(verified_install_document, ensure_ascii=False)
+    raw = source.encode("utf-8")
+    invalid = {
+        "text": source,
+        "bytearray": bytearray(raw),
+        "bom": b"\xef\xbb\xbf" + raw,
+        "utf16": source.encode("utf-16"),
+        "invalid_utf8": raw.replace(b"synthetic", b"\xff"),
+        "duplicate": b'{"root\\u005fino": 0,' + raw[1:],
+        "nonfinite": raw.replace(b'"root_ino": 0', b'"root_ino": NaN'),
+        "array": b"[" + raw + b"]",
+    }[variant]
+    with pytest.raises(ValueError, match=f"^{message}$"):
+        ledger.parse_document("verified_install", invalid)
+
+
+def test_preissue_exposes_record_from_the_single_verified_fd(synthetic_ledger, monkeypatch):
+    """기존 검증 값과 한 번 읽어 검증한 기록을 같은 결과에서 제공한다."""
+    record_path = synthetic_ledger["paths"]["root"] / "bootstrap-record.json"
+    raw = record_path.read_bytes()
+    expected_record = synthetic_ledger["docs"]["record"]
+    opened, read = os.open, os.read
+    record_fds = []
+    chunks = []
+
+    def observe_open(name, flags, *args, **kwargs):
+        """실제 record open을 수행하고 상대 fd 획득 횟수를 기록한다."""
+        fd = opened(name, flags, *args, **kwargs)
+        if name == record_path.name:
+            assert kwargs["dir_fd"] is not None
+            assert flags & os.O_NOFOLLOW
+            record_fds.append(fd)
+        return fd
+
+    def observe_read(fd, size):
+        """동일 record fd에서 읽은 원본 바이트를 기록한다."""
+        chunk = read(fd, size)
+        if fd in record_fds:
+            chunks.append(chunk)
+        return chunk
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", observe_open)
+        patch.setattr(os, "read", observe_read)
+        with ledger.verify_installed_bootstrap(synthetic_ledger["installed"]) as verified:
+            assert verified.get("record") == expected_record
+            assert verified["record_sha256"] == sha256(raw).hexdigest()
+            assert len(record_fds) == 1
+            assert b"".join(chunks) == raw
+
+    with ledger.verify_activated_ledger(synthetic_ledger["activated"]) as verified:
+        assert set(verified) == {
+            "root_fd", "root_path", "config_path", "path_decision_id", "config_sha256",
+            "record_sha256", "root_dev", "root_ino", "locator_path", "activation_path",
+            "activation_sha256", "decision_id",
+        }

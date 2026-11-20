@@ -194,6 +194,8 @@ _PROTECTION_GROUPS = frozenset({
 })
 _PATH_COLLECTIONS = (list, tuple, set, frozenset)
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+_GIT_COMMIT_HEX = re.compile(r"[0-9a-fA-F]{40}")
+_ACTIVATION_DECISION_ID = re.compile(r"VERI-LEDGER-ACT-[0-9]{8}-[0-9]{3}")
 _UTC_DATETIME = re.compile(
     r"(?:[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
     r"|[0-9]{8}T[0-9]{6})(?:[.,][0-9]+)?Z"
@@ -273,6 +275,24 @@ def _require_integer(value):
     """bool과 실수를 JSON 정수 필드에서 거부한다."""
     if type(value) is not int:
         raise ValueError("invalid_ledger_integer")
+
+
+def _require_git_commit(value):
+    """launcher와 같은 40자리 hex 형식을 검사하고 원문을 유지한다."""
+    if type(value) is not str or _GIT_COMMIT_HEX.fullmatch(value) is None:
+        raise ValueError("invalid_ledger_git_commit")
+
+
+def _require_activation_decision_id(value):
+    """Veri의 활성화 결정 ID를 원문 형식 그대로 검사한다."""
+    if type(value) is not str or _ACTIVATION_DECISION_ID.fullmatch(value) is None:
+        raise ValueError("invalid_ledger_activation_decision_id")
+
+
+def _require_temp_absence_checked(value):
+    """독립 확인 기록에는 JSON true만 허용한다."""
+    if value is not True:
+        raise ValueError("invalid_ledger_temp_absent_checked")
 
 
 def _require_utc(value):
@@ -376,6 +396,14 @@ _DOCUMENT_SPECS = {
     "basis_attestation": ("elp-calibration-project-basis/v1", {
         "schema": _require_text, "decision_id": _require_text, **_PROJECT_BINDING_FIELDS,
         "expected_trust_copy_sha256": _require_digest,
+    }),
+    "verified_install": ("elp-calibration-ledger-verified-install/v1", {
+        "schema": _require_text, "activation_decision_id": _require_activation_decision_id,
+        "path_decision_id": _require_text, "root_path": _require_path,
+        "root_dev": _require_integer, "root_ino": _require_integer, "config_path": _require_path,
+        "config_sha256": _require_digest, "record_sha256": _require_digest,
+        "tool_sha256": _require_digest, "tool_git_commit": _require_git_commit,
+        "temp_absent_checked": _require_temp_absence_checked,
     }),
 }
 
@@ -610,16 +638,20 @@ def _verify_config_root_record(fixed, expected, roots, held, cleanup_types, *, p
             if any(name.startswith(".ledger-") and name.endswith(".tmp") for name in os.listdir(parent_fd)):
                 raise ValueError("ledger_bootstrap_temp_present")
     _verify_entry_name(root_parent, root_name, info)
-    return {
+    verified = {
         "root_fd": root_fd, "root_path": root_path, "config_path": config_path,
         "path_decision_id": path_decision_id, "config_sha256": config_digest, "record_sha256": record_digest,
         "root_dev": info.st_dev, "root_ino": info.st_ino,
     }
+    if preissue:
+        # 발급자는 SHA를 대조한 바이트에서 파싱된 기록을 같은 검증 구간에서 받는다.
+        verified["record"] = record
+    return verified
 
 
 @contextmanager
 def verify_installed_bootstrap(context):
-    """독립 기대값과 발급 전 설치 상태를 대조하고 열린 root fd를 제공한다."""
+    """발급 전 설치 상태를 대조하고 열린 root fd와 검증한 기록을 제공한다."""
     fixed, roots = _verification_inputs(context, _INSTALLED_CONTEXT_FIELDS)
     _check_paths((fixed["config_path"], fixed["root_path"]), roots)
     expected = {"root_path": fixed["root_path"]}
