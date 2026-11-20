@@ -6,6 +6,7 @@ import errno
 from hashlib import sha256
 import json
 import os
+import posixpath
 import re
 from secrets import token_hex
 import stat
@@ -297,6 +298,54 @@ def _validate_tool(tool):
     _validate_fields(tool, {"path": _require_text, "sha256": _require_digest, "git_commit": _require_text})
 
 
+def _validate_decision_roots(roots):
+    """결정 문서의 각 보호 목록에 정규 절대 경로를 사전순으로 요구한다."""
+    if type(roots) is not list or not roots:
+        raise ValueError("invalid_ledger_decision_roots")
+    for root in roots:
+        _require_policy_path(root)
+    if roots != sorted(set(roots)):
+        raise ValueError("invalid_ledger_decision_root_order")
+
+
+def _validate_lake_root_source(source):
+    """lake 출처 객체의 고정 키와 필드 형식을 확인한다."""
+    _validate_fields(source, {
+        "env_file": _require_path, "anchor_dir": _require_policy_path, "raw_value": _require_text,
+    })
+
+
+def _validate_path_decision(decision):
+    """결정 내부의 보호 경계와 lake 출처를 문자열로만 대조한다."""
+    paths = (
+        decision["root_path"], decision["config_path"],
+        decision["activation_path"], decision["locator_path"],
+    )
+    if len(set(paths)) != len(paths):
+        raise ValueError("ledger_decision_paths_not_distinct")
+    roots = tuple(root for group in _PROTECTION_GROUPS for root in decision[group])
+    _check_paths(paths, roots)
+
+    source = decision["lake_root_source"]
+    anchor = source["anchor_dir"]
+    if (posixpath.split(source["env_file"]) != (anchor, ".env")
+            or anchor not in decision["protected_checkout_roots"]):
+        raise ValueError("ledger_lake_source_anchor_mismatch")
+
+    # 상대 값은 anchor에 붙이고 선행 슬래시를 하나로 통일해 어휘적으로 정규화한다.
+    raw_value = source["raw_value"]
+    joined = posixpath.join(anchor, raw_value)
+    lake_root = posixpath.normpath("/" + joined.lstrip("/"))
+    if "\0" in raw_value or lake_root not in decision["protected_lake_roots"]:
+        raise ValueError("ledger_lake_source_root_mismatch")
+
+
+_PROJECT_BINDING_FIELDS = {
+    "path_decision_path": _require_path, "path_decision_sha256": _require_digest,
+    "locator_path": _require_path,
+}
+
+
 _DOCUMENT_SPECS = {
     "record": ("elp-calibration-ledger-bootstrap/v1", {
         "schema": _require_text, "root": _require_path, "config_path": _require_path,
@@ -316,6 +365,14 @@ _DOCUMENT_SPECS = {
     "locator": ("elp-calibration-ledger-locator/v1", {
         "schema": _require_text, "activation_path": _require_path, "activation_sha256": _require_digest,
     }),
+    "path_decision": ("elp-calibration-ledger-path-decision/v1", {
+        "schema": _require_text, "decision_id": _require_text, "decided_at_utc": _require_utc,
+        "root_path": _require_path, "config_path": _require_path, "activation_path": _require_path,
+        "locator_path": _require_path, "protected_checkout_roots": _validate_decision_roots,
+        "protected_lake_roots": _validate_decision_roots, "hermes_cache_roots": _validate_decision_roots,
+        "temp_roots": _validate_decision_roots, "lake_root_source": _validate_lake_root_source,
+    }),
+    "deployment_trust": ("elp-calibration-trust/v1", {"schema": _require_text, **_PROJECT_BINDING_FIELDS}),
 }
 
 
@@ -327,6 +384,8 @@ def _validate_document(kind, payload):
     _validate_fields(payload, fields)
     if payload["schema"] != schema:
         raise ValueError("unsupported_ledger_document_schema")
+    if kind == "path_decision":
+        _validate_path_decision(payload)
 
 
 def _unique_json_keys(pairs):
@@ -364,9 +423,52 @@ def encode_document(kind, payload):
         payload = payload.copy()
         if kind == "record" and type(payload.get("tool")) is dict:
             payload["tool"] = payload["tool"].copy()
+        elif type(kind) is str and kind == "path_decision":
+            for name in _PROTECTION_GROUPS | {"lake_root_source"}:
+                value = payload.get(name)
+                if type(value) in (list, dict):
+                    payload[name] = value.copy()
     _validate_document(kind, payload)
     serialized = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
     return (serialized + "\n").encode("utf-8")
+
+
+def validate_project_binding(project_basis, deployment_copy) -> None:
+    """배포 사본의 세 값을 호출자가 별도로 공급한 프로젝트 기준과 대조한다."""
+    if type(project_basis) is not dict or type(deployment_copy) is not dict:
+        raise ValueError("invalid_ledger_project_binding")
+    basis = project_basis.copy()
+    deployment = deployment_copy.copy()
+    _validate_fields(basis, _PROJECT_BINDING_FIELDS)
+    _validate_document("deployment_trust", deployment)
+    if any(basis[name] != deployment[name] for name in _PROJECT_BINDING_FIELDS):
+        raise ValueError("ledger_project_binding_mismatch")
+
+
+def validate_decision_bindings(decision, *, record, config, activation, locator, locator_path) -> None:
+    """결정과 네 문서 및 명시된 locator 경로의 A2-2 필드를 대조한다."""
+    if any(type(document) is not dict for document in (decision, record, config, activation, locator)):
+        raise ValueError("invalid_ledger_decision_binding")
+    decision, record, config, activation, locator = (
+        document.copy() for document in (decision, record, config, activation, locator)
+    )
+    bindings = {
+        "root_path": (record.get("root"), config.get("root"), activation.get("root_path")),
+        "config_path": (record.get("config_path"), activation.get("config_path")),
+        "activation_path": (locator.get("activation_path"),),
+        "locator_path": (locator_path,),
+        "decision_id": (
+            record.get("path_decision_id"), config.get("path_decision_id"), activation.get("path_decision_id"),
+        ),
+    }
+    for name, values in bindings.items():
+        expected = decision.get(name)
+        if name == "decision_id":
+            _require_text(expected)
+        else:
+            _require_path(expected)
+        if any(type(value) is not str or value != expected for value in values):
+            raise ValueError("ledger_decision_binding_mismatch")
 
 
 _READER_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
