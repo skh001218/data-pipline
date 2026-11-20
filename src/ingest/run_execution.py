@@ -4,9 +4,11 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from enum import StrEnum
 import os
+from pathlib import Path
+import stat
 from typing import TypeVar
 
-from lake_io.local import LocalBackend, _check_name
+from lake_io.local import LocalBackend, ManifestError, _check_name
 from lake_io.run_claims import create_run_claim, verify_run_claim
 
 
@@ -25,10 +27,25 @@ class RunExecutionError(RuntimeError):
     """실행 자격이나 활성화 진입 조건을 충족하지 못했다."""
 
 
+def _data_identity(backend: LocalBackend) -> tuple[Path, int, int]:
+    """data 경로 이동과 같은 경로의 디렉터리 교체를 구분한다."""
+    try:
+        path = backend.data.resolve(strict=True)
+        metadata = path.stat(follow_symlinks=False)
+    except Exception:
+        raise RunExecutionError("실행 자격의 데이터 루트를 확인할 수 없음") from None
+    if not stat.S_ISDIR(metadata.st_mode):
+        raise RunExecutionError("실행 자격의 데이터 루트는 디렉터리여야 함")
+    return path, metadata.st_dev, metadata.st_ino
+
+
 class RunExecution:
     """월 단위 진입점에서 단일 작성자가 사용하는 일회성 실행 객체."""
 
-    __slots__ = ("__backend", "__claim", "__read_current_active", "__baseline", "__state", "__owner_pid")
+    __slots__ = (
+        "__backend", "__claim", "__claim_data_identity", "__read_current_active", "__baseline", "__state",
+        "__owner_pid",
+    )
 
     def __new__(cls):
         raise TypeError("RunExecution.claim으로 새 예약을 만들어야 함")
@@ -52,16 +69,17 @@ class RunExecution:
         claim = create_run_claim(backend, run_id, source_file_id, code_version=code_version)
         if os.getpid() != owner_pid:
             raise RunExecutionError("예약을 시작한 프로세스만 실행 자격을 가질 수 있음")
-        baseline = cls._read_active(read_current_active, source_file_id)
-        if os.getpid() != owner_pid:
-            raise RunExecutionError("예약을 시작한 프로세스만 실행 자격을 가질 수 있음")
         execution = object.__new__(cls)
         execution.__owner_pid = owner_pid
         execution.__backend = backend
         execution.__claim = claim
         execution.__read_current_active = read_current_active
-        execution.__baseline = baseline
         execution.__state = ExecutionState.CLAIMED
+        # 예약 저장 직후 첫 사용자 콜백이 시작되기 전에 데이터 루트를 고정한다.
+        execution.__claim_data_identity = _data_identity(backend)
+        execution._require_owner()
+        execution.__baseline = cls._read_active(read_current_active, source_file_id)
+        execution._check_claim_root()
         return execution
 
     @staticmethod
@@ -98,8 +116,7 @@ class RunExecution:
             self.abort()
             raise RunExecutionError("새로 예약한 실행만 시작할 수 있음")
         try:
-            verify_run_claim(self.__backend, self.__claim)
-            self._require_owner()
+            self._verify_claim()
             self.__state = ExecutionState.RUNNING
             yield self
             self._require_owner()
@@ -123,13 +140,52 @@ class RunExecution:
         if self.__state is not ExecutionState.RUNNING:
             raise RunExecutionError("쓰기에는 진행 중인 run 실행 자격이 필요함")
 
+    def _check_data_root(self, backend: LocalBackend) -> None:
+        if _data_identity(backend) != self.__claim_data_identity:
+            raise RunExecutionError("실행 자격의 데이터 루트가 예약과 일치하지 않음")
+
+    def _check_claim_root(self) -> None:
+        self._require_owner()
+        self._check_data_root(self.__backend)
+        self._require_owner()
+
+    def _verify_claim(self) -> None:
+        self._check_claim_root()
+        try:
+            verify_run_claim(self.__backend, self.__claim)
+        except ManifestError:
+            raise
+        except Exception:
+            raise RunExecutionError("실행 자격의 예약을 확인할 수 없음") from None
+        self._check_claim_root()
+
+    def _require_backend_check_state(self) -> None:
+        self._require_owner()
+        # 교체 콜백 안에서도 대상 루트를 대조한다. 쓰기 진입은 _require_running에서 제한한다.
+        if self.__state not in (ExecutionState.RUNNING, ExecutionState.ACTIVATION_ATTEMPTED):
+            raise RunExecutionError("backend 확인에는 진행 중이거나 활성화 시도 중인 실행 자격이 필요함")
+
+    def require_backend(self, backend: LocalBackend) -> None:
+        """실행 또는 활성화 시도 중 전달된 backend의 data 루트를 예약과 대조한다."""
+        try:
+            self._require_backend_check_state()
+            self._verify_claim()
+            self._check_data_root(backend)
+            self._require_backend_check_state()
+        except ManifestError:
+            self.abort()
+            raise RunExecutionError("실행 자격의 예약을 확인할 수 없음") from None
+        except BaseException:
+            self.abort()
+            raise
+
     def _checked_step(self, operation: Callable[[], _Result]) -> _Result:
         try:
             self._require_running()
-            verify_run_claim(self.__backend, self.__claim)
+            self._verify_claim()
             self._require_running()
             result = operation()
-            self._require_owner()
+            self._check_claim_root()
             return result
         except BaseException:
             self.abort()
@@ -162,16 +218,19 @@ class RunExecution:
                 raise RunExecutionError("입력 검증·분할 게이트·게시·manifest 확인이 필요함")
             if verify_locks() is not True:
                 raise RunExecutionError("활성화 직전 잠금 보유 확인 실패")
+            self._check_claim_root()
             self._require_running()
             if verify_budget() is not True:
                 raise RunExecutionError("활성화 직전 자원 검사 실패")
+            self._check_claim_root()
             self._require_running()
             current = self._read_active(self.__read_current_active, self.source_file_id)
+            self._check_claim_root()
             self._require_running()
             if current != self.__baseline:
                 raise RunExecutionError("활성 포인터가 run 예약 직후 기준값과 다름")
             # 검증 콜백이 끝난 뒤 교체를 호출하기 직전에 예약을 다시 대조한다.
-            verify_run_claim(self.__backend, self.__claim)
+            self._verify_claim()
             self._require_running()
             self.__state = ExecutionState.ACTIVATION_ATTEMPTED
             return replace()

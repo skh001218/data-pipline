@@ -5,6 +5,7 @@ import json
 import os
 import pickle
 import select
+import shutil
 import signal
 import subprocess
 import sys
@@ -41,6 +42,246 @@ def attempt(execution, replace, **overrides):
         verify_locks=lambda: True, verify_budget=lambda: True,
     )
     return execution.attempt_activation(replace, **{**predicates, **overrides})
+
+
+def test_require_backend_rejects_another_lake_with_copied_claim(backend, tmp_path):
+    execution = start(backend)
+    other = LocalBackend(tmp_path / "other-lake", policy=backend.policy)
+    shutil.copytree(backend.data, other.data)
+    replacements = []
+
+    with execution.running():
+        with pytest.raises(RunExecutionError):
+            execution.require_backend(other)
+        assert execution.state is ExecutionState.ABORTED
+        with pytest.raises(RunExecutionError):
+            execution.require_backend(backend)
+        with pytest.raises(RunExecutionError):
+            attempt(execution, lambda: replacements.append(True))
+    assert execution.state is ExecutionState.ABORTED
+    assert not replacements
+
+
+def test_require_backend_accepts_independent_instance_for_same_data_root(backend):
+    execution = start(backend)
+    same_lake = LocalBackend(backend.root, policy=backend.policy)
+    with execution.running():
+        assert execution.require_backend(same_lake) is None
+        assert attempt(execution, lambda: "confirmed") == "confirmed"
+    assert execution.state is ExecutionState.FINISHED
+
+
+def test_require_backend_checks_same_backend_inside_replace_callback(backend):
+    execution = start(backend)
+    replacements = []
+
+    def replace():
+        assert execution.state is ExecutionState.ACTIVATION_ATTEMPTED
+        assert execution.require_backend(backend) is None
+        assert execution.state is ExecutionState.ACTIVATION_ATTEMPTED
+        replacements.append(True)
+
+    with execution.running():
+        attempt(execution, replace)
+    assert execution.state is ExecutionState.FINISHED
+    with pytest.raises(RunExecutionError):
+        execution.require_backend(backend)
+    assert execution.state is ExecutionState.FINISHED
+    assert replacements == [True]
+
+
+def test_require_backend_rejects_other_backend_inside_replace_callback(backend, tmp_path):
+    execution = start(backend)
+    other = LocalBackend(tmp_path / "other-lake", policy=backend.policy)
+    shutil.copytree(backend.data, other.data)
+    checks = []
+    replacements = []
+
+    def replace():
+        execution.require_backend(backend)
+        checks.append("same")
+        execution.require_backend(other)
+        replacements.append("other")
+
+    with execution.running():
+        with pytest.raises(RunExecutionError):
+            attempt(execution, replace)
+        assert execution.state is ExecutionState.ABORTED
+        with pytest.raises(RunExecutionError):
+            execution.require_backend(backend)
+        with pytest.raises(RunExecutionError):
+            attempt(execution, lambda: replacements.append("original"))
+    assert execution.state is ExecutionState.ABORTED
+    assert checks == ["same"]
+    assert not replacements
+
+
+@pytest.mark.parametrize("entry", ["stage", "publish", "activation"])
+def test_require_backend_inside_replace_callback_does_not_allow_new_write(backend, entry):
+    execution = start(backend)
+    writes = []
+
+    def replace():
+        execution.require_backend(backend)
+        assert execution.state is ExecutionState.ACTIVATION_ATTEMPTED
+        with pytest.raises(RunExecutionError):
+            if entry == "activation":
+                attempt(execution, lambda: writes.append("replace"))
+            else:
+                getattr(execution, entry)(lambda: writes.append(entry))
+        assert execution.state is ExecutionState.ABORTED
+        with pytest.raises(RunExecutionError):
+            execution.require_backend(backend)
+
+    with execution.running():
+        attempt(execution, replace)
+    assert execution.state is ExecutionState.ABORTED
+    assert not writes
+
+
+def test_require_backend_checks_running_state_and_current_claim(backend):
+    execution = start(backend)
+    with pytest.raises(RunExecutionError):
+        execution.require_backend(backend)
+    assert execution.state is ExecutionState.ABORTED
+
+    execution = RunExecution.claim(
+        backend, "another-run", SOURCE, code_version="snapshot", read_current_active=lambda _: None,
+    )
+    with execution.running():
+        claim_path(backend).with_name("another-run.json").unlink()
+        with pytest.raises(RunExecutionError):
+            execution.require_backend(backend)
+        assert execution.state is ExecutionState.ABORTED
+
+
+def replace_data_root(backend):
+    """예약 파일을 복사한 새 디렉터리를 같은 경로에 둔다."""
+    original = backend.data.rename(backend.data.with_name("original-data"))
+    shutil.copytree(original, backend.data)
+
+
+def test_replaced_data_root_during_baseline_denies_execution(backend):
+    def read_active(_):
+        replace_data_root(backend)
+        return None
+
+    with pytest.raises(RunExecutionError):
+        start(backend, read_active)
+    with pytest.raises(RunClaimExistsError):
+        start(backend)
+
+
+def test_same_inode_at_different_data_path_revokes_execution(backend):
+    execution = start(backend)
+    with execution.running():
+        backend.data = backend.data.rename(backend.data.with_name("moved-data"))
+        with pytest.raises(RunExecutionError):
+            execution.require_backend(backend)
+    assert execution.state is ExecutionState.ABORTED
+
+
+def test_require_backend_also_checks_the_claim_backend_current_root(backend):
+    execution = start(backend)
+    same_lake = LocalBackend(backend.root, policy=backend.policy)
+    with execution.running():
+        backend.data = backend.data.with_name("other-data")
+        shutil.copytree(same_lake.data, backend.data)
+        with pytest.raises(RunExecutionError):
+            execution.require_backend(same_lake)
+    assert execution.state is ExecutionState.ABORTED
+
+
+@pytest.mark.parametrize("boundary", ["running", "stage", "publish", "activation"])
+def test_replaced_data_root_blocks_entry_before_callback(backend, boundary):
+    execution = start(backend)
+    calls = []
+    if boundary == "running":
+        replace_data_root(backend)
+        with pytest.raises(RunExecutionError), execution.running():
+            calls.append("running")
+    else:
+        with execution.running():
+            replace_data_root(backend)
+            with pytest.raises(RunExecutionError):
+                if boundary == "activation":
+                    attempt(execution, lambda: calls.append("replace"))
+                else:
+                    getattr(execution, boundary)(lambda: calls.append(boundary))
+    assert execution.state is ExecutionState.ABORTED
+    assert not calls
+
+
+@pytest.mark.parametrize("entry", ["stage", "publish"])
+def test_replaced_data_root_during_work_revokes_execution(backend, entry):
+    execution = start(backend)
+    replacements = []
+    with execution.running():
+        with pytest.raises(RunExecutionError):
+            getattr(execution, entry)(lambda: replace_data_root(backend))
+        assert execution.state is ExecutionState.ABORTED
+        with pytest.raises(RunExecutionError):
+            attempt(execution, lambda: replacements.append(True))
+    assert not replacements
+
+
+@pytest.mark.parametrize("boundary", ["verify_locks", "verify_budget", "active_read", "final_claim"])
+def test_replaced_data_root_during_activation_verification_prevents_replace(backend, boundary, monkeypatch):
+    from ingest import run_execution
+
+    calls = []
+    reads = 0
+    verifications = 0
+    verify_claim = run_execution.verify_run_claim
+
+    def read_active(_):
+        nonlocal reads
+        reads += 1
+        if boundary == "active_read" and reads == 2:
+            replace_data_root(backend)
+        return None
+
+    def verify_claim_before_replace(*args):
+        nonlocal verifications
+        verify_claim(*args)
+        verifications += 1
+        if verifications == 2:
+            replace_data_root(backend)
+
+    def verify(boundary_name):
+        calls.append(boundary_name)
+        if boundary == boundary_name:
+            replace_data_root(backend)
+        return True
+
+    execution = start(backend, read_active)
+    with execution.running(), pytest.raises(RunExecutionError):
+        if boundary == "final_claim":
+            monkeypatch.setattr(run_execution, "verify_run_claim", verify_claim_before_replace)
+        attempt(execution, lambda: calls.append("replace"),
+                verify_locks=lambda: verify("verify_locks"), verify_budget=lambda: verify("verify_budget"))
+    assert execution.state is ExecutionState.ABORTED
+    assert calls == (["verify_locks"] if boundary == "verify_locks" else ["verify_locks", "verify_budget"])
+    assert reads == (1 if boundary in {"verify_locks", "verify_budget"} else 2)
+
+
+def test_data_identity_lookup_error_is_sanitized_and_revokes_execution(backend, monkeypatch):
+    execution = start(backend)
+    resolve = Path.resolve
+    diagnostic = "내부 경로 조회 오류"
+
+    def fail_data_path(path, *args, **kwargs):
+        if path == backend.data:
+            raise ValueError(diagnostic)
+        return resolve(path, *args, **kwargs)
+
+    with execution.running():
+        monkeypatch.setattr(Path, "resolve", fail_data_path)
+        with pytest.raises(RunExecutionError) as failure:
+            execution.require_backend(backend)
+        if diagnostic in str(failure.value) or not failure.value.__suppress_context__:
+            pytest.fail("내부 오류가 진단에 노출됨", pytrace=False)
+    assert execution.state is ExecutionState.ABORTED
 
 
 def test_happy_path_reads_baseline_after_claim_before_input(backend):
@@ -319,7 +560,7 @@ def _receive_child(pid, descriptor):
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="POSIX fork 필요")
-@pytest.mark.parametrize("entry", ["stage", "publish", "activation"])
+@pytest.mark.parametrize("entry", ["stage", "publish", "activation", "require_backend"])
 def test_fork_child_cannot_write_after_creator_aborts(backend, entry, request):
     if _fork_case_in_fresh_interpreter(request, backend):
         return
@@ -339,6 +580,9 @@ def test_fork_child_cannot_write_after_creator_aborts(backend, entry, request):
                 os.read(release_r, 1)
                 if entry == "activation":
                     attempt(execution, lambda: calls.append("replace"))
+                elif entry == "require_backend":
+                    execution.require_backend(backend)
+                    calls.append("require_backend")
                 else:
                     getattr(execution, entry)(lambda: calls.append(entry))
             except BaseException as failure:
