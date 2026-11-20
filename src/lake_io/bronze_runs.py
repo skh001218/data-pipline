@@ -320,44 +320,114 @@ def publish_bronze_run(
     conninfo: str,
     max_output_bytes: int,
     min_free_bytes: int,
+    execution=None,
+    split_gate_passed: bool = False,
 ) -> BronzePublishResult:
     """입력 context와 출력 writer가 종료된 단일 호출자가 게시한다.
 
     같은 run의 쓰기 및 spill 사용은 게시 진입 전에 끝나야 한다.
     이 호출은 종료될 때까지 모든 이동과 자원 측정을 순서대로 수행한다.
+    월분할 호출자는 진행 중인 예약 실행과 실제 분할 게이트 결과를 넘긴다.
     """
-    if backend.policy.mode != "real":
-        raise ValueError("bronze 메타데이터 쓰기는 real 분할 정책만 허용함")
-    if not isinstance(outputs, Mapping):
-        raise ManifestError("bronze 출력은 파티션별 행 수 매핑이어야 함")
-    counts = dict(outputs)
-    bronze_rows, quarantine_rows = _totals(source_file_id, counts, checks)
-    manifest_path = _metadata_path(backend, "_bronze_runs", run_id)
-    reserved = _metadata_path(backend, "_bronze_run_ids", run_id)
+    if execution is not None:
+        # 대상 루트 자격은 잠금, 측정, 게시 메타데이터 접근에 앞서 확인한다.
+        execution.require_backend(backend)
+
+    def publish() -> BronzePublishResult:
+        result = _publish_bronze_run(
+            backend, run_id, source_file_id, outputs=outputs, checks=checks,
+            conninfo=conninfo, max_output_bytes=max_output_bytes, min_free_bytes=min_free_bytes,
+            execution=execution, split_gate_passed=split_gate_passed,
+        )
+        # 교체를 확인했어도 포인터 임시 파일과 잠금의 정리 오류는 실행을 중단시킨다.
+        if execution is not None and result.diagnostics:
+            execution.abort()
+        return result
+
+    return publish() if execution is None else execution.publish(publish)
+
+
+def _publish_bronze_run(
+    backend: LocalBackend,
+    run_id: str,
+    source_file_id: str,
+    *,
+    outputs: Mapping[tuple[str, str], int],
+    checks: BronzeChecks,
+    conninfo: str,
+    max_output_bytes: int,
+    min_free_bytes: int,
+    execution,
+    split_gate_passed: bool,
+) -> BronzePublishResult:
+    from ingest.run_execution import RunExecutionError
+
     from .run_budget import check_run_budget
 
-    partitions = tuple(sorted(counts))
     diagnostics: list[BaseException] = []
-    # 첫 잠금 시도 전 ID를 영속 예약해야 잠금 실패에도 이 ID의 미활성화를 확정할 수 있다.
     try:
+        if execution is not None and (
+            execution.run_id != run_id or execution.source_file_id != source_file_id
+        ):
+            raise ManifestError("예약 실행과 bronze 게시의 run ID 또는 원본 ID 불일치")
+        if backend.policy.mode != "real":
+            raise ValueError("bronze 메타데이터 쓰기는 real 분할 정책만 허용함")
+        if not isinstance(outputs, Mapping):
+            raise ManifestError("bronze 출력은 파티션별 행 수 매핑이어야 함")
+        counts = dict(outputs)
+        bronze_rows, quarantine_rows = _totals(source_file_id, counts, checks)
+        # 이미 알려진 게이트 거부는 후보 이동조차 허용하지 않는다(v14 게시 선행 조건).
+        if execution is not None and split_gate_passed is not True:
+            raise ManifestError("분할 게이트 통과 전에는 bronze를 게시할 수 없음")
+        manifest_path = _metadata_path(backend, "_bronze_runs", run_id)
+        reserved = _metadata_path(backend, "_bronze_run_ids", run_id) if execution is None else None
+        partitions = tuple(sorted(counts))
         try:
             manifest_path.lstat()
         except FileNotFoundError:
             pass
         else:
             raise ManifestError(f"이미 사용된 bronze run ID: {run_id}")
-        _write_immutable(reserved, {"source_file_id": source_file_id}, diagnostics)
+        if reserved is not None:
+            # 기존 호출자는 첫 잠금 전에 ID를 예약한다. 월분할 실행은 이미 예약을 보유한다.
+            _write_immutable(reserved, {"source_file_id": source_file_id}, diagnostics)
     except Exception as error:
-        # 예약이 완료되기 전에는 활성화 결과를 판정할 실행이 시작되지 않았다.
+        if execution is not None:
+            raise BronzePublishError(run_id, ActivationState.NOT_ACTIVATED, diagnostics) from error
         for cleanup_error in diagnostics:
             error.add_note(f"run ID 예약 정리 실패: {cleanup_error!r}")
         raise
 
+    backend_error: RunExecutionError | None = None
+
+    def require_backend() -> None:
+        nonlocal backend_error
+        if execution is not None:
+            try:
+                execution.require_backend(backend)
+            except RunExecutionError as error:
+                backend_error = error
+                raise
+
+    def publish_step(operation):
+        if execution is None:
+            return operation()
+
+        def write():
+            require_backend()
+            result = operation()
+            require_backend()
+            return result
+
+        return execution.publish(write)
+
     def check_budget() -> None:
+        require_backend()
         check_run_budget(
             backend, run_id, expected_partitions=partitions, spill_paths=(),
             max_output_bytes=max_output_bytes, min_free_bytes=min_free_bytes,
         )
+        require_backend()
 
     activation = _Activation()
     state = ActivationState.NOT_ACTIVATED
@@ -365,6 +435,7 @@ def publish_bronze_run(
     run = None
     with ExitStack() as locks:
         try:
+            require_backend()
             global_lock = _enter_lock(locks, conninfo, BRONZE_SPLIT_LOCK, diagnostics)
             backend._require_lock(global_lock, *BRONZE_SPLIT_LOCK)
             _check_ownership(backend, source_file_id, counts)
@@ -379,25 +450,66 @@ def publish_bronze_run(
             published = []
             for dataset, partition in partitions:
                 rows = counts[dataset, partition]
-                manifest = backend._publish(
+                manifest = publish_step(lambda: backend._publish(
                     dataset, partition, run_id, lock=held[dataset, partition], global_lock=global_lock,
                     source_file_id=source_file_id, row_count=rows,
-                )
+                ))
                 check_budget()
                 files = tuple(BronzeFile(**file) for file in manifest.files)
                 published.append(BronzeOutput(dataset, partition, manifest.version, files, rows))
 
             run = BronzeRun(run_id, source_file_id, tuple(published), bronze_rows, quarantine_rows, checks, True)
             check_locks()
-            _write_immutable(manifest_path, asdict(run), diagnostics)
+            publish_step(lambda: _write_immutable(manifest_path, asdict(run), diagnostics))
+            if execution is not None and diagnostics:
+                raise diagnostics[0]
+            require_backend()
             pointer = _metadata_path(backend, "_bronze_active", source_file_id)
             with _prepared_json(pointer, {"run_id": run_id, "source_file_id": source_file_id}, diagnostics) as tmp:
-                check_budget()
-                check_locks()
-                activation.replace(tmp, pointer)
-                _fsync_dir(pointer.parent)
+                def replace_pointer() -> None:
+                    # 기준값 콜백까지 끝난 뒤 실제 교체 바로 앞에서 대상을 확인한다.
+                    require_backend()
+                    activation.replace(tmp, pointer)
+                    _fsync_dir(pointer.parent)
+
+                if execution is None:
+                    check_budget()
+                    check_locks()
+                    replace_pointer()
+                else:
+                    def verify_locks() -> bool:
+                        check_locks()
+                        require_backend()
+                        return True
+
+                    def verify_budget() -> bool:
+                        check_budget()
+                        # 자원 검사 도중 상실한 잠금도 교체 전에 확인한다.
+                        check_locks()
+                        require_backend()
+                        return True
+
+                    require_backend()
+                    manifest_verified = read_bronze_run(backend, run_id) == run
+                    require_backend()
+                    execution.attempt_activation(
+                        replace_pointer,
+                        input_validated=all(value is True for value in (
+                            checks.crc_ok, checks.csv_structure_ok, checks.header_ok,
+                            checks.event_ids_unique, run.row_total_verified,
+                        )),
+                        split_gate_passed=split_gate_passed,
+                        partitions_published=tuple(
+                            (item.dataset, item.partition) for item in run.outputs
+                        ) == partitions,
+                        manifest_verified=manifest_verified,
+                        verify_locks=verify_locks,
+                        verify_budget=verify_budget,
+                    )
             state = ActivationState.CONFIRMED
         except Exception as error:
+            if execution is not None:
+                execution.abort()
             primary = error
             if activation.replaced:
                 state = ActivationState.CONFIRMED
@@ -413,6 +525,12 @@ def publish_bronze_run(
                     diagnostics.append(lookup_error)
             if state is ActivationState.CONFIRMED:
                 diagnostics.insert(0, error)
+
+    if primary is not None and primary is backend_error:
+        # 잠금 해제까지 모은 정리 오류는 원문 없이 원래 자격 오류에 따로 남긴다.
+        for cleanup_error in diagnostics:
+            primary.add_note(f"bronze 게시 정리 실패: {type(cleanup_error).__name__}")
+        raise primary
 
     if state is ActivationState.CONFIRMED:
         assert run is not None
