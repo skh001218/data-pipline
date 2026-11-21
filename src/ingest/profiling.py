@@ -210,6 +210,8 @@ def _event_profile(connection):
     price = _rows(connection, f"""
         SELECT count(*) FILTER (WHERE state = 'present' AND numeric IS NULL) AS unparseable_rows,
                count(*) FILTER (WHERE numeric = 0) AS zero_rows,
+               count(*) FILTER (WHERE numeric < 0) AS negative_rows,
+               count(*) FILTER (WHERE numeric <= 0) AS nonpositive_rows,
                {_distribution("numeric", "numeric__")}
         FROM (
             SELECT state, CASE WHEN state = 'present' AND isfinite(parsed) THEN parsed END AS numeric
