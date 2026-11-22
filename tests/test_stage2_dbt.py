@@ -124,15 +124,23 @@ def test_parse_links_run_staging_to_fixture_model(tmp_path):
     }
     projection = output_projection.split("\nselect\n", 1)[1]
     expressions = [expression.strip() for expression in projection.split(",")]
-    assert len(expressions) == len(expected_source_columns) + 4
-    assert set(expressions) == {
-        *(f"e.{column}" for column in expected_source_columns),
-        "e.price_at_event", "d.date_key", "t.time_key", "a.attr_combo_sk",
-    }
+    assert expressions[-2:] == ["e.brand", "e.category_code"]
+    assert expressions[:-2] == [
+        "e.source_event_id", "e.event_ts_utc", "e.event_date", "e.session_key",
+        "e.user_id", "e.product_id", "e.category_id", "e.event_type",
+        "e.price_at_event", "e.quality_flags", "e.data_origin",
+        "d.date_key", "t.time_key", "a.attr_combo_sk",
+    ]
+    for column in ("brand", "category_code"):
+        assert f"{{{{ stage2_nullable('s.{column}') }}}} as {column}" in staging_projection
+        metadata = model["columns"][column]
+        assert "NULL" in metadata["description"]
+        assert not metadata["constraints"]
     left_joined = re.findall(r"^left join \{\{ ref\('([^']+)'\) \}\}", output_sql, re.MULTILINE)
     assert sorted(left_joined) == sorted(dimensions)
     staging_types = dict(_COLUMNS)
-    assert expected_source_columns | {"brand"} <= staging_types.keys()
+    assert expected_source_columns <= staging_types.keys()
+    assert staging_types["brand"] == staging_types["category_code"] == "TEXT"
     assert staging_types["price_raw"] == "TEXT"
     assert staging_types["price"] == "NUMERIC"
 

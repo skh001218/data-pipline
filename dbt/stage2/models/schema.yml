@@ -53,3 +53,7 @@ models:
               arguments:
                 to: ref('dim_product_attr_combo')
                 field: attr_combo_sk
+      - name: brand
+        description: 이벤트에서 관측한 브랜드. NULL·빈 문자열·공백만 있는 값은 NULL이며 그 외 원문을 보존한다.
+      - name: category_code
+        description: 이벤트에서 관측한 카테고리 코드. NULL·빈 문자열·공백만 있는 값은 NULL이며 그 외 원문을 보존한다.
