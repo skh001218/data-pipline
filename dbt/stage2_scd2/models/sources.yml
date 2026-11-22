@@ -1,0 +1,8 @@
+version: 2
+
+sources:
+  - name: stage2_scd2
+    schema: "{{ var('stage2_source_schema') }}"
+    tables:
+      - name: products
+        identifier: "{{ var('stage2_source_table') }}"

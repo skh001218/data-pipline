@@ -1,0 +1,8 @@
+[
+  {
+    "snapshot_ts": "2025-01-09T00:00:00Z",
+    "rows": [
+      {"product_id": " p1 ", "price": "12.50", "brand": "파랑", "category_id": "분류2", "updated_at": "2025-01-02T12:00:00Z"}
+    ]
+  }
+]
