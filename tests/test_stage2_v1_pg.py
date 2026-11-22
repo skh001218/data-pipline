@@ -121,8 +121,8 @@ def test_stage2_v1_pg(tmp_path):
         from ingest.silver import prepare_silver_rows, read_bronze_day, write_silver_candidates
 
         source_rows = [
-            bronze_row(1, price=_PRICE_RAW),
-            bronze_row(2, event_type="purchase", price=""),
+            bronze_row(1, price=_PRICE_RAW, category_code=" goods "),
+            bronze_row(2, event_type="purchase", price="", brand=" \t", category_code=""),
             bronze_row(3, user_id=""),
         ]
         backend = _bronze_snapshot(tmp_path, source_rows)
@@ -307,7 +307,9 @@ def test_stage2_v1_pg(tmp_path):
                 phase = "fact checks"
                 with conn.transaction():
                     facts = conn.execute(sql.SQL("""
-                        SELECT source_event_id, data_origin, price_at_event, pg_typeof(price_at_event)::text
+                        SELECT source_event_id, data_origin, price_at_event,
+                               pg_typeof(price_at_event)::text, event_ts_utc, brand, category_code,
+                               pg_typeof(brand)::text, pg_typeof(category_code)::text
                         FROM {} ORDER BY source_event_id
                     """).format(sql.Identifier(schema, "fct_events"))).fetchall()
                     sessions = conn.execute(sql.SQL("""
@@ -356,9 +358,18 @@ def test_stage2_v1_pg(tmp_path):
                                last_event_ts, last_event_date, status
                         FROM {}
                     """).format(sql.Identifier(schema, "session_index"))).fetchall()
+                expected_observations = [
+                    (staged_rows[0]["brand"], staged_rows[0]["category_code"]),
+                    (None, None),
+                ]
                 assert facts == [
-                    (row["source_event_id"], "real", price, "numeric")
-                    for row, price in zip(source_rows[:2], expected_prices, strict=True)
+                    (
+                        row["source_event_id"], "real", price, "numeric", row["event_ts_utc"],
+                        *observed, "text", "text",
+                    )
+                    for row, price, observed in zip(
+                        staged_rows, expected_prices, expected_observations, strict=True,
+                    )
                 ]
                 # 마지막 적재일의 구매 세션을 유지하고 빈 가격은 NUMERIC NULL로 둔다.
                 purchase_ts = staged_rows[1]["event_ts_utc"]
@@ -403,6 +414,7 @@ def test_stage2_v1_pg(tmp_path):
                     "real_verified": True,
                     "price_types_verified": True,
                     "null_price_verified": True,
+                    "event_observations_verified": True,
                 }
             finally:
                 if created_schema is not None:

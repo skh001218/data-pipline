@@ -15,7 +15,8 @@ with events as (
         s.event_type,
         s.price as price_at_event,
         s.quality_flags,
-        s.data_origin
+        s.data_origin,
+        {{ stage2_nullable('s.category_code') }} as category_code
     from {{ source('stage2_run', 'silver_events') }} as s
 )
 
@@ -34,7 +35,9 @@ select
     e.data_origin,
     d.date_key,
     t.time_key,
-    a.attr_combo_sk
+    a.attr_combo_sk,
+    e.brand,
+    e.category_code
 from events as e
 left join {{ ref('dim_date') }} as d
     on d.date = e.event_ts::date
