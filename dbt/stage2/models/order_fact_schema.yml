@@ -1,0 +1,81 @@
+version: 2
+
+models:
+  - name: fct_orders
+    description: 구매가 있는 세션의 최초 구매 시각과 관측 구매 금액을 집계한 팩트
+    columns:
+      - name: session_key
+        data_tests:
+          - not_null
+          - unique
+          - relationships:
+              arguments:
+                to: ref('fct_sessions')
+                field: session_key
+      - name: user_id
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_user')
+                field: user_id
+      - name: session_start_date
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_date')
+                field: date
+      - name: session_status
+        data_tests:
+          - not_null
+      - name: order_ts
+      - name: purchase_event_count
+      - name: purchase_price_sum
+      - name: is_first_order
+      - name: data_origin
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['real']
+
+  - name: fct_order_items
+    description: 세션과 상품별 구매 이벤트 수와 관측 가격을 집계한 팩트
+    columns:
+      - name: session_key
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('fct_sessions')
+                field: session_key
+          - relationships:
+              arguments:
+                to: ref('fct_orders')
+                field: session_key
+      - name: product_id
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_product')
+                field: product_id
+      - name: session_start_date
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_date')
+                field: date
+      - name: purchase_event_count
+      - name: purchase_price_sum
+      - name: distinct_price_count
+      - name: min_price
+      - name: max_price
+      - name: data_origin
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['real']
