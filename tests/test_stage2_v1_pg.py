@@ -1,4 +1,4 @@
-"""합성 bronze D부터 PostgreSQL의 fct_events까지 V1 경로를 검증한다."""
+"""합성 bronze D부터 PostgreSQL의 후보 팩트와 세션 인덱스까지 검증한다."""
 
 import hashlib
 import json
@@ -18,6 +18,7 @@ from test_stage2_silver import DAY, SOURCE, bronze_row
 _PROJECT = Path(__file__).resolve().parents[1] / "dbt" / "stage2"
 _BRONZE_RUN = "synthetic-bronze"
 _OWNER_MARK = "elp-stage2-owned"
+_PREVIOUS_INDEX = "session_index_previous"
 _PRICE_RAW = "0012.345678901234567890"
 _PG_OPTIONS = "-c statement_timeout=5000 -c lock_timeout=2000 -c search_path=pg_catalog"
 _SCHEMA_IDENTITY = """
@@ -121,7 +122,7 @@ def test_stage2_v1_pg(tmp_path):
 
         source_rows = [
             bronze_row(1, price=_PRICE_RAW),
-            bronze_row(2, price=""),
+            bronze_row(2, event_type="purchase", price=""),
             bronze_row(3, user_id=""),
         ]
         backend = _bronze_snapshot(tmp_path, source_rows)
@@ -129,7 +130,7 @@ def test_stage2_v1_pg(tmp_path):
             backend, reader_id=run_id, source_file_id=SOURCE, expected_run_id=_BRONZE_RUN, day=DAY,
         )
         assert snapshot.rows == source_rows
-        silver = prepare_silver_rows(snapshot.rows, day=DAY, allowed_event_types={"view"})
+        silver = prepare_silver_rows(snapshot.rows, day=DAY, allowed_event_types={"view", "purchase"})
         candidates = write_silver_candidates(backend, run_id=run_id, day=DAY, result=silver)
         with pq.ParquetFile(candidates["silver_events"]) as parquet:
             staged_rows = parquet.read().to_pylist()
@@ -202,12 +203,15 @@ def test_stage2_v1_pg(tmp_path):
             "--project-dir", str(_PROJECT), "--profiles-dir", str(tmp_path),
             "--log-path", str(tmp_path / "logs"), "--target-path", str(tmp_path / "target"),
             "--target", "fixture", "--no-partial-parse", "--no-write-json",
-            "--log-level-file", "none", "--no-use-colors", "--select", "+fct_events",
+            "--log-level-file", "none", "--no-use-colors",
+            "--select", "+fct_orders", "+fct_order_items", "+session_index",
             "--warn-error-options", '{"error": ["NoNodesForSelectionCriteria"]}',
             "--vars", json.dumps({
                 "stage2_run_id": run_id,
                 "stage2_source_schema": schema,
                 "stage2_source_table": table,
+                "stage2_processed_date": DAY.isoformat(),
+                "stage2_range_end_date": DAY.isoformat(),
             }),
         ]
 
@@ -250,6 +254,22 @@ def test_stage2_v1_pg(tmp_path):
                     )).fetchall()
                     assert actual_staging == expected_staging
 
+                    # 첫 게시의 이전 인덱스를 확인된 소유 스키마에 비워 둔다.
+                    if conn.execute(_SCHEMA_IDENTITY, (schema,)).fetchone() != (
+                        oid, expected_role, _OWNER_MARK,
+                    ):
+                        raise RuntimeError("Unexpected previous index schema identity")
+                    conn.execute(sql.SQL("""
+                        CREATE TABLE {} (
+                            session_key text,
+                            session_start_date date,
+                            first_event_ts timestamptz,
+                            last_event_ts timestamptz,
+                            last_event_date date,
+                            status text
+                        )
+                    """).format(sql.Identifier(schema, _PREVIOUS_INDEX)))
+
                 # 별도 dbt 프로세스는 커밋된 staging 테이블을 읽는다.
                 for command in ("run", "test"):
                     phase = f"dbt {command}"
@@ -289,16 +309,59 @@ def test_stage2_v1_pg(tmp_path):
                         SELECT source_event_id, data_origin, price_at_event, pg_typeof(price_at_event)::text
                         FROM {} ORDER BY source_event_id
                     """).format(sql.Identifier(schema, "fct_events"))).fetchall()
+                    sessions = conn.execute(sql.SQL("""
+                        SELECT session_key, user_id, user_session, session_start_date,
+                               first_event_ts, last_event_ts, last_event_date, event_count,
+                               view_event_count, cart_event_count, purchase_event_count,
+                               has_view, has_cart, has_purchase, long_session, session_status,
+                               data_origin
+                        FROM {}
+                    """).format(sql.Identifier(schema, "fct_sessions"))).fetchall()
+                    orders = conn.execute(sql.SQL("""
+                        SELECT session_key, user_id, session_start_date, session_status, order_ts,
+                               purchase_event_count, purchase_price_sum, is_first_order, data_origin,
+                               pg_typeof(purchase_price_sum)::text
+                        FROM {}
+                    """).format(sql.Identifier(schema, "fct_orders"))).fetchall()
+                    items = conn.execute(sql.SQL("""
+                        SELECT session_key, product_id, session_start_date, purchase_event_count,
+                               purchase_price_sum, distinct_price_count, min_price, max_price,
+                               data_origin, pg_typeof(purchase_price_sum)::text
+                        FROM {}
+                    """).format(sql.Identifier(schema, "fct_order_items"))).fetchall()
+                    session_index = conn.execute(sql.SQL("""
+                        SELECT session_key, session_start_date, first_event_ts,
+                               last_event_ts, last_event_date, status
+                        FROM {}
+                    """).format(sql.Identifier(schema, "session_index"))).fetchall()
                 assert facts == [
                     (row["source_event_id"], "real", price, "numeric")
                     for row, price in zip(source_rows[:2], expected_prices, strict=True)
                 ]
+                # 마지막 적재일의 구매 세션을 유지하고 빈 가격은 NUMERIC NULL로 둔다.
+                purchase_ts = staged_rows[1]["event_ts_utc"]
+                status = "incomplete_at_boundary"
+                assert sessions == [
+                    ("003|session", "003", "session", DAY, purchase_ts, purchase_ts, DAY, 2, 1, 0, 1,
+                     True, False, True, False, status, "real"),
+                ]
+                assert orders == [
+                    ("003|session", "003", DAY, status, purchase_ts, 1, None, True, "real", "numeric"),
+                ]
+                assert items == [
+                    ("003|session", "0001", DAY, 1, None, 0, None, None, "real", "numeric"),
+                ]
+                assert session_index == [("003|session", DAY, purchase_ts, purchase_ts, DAY, status)]
                 receipt["checks"] = {
                     "source_rows": snapshot.input_count,
                     "silver_rows": len(staged_rows),
                     "quarantine_rows": len(quarantined),
                     "staging_rows": len(actual_staging),
                     "fact_rows": len(facts),
+                    "session_rows": len(sessions),
+                    "order_rows": len(orders),
+                    "order_item_rows": len(items),
+                    "session_index_rows": len(session_index),
                     "distinct_fact_source_event_ids": len({row[0] for row in facts}),
                     "real_verified": True,
                     "price_types_verified": True,
@@ -320,6 +383,10 @@ def test_stage2_v1_pg(tmp_path):
                             cleanup = "schema identity confirmed; DROP unconfirmed"
                             # 예정된 관계만 의존 순서로 지우고 다른 객체가 있으면 멈춘다.
                             for relation in (
+                                "session_index",
+                                "fct_order_items",
+                                "fct_orders",
+                                "fct_sessions",
                                 "fct_events",
                                 "dim_product_attr_combo",
                                 "dim_product",
@@ -327,6 +394,7 @@ def test_stage2_v1_pg(tmp_path):
                                 "dim_user",
                                 "dim_time",
                                 "dim_date",
+                                _PREVIOUS_INDEX,
                                 table,
                             ):
                                 conn.execute(sql.SQL("DROP TABLE IF EXISTS {} RESTRICT").format(

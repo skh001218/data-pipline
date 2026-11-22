@@ -1,0 +1,35 @@
+version: 2
+
+models:
+  - name: fct_sessions
+    description: 현재 silver 입력의 원본 사용자와 세션별 이벤트 집계 및 UTC 귀속일
+    columns:
+      - name: session_key
+        data_tests:
+          - not_null
+          - unique
+      - name: user_id
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_user')
+                field: user_id
+      - name: user_session
+        data_tests:
+          - not_null
+      - name: session_start_date
+        data_tests:
+          - not_null
+      - name: session_status
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['open', 'final', 'incomplete_at_boundary']
+      - name: data_origin
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['real']

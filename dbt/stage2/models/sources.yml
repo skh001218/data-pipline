@@ -12,3 +12,13 @@ sources:
     tables:
       - name: silver_events
         identifier: "{{ var('stage2_source_table') }}"
+      - name: session_index_previous
+        identifier: session_index_previous
+        description: 호출자가 같은 fixture 원천 스키마에 제공하는 이전 게시 인덱스
+        columns:
+          - name: session_key
+          - name: session_start_date
+          - name: first_event_ts
+          - name: last_event_ts
+          - name: last_event_date
+          - name: status
