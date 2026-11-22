@@ -1,0 +1,39 @@
+version: 2
+
+models:
+  - name: dim_date
+    description: 현재 입력에서 관측된 UTC 날짜별 차원
+    columns:
+      - name: date_key
+        data_tests:
+          - not_null
+          - unique
+      - name: date
+      - name: year
+      - name: month
+      - name: day
+      - name: isodow
+      - name: is_weekend
+
+  - name: dim_time
+    description: UTC 하루의 전체 1440분을 나타내는 차원
+    columns:
+      - name: time_key
+        data_tests:
+          - not_null
+          - unique
+      - name: hour
+      - name: minute
+
+  - name: dim_category
+    description: 현재 입력에서 카테고리 ID별 최신 비결측 코드를 나타내는 차원
+    columns:
+      - name: category_id
+        data_tests:
+          - not_null
+          - unique
+      - name: category_code
+      - name: category_code_missing
+      - name: level1
+      - name: level2
+      - name: level3

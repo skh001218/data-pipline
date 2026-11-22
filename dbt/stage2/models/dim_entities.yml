@@ -1,0 +1,42 @@
+version: 2
+
+models:
+  - name: dim_user
+    description: 현재 입력의 사용자별 첫 관측과 첫 real 구매를 집계한 차원
+    columns:
+      - name: user_id
+        data_tests:
+          - not_null
+          - unique
+  - name: dim_product
+    description: 현재 입력에서 상품별 최신 비결측 속성과 관측 다양성을 집계한 차원
+    columns:
+      - name: product_id
+        data_tests:
+          - not_null
+          - unique
+      - name: category_id
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('dim_category')
+                field: category_id
+  - name: dim_product_attr_combo
+    description: 현재 입력에서 관측된 상품 속성 조합별 차원
+    columns:
+      - name: attr_combo_sk
+        data_tests:
+          - not_null
+          - unique
+      - name: product_id
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('dim_product')
+                field: product_id
+      - name: category_id
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('dim_category')
+                field: category_id

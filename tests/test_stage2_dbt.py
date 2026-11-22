@@ -70,10 +70,16 @@ def test_parse_links_run_staging_to_fixture_model(tmp_path):
     assert result.returncode == 0, result.stdout + result.stderr
 
     manifest = json.loads((tmp_path / "target" / "manifest.json").read_text())
-    (model,) = (
-        node for node in manifest["nodes"].values() if node["resource_type"] == "model"
-    )
-    assert model["name"] == "fct_events"
+    models = {
+        node["name"]: node for node in manifest["nodes"].values()
+        if node["resource_type"] == "model"
+    }
+    dimensions = {
+        "dim_date", "dim_time", "dim_user", "dim_product", "dim_category",
+        "dim_product_attr_combo",
+    }
+    assert set(models) == {"fct_events", *dimensions}
+    model = models["fct_events"]
     assert model["database"] == "fixture_db"
     assert model["schema"] == "t2_a7f309"
     assert model["config"]["materialized"] == "stage2_fixture_table"
@@ -82,25 +88,32 @@ def test_parse_links_run_staging_to_fixture_model(tmp_path):
     assert (source["database"], source["schema"], source["identifier"]) == (
         "fixture_db", "t2_a7f309", "fixture_events_01",
     )
-    assert model["depends_on"]["nodes"] == [source["unique_id"]]
-
-    projection, source_sql = model["raw_code"].split("\nfrom ", 1)
-    projection = projection.split("\nselect\n", 1)[1]
-    expected = {
-        "source_event_id", "event_ts_utc", "event_date", "session_key", "user_id",
-        "product_id", "category_id", "event_type", "price_at_event", "quality_flags",
-        "data_origin",
+    assert set(model["depends_on"]["nodes"]) == {
+        source["unique_id"], *(models[name]["unique_id"] for name in dimensions),
     }
+
+    staging_sql, output_sql = model["raw_code"].split("\nfrom events as e\n", 1)
+    staging_projection, staging_source = staging_sql.split("    from ", 1)
+    source_sql, output_projection = staging_source.split("\n)\n", 1)
+    assert source_sql == "{{ source('stage2_run', 'silver_events') }} as s"
+    assert "        s.price as price_at_event,\n" in staging_projection
+    expected_source_columns = {
+        "source_event_id", "event_ts_utc", "event_date", "session_key", "user_id",
+        "product_id", "category_id", "event_type", "quality_flags", "data_origin",
+    }
+    projection = output_projection.split("\nselect\n", 1)[1]
     expressions = [expression.strip() for expression in projection.split(",")]
-    assert len(expressions) == len(expected)
-    assert set(expressions) == (
-        expected - {"price_at_event"} | {"price as price_at_event"}
-    )
+    assert len(expressions) == len(expected_source_columns) + 4
+    assert set(expressions) == {
+        *(f"e.{column}" for column in expected_source_columns),
+        "e.price_at_event", "d.date_key", "t.time_key", "a.attr_combo_sk",
+    }
+    left_joined = re.findall(r"^left join \{\{ ref\('([^']+)'\) \}\}", output_sql, re.MULTILINE)
+    assert sorted(left_joined) == sorted(dimensions)
     staging_types = dict(_COLUMNS)
-    assert expected - {"price_at_event"} <= staging_types.keys()
+    assert expected_source_columns | {"brand"} <= staging_types.keys()
     assert staging_types["price_raw"] == "TEXT"
     assert staging_types["price"] == "NUMERIC"
-    assert source_sql.strip() == "{{ source('stage2_run', 'silver_events') }}"
 
 
 def test_declares_minimal_fact_checks_and_create_only_materialization(tmp_path):
@@ -108,16 +121,34 @@ def test_declares_minimal_fact_checks_and_create_only_materialization(tmp_path):
     assert result.returncode == 0, result.stdout + result.stderr
 
     manifest = json.loads((tmp_path / "target" / "manifest.json").read_text())
+    fact_id = "model.stage2_v1.fct_events"
     checks = {
         (node["test_metadata"]["name"], node["column_name"]): node
-        for node in manifest["nodes"].values() if node["resource_type"] == "test"
+        for node in manifest["nodes"].values()
+        if node["resource_type"] == "test" and node["attached_node"] == fact_id
+    }
+    relationships = {
+        "date_key": "dim_date",
+        "time_key": "dim_time",
+        "user_id": "dim_user",
+        "product_id": "dim_product",
+        "category_id": "dim_category",
+        "attr_combo_sk": "dim_product_attr_combo",
     }
     assert set(checks) == {
         ("unique", "source_event_id"),
         ("not_null", "source_event_id"),
         ("not_null", "data_origin"),
         ("accepted_values", "data_origin"),
+        ("not_null", "date_key"),
+        ("not_null", "time_key"),
+        ("not_null", "attr_combo_sk"),
+        *(("relationships", column) for column in relationships),
     }
+    for column, parent in relationships.items():
+        check = checks[("relationships", column)]
+        assert set(check["depends_on"]["nodes"]) == {fact_id, f"model.stage2_v1.{parent}"}
+        assert check["test_metadata"]["kwargs"]["field"] == column
     assert checks[("accepted_values", "data_origin")]["test_metadata"]["kwargs"][
         "values"
     ] == ["real"]
