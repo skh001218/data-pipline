@@ -202,7 +202,7 @@ def test_stage2_v1_pg(tmp_path):
             "--project-dir", str(_PROJECT), "--profiles-dir", str(tmp_path),
             "--log-path", str(tmp_path / "logs"), "--target-path", str(tmp_path / "target"),
             "--target", "fixture", "--no-partial-parse", "--no-write-json",
-            "--log-level-file", "none", "--no-use-colors", "--select", "fct_events",
+            "--log-level-file", "none", "--no-use-colors", "--select", "+fct_events",
             "--warn-error-options", '{"error": ["NoNodesForSelectionCriteria"]}',
             "--vars", json.dumps({
                 "stage2_run_id": run_id,
@@ -318,8 +318,17 @@ def test_stage2_v1_pg(tmp_path):
                                 cleanup = "schema identity confirmed; dbt still running; DROP withheld"
                                 raise RuntimeError("Fixture dbt process is still active")
                             cleanup = "schema identity confirmed; DROP unconfirmed"
-                            # 예정된 두 테이블만 지우고 외부 의존성이나 다른 객체가 있으면 멈춘다.
-                            for relation in ("fct_events", table):
+                            # 예정된 관계만 의존 순서로 지우고 다른 객체가 있으면 멈춘다.
+                            for relation in (
+                                "fct_events",
+                                "dim_product_attr_combo",
+                                "dim_product",
+                                "dim_category",
+                                "dim_user",
+                                "dim_time",
+                                "dim_date",
+                                table,
+                            ):
                                 conn.execute(sql.SQL("DROP TABLE IF EXISTS {} RESTRICT").format(
                                     sql.Identifier(created_name, relation),
                                 ))

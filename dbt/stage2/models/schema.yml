@@ -2,7 +2,7 @@ version: 2
 
 models:
   - name: fct_events
-    description: V1 silver staging 행과 동일한 이벤트 그레인의 fixture 팩트
+    description: silver staging 행과 동일한 이벤트 그레인의 fixture 팩트
     columns:
       - name: source_event_id
         data_tests:
@@ -14,3 +14,42 @@ models:
           - accepted_values:
               arguments:
                 values: ['real']
+      - name: date_key
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_date')
+                field: date_key
+      - name: time_key
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_time')
+                field: time_key
+      - name: user_id
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('dim_user')
+                field: user_id
+      - name: product_id
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('dim_product')
+                field: product_id
+      - name: category_id
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('dim_category')
+                field: category_id
+      - name: attr_combo_sk
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_product_attr_combo')
+                field: attr_combo_sk
