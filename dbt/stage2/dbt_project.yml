@@ -1,0 +1,13 @@
+# 연결 프로필과 대상은 호출자가 제공한다.
+name: stage2_v1
+version: '1.0.0'
+config-version: 2
+profile: "{{ env_var('DBT_STAGE2_PROFILE') }}"
+
+quoting:
+  database: true
+  schema: true
+  identifier: true
+
+flags:
+  send_anonymous_usage_stats: false

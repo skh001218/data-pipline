@@ -1,0 +1,16 @@
+version: 2
+
+models:
+  - name: fct_events
+    description: V1 silver staging 행과 동일한 이벤트 그레인의 fixture 팩트
+    columns:
+      - name: source_event_id
+        data_tests:
+          - not_null
+          - unique
+      - name: data_origin
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['real']
