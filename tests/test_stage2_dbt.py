@@ -83,8 +83,9 @@ def test_parse_links_run_staging_to_fixture_model(tmp_path):
     facts_and_index = {
         "fct_events", "fct_sessions", "fct_orders", "fct_order_items", "session_index",
     }
-    assert set(models) == facts_and_index | dimensions
-    for name in facts_and_index:
+    marts = {"mart_daily_kpi", "mart_funnel_reach", "mart_funnel_ordered"}
+    assert set(models) == facts_and_index | dimensions | marts
+    for name in facts_and_index | marts:
         assert models[name]["config"]["materialized"] == "stage2_fixture_table"
     for name in ("fct_orders", "fct_order_items"):
         assert set(models[name]["depends_on"]["nodes"]) == {
@@ -145,7 +146,7 @@ def test_declares_minimal_fact_checks_and_create_only_materialization(tmp_path):
     checks = {
         (node["test_metadata"]["name"], node["column_name"]): node
         for node in manifest["nodes"].values()
-        if node["resource_type"] == "test" and node["attached_node"] == fact_id
+        if node["resource_type"] == "test" and node.get("attached_node") == fact_id
     }
     relationships = {
         "date_key": "dim_date",

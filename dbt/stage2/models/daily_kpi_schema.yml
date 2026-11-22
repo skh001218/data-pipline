@@ -1,0 +1,46 @@
+version: 2
+
+models:
+  - name: mart_daily_kpi
+    description: >-
+      UTC 세션 시작일과 범위별 real 세션 KPI. 기본 분석은 final을 선택한다.
+      all_states에는 final 세션도 포함되므로 두 범위의 지표를 합산하지 않는다.
+    data_tests:
+      - unique:
+          name: mart_daily_kpi_grain
+          arguments:
+            column_name: "(session_start_date, session_scope)"
+    columns:
+      - name: session_start_date
+        data_tests:
+          - not_null
+      - name: session_scope
+        description: final은 확정 세션만, all_states는 모든 상태의 유효 세션을 집계한다.
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['final', 'all_states']
+      - name: active_users
+        description: 해당 범위의 서로 다른 사용자 수
+      - name: sessions
+      - name: view_sessions
+      - name: cart_sessions
+      - name: purchase_sessions
+      - name: orders
+        description: 구매가 있었던 세션 수
+      - name: approx_revenue
+        description: 구매 금액의 NUMERIC 합계. 합산할 금액이 없으면 NULL이다.
+      - name: purchase_session_rate_numerator
+        description: 구매가 있었던 세션 수
+      - name: purchase_session_rate_denominator
+        description: 해당 범위의 전체 유효 세션 수
+      - name: purchase_session_rate
+        description: 구매 세션 수를 전체 세션 수로 나눈 비율. 분모가 0이면 NULL이다.
+      - name: metrics_rule_version
+      - name: data_origin
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['real']
