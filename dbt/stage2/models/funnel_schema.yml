@@ -1,0 +1,68 @@
+version: 2
+
+models:
+  - name: mart_funnel_reach
+    description: 세션 시작일과 이벤트 카테고리별로 집계한 비순서 세션 도달 퍼널
+    data_tests:
+      - unique:
+          name: mart_funnel_reach_grain
+          arguments:
+            column_name: "(session_start_date, category_key, session_scope)"
+    columns:
+      - name: session_start_date
+        data_tests: [not_null]
+      - name: category_key
+        data_tests: [not_null]
+      - name: category_id_missing
+        data_tests: [not_null]
+      - name: session_scope
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['final', 'all_states']
+      - name: metrics_rule_version
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['v1']
+      - name: data_origin
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['real']
+
+  - name: mart_funnel_ordered
+    description: 세션 시작일과 첫 조회 카테고리별로 집계한 세션 상품 단위 순서형 퍼널
+    data_tests:
+      - unique:
+          name: mart_funnel_ordered_grain
+          arguments:
+            column_name: "(session_start_date, category_key, session_scope)"
+    columns:
+      - name: session_start_date
+        data_tests: [not_null]
+      - name: category_key
+        data_tests: [not_null]
+      - name: category_id_missing
+        data_tests: [not_null]
+      - name: session_scope
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['final', 'all_states']
+      - name: metrics_rule_version
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['v1']
+      - name: data_origin
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['real']

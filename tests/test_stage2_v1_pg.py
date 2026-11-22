@@ -1,4 +1,4 @@
-"""합성 bronze D부터 PostgreSQL의 후보 팩트와 세션 인덱스까지 검증한다."""
+"""합성 bronze D부터 PostgreSQL의 후보 팩트, 일별 마트와 세션 인덱스까지 검증한다."""
 
 import hashlib
 import json
@@ -204,7 +204,8 @@ def test_stage2_v1_pg(tmp_path):
             "--log-path", str(tmp_path / "logs"), "--target-path", str(tmp_path / "target"),
             "--target", "fixture", "--no-partial-parse", "--no-write-json",
             "--log-level-file", "none", "--no-use-colors",
-            "--select", "+fct_orders", "+fct_order_items", "+session_index",
+            "--select", "+mart_daily_kpi", "+mart_funnel_reach", "+mart_funnel_ordered",
+            "+session_index", "+fct_order_items",
             "--warn-error-options", '{"error": ["NoNodesForSelectionCriteria"]}',
             "--vars", json.dumps({
                 "stage2_run_id": run_id,
@@ -329,6 +330,27 @@ def test_stage2_v1_pg(tmp_path):
                                data_origin, pg_typeof(purchase_price_sum)::text
                         FROM {}
                     """).format(sql.Identifier(schema, "fct_order_items"))).fetchall()
+                    daily_kpi = conn.execute(sql.SQL("""
+                        SELECT session_start_date, session_scope, active_users, sessions,
+                               view_sessions, cart_sessions, purchase_sessions, orders,
+                               approx_revenue, purchase_session_rate,
+                               pg_typeof(approx_revenue)::text, pg_typeof(purchase_session_rate)::text
+                        FROM {} ORDER BY session_scope
+                    """).format(sql.Identifier(schema, "mart_daily_kpi"))).fetchall()
+                    funnel_reach = conn.execute(sql.SQL("""
+                        SELECT session_start_date, category_key, session_scope,
+                               view_sessions, cart_sessions, purchase_sessions,
+                               cart_per_view_rate, purchase_per_cart_rate, view_session_purchase_rate,
+                               pg_typeof(view_session_purchase_rate)::text
+                        FROM {} ORDER BY session_scope
+                    """).format(sql.Identifier(schema, "mart_funnel_reach"))).fetchall()
+                    funnel_ordered = conn.execute(sql.SQL("""
+                        SELECT session_start_date, category_key, session_scope,
+                               view_reach, cart_reach, purchase_reach,
+                               cart_per_view_rate, purchase_per_cart_rate,
+                               pg_typeof(purchase_per_cart_rate)::text
+                        FROM {} ORDER BY session_scope
+                    """).format(sql.Identifier(schema, "mart_funnel_ordered"))).fetchall()
                     session_index = conn.execute(sql.SQL("""
                         SELECT session_key, session_start_date, first_event_ts,
                                last_event_ts, last_event_date, status
@@ -352,6 +374,18 @@ def test_stage2_v1_pg(tmp_path):
                     ("003|session", "0001", DAY, 1, None, 0, None, None, "real", "numeric"),
                 ]
                 assert session_index == [("003|session", DAY, purchase_ts, purchase_ts, DAY, status)]
+                assert daily_kpi == [
+                    (DAY, "all_states", 1, 1, 1, 0, 1, 1, None, Decimal(1), "numeric", "numeric"),
+                    (DAY, "final", 0, 0, 0, 0, 0, 0, None, None, "numeric", "numeric"),
+                ]
+                assert funnel_reach == [
+                    (DAY, "002", "all_states", 1, 0, 1, Decimal(0), None, Decimal(1), "numeric"),
+                    (DAY, "002", "final", 0, 0, 0, None, None, None, "numeric"),
+                ]
+                assert funnel_ordered == [
+                    (DAY, "002", "all_states", 1, 0, 0, Decimal(0), None, "numeric"),
+                    (DAY, "002", "final", 0, 0, 0, None, None, "numeric"),
+                ]
                 receipt["checks"] = {
                     "source_rows": snapshot.input_count,
                     "silver_rows": len(staged_rows),
@@ -362,6 +396,9 @@ def test_stage2_v1_pg(tmp_path):
                     "order_rows": len(orders),
                     "order_item_rows": len(items),
                     "session_index_rows": len(session_index),
+                    "daily_kpi_rows": len(daily_kpi),
+                    "funnel_reach_rows": len(funnel_reach),
+                    "funnel_ordered_rows": len(funnel_ordered),
                     "distinct_fact_source_event_ids": len({row[0] for row in facts}),
                     "real_verified": True,
                     "price_types_verified": True,
@@ -383,6 +420,9 @@ def test_stage2_v1_pg(tmp_path):
                             cleanup = "schema identity confirmed; DROP unconfirmed"
                             # 예정된 관계만 의존 순서로 지우고 다른 객체가 있으면 멈춘다.
                             for relation in (
+                                "mart_funnel_ordered",
+                                "mart_funnel_reach",
+                                "mart_daily_kpi",
                                 "session_index",
                                 "fct_order_items",
                                 "fct_orders",
