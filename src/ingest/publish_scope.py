@@ -231,14 +231,19 @@ def _build_relations(cursor, names, day, nullable, status):
             UNION
             SELECT e.user_id FROM effective AS e JOIN date_sessions AS s USING (session_key)
         ), context_sessions AS (
+            -- 각 IN 조건을 세미 조인 후보로 두고 UNION으로 중복 세션 키를 제거한다.
             SELECT session_key FROM {affected_sessions}
             UNION
             SELECT session_key FROM date_sessions
             UNION
             SELECT e.session_key FROM effective AS e
             WHERE e.user_id IN (SELECT key FROM context_users)
-               OR e.product_id IN (SELECT product_id FROM {affected_products})
-               OR e.category_id IN (SELECT key FROM {replace_keys} WHERE table_name = 'dim_category')
+            UNION
+            SELECT e.session_key FROM effective AS e
+            WHERE e.product_id IN (SELECT product_id FROM {affected_products})
+            UNION
+            SELECT e.session_key FROM effective AS e
+            WHERE e.category_id IN (SELECT key FROM {replace_keys} WHERE table_name = 'dim_category')
         )
         SELECT e.source_event_id, e.event_ts_utc, e.event_date,
                e.session_key COLLATE pg_catalog."default" AS session_key,
