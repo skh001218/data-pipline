@@ -15,59 +15,69 @@ with events as (
     where s.data_origin = 'real' and e.data_origin = 'real'
 ), categories as (
     select distinct session_start_date, category_id from events
-), ranked_views as (
-    -- 첫 조회 시각이 같으면 원천 이벤트 ID가 작은 행의 카테고리를 사용한다.
+), first_views as (
+    -- 조회를 먼저 정렬하고 같은 조회 시각에서는 작은 원천 이벤트 ID로 대표 행을 고른다.
     select
         events.*,
-        row_number() over (
-            partition by session_key, product_id
-            order by event_ts_utc, source_event_id
-        ) as view_rank
+        row_number() over session_product as view_rank,
+        min(event_ts_utc) filter (where event_type = 'view') over session_product as view_ts
     from events
-    where event_type = 'view' and product_id is not null
+    where product_id is not null and event_type in ('view', 'cart', 'purchase')
+    window session_product as (
+        partition by session_key, product_id
+        order by (event_type = 'view') desc, event_ts_utc asc nulls last, source_event_id asc nulls last
+        rows between unbounded preceding and unbounded following
+    )
 ), first_later_carts as (
+    -- 조회보다 엄격히 늦은 장바구니 중 최초 시각을 같은 세션·상품에 붙인다.
     select
-        v.session_start_date,
-        v.session_status,
-        v.session_key,
-        v.product_id,
-        v.category_id,
-        min(e.event_ts_utc) as cart_ts
-    from ranked_views as v
-    left join events as e
-        on e.session_key = v.session_key and e.product_id = v.product_id
-        and e.event_type = 'cart' and e.event_ts_utc > v.event_ts_utc
-    where v.view_rank = 1
-    group by v.session_start_date, v.session_status, v.session_key, v.product_id, v.category_id
+        first_views.*,
+        min(event_ts_utc) filter (where event_type = 'cart' and event_ts_utc > view_ts)
+            over (partition by session_key, product_id) as cart_ts
+    from first_views
 ), reached as (
+    -- 최초 장바구니보다 엄격히 늦은 구매 중 최초 시각을 같은 세션·상품에 붙인다.
     select
-        c.session_start_date,
-        c.session_status,
-        c.session_key,
-        c.product_id,
-        c.category_id,
-        c.cart_ts,
-        min(e.event_ts_utc) as purchase_ts
-    from first_later_carts as c
-    left join events as e
-        on e.session_key = c.session_key and e.product_id = c.product_id
-        and e.event_type = 'purchase' and e.event_ts_utc > c.cart_ts
-    group by c.session_start_date, c.session_status, c.session_key, c.product_id, c.category_id, c.cart_ts
+        session_start_date,
+        session_status,
+        category_id,
+        event_type,
+        view_rank,
+        cart_ts,
+        min(event_ts_utc) filter (where event_type = 'purchase' and event_ts_utc > cart_ts)
+            over (partition by session_key, product_id) as purchase_ts
+    from first_later_carts
+), scopes(session_scope) as (
+    values ('final'), ('all_states')
 ), counts as (
+    -- 대표 조회 한 행으로 세션·상품을 세고 날짜·카테고리·범위별로 먼저 집계한다.
+    select
+        r.session_start_date,
+        r.category_id,
+        scopes.session_scope,
+        count(*) as view_reach,
+        count(r.cart_ts) as cart_reach,
+        count(r.purchase_ts) as purchase_reach
+    from reached as r
+    cross join scopes
+    where r.event_type = 'view' and r.view_rank = 1
+        and (scopes.session_scope = 'all_states' or r.session_status = 'final')
+    group by r.session_start_date, r.category_id, scopes.session_scope
+), category_counts as (
+    -- 모든 이벤트의 카테고리를 남기고 순서형 도달이 없으면 집계값을 0으로 채운다.
     select
         categories.session_start_date,
         categories.category_id,
         scopes.session_scope,
-        count(reached.session_key) as view_reach,
-        count(reached.cart_ts) as cart_reach,
-        count(reached.purchase_ts) as purchase_reach
+        coalesce(counts.view_reach, 0) as view_reach,
+        coalesce(counts.cart_reach, 0) as cart_reach,
+        coalesce(counts.purchase_reach, 0) as purchase_reach
     from categories
-    cross join (values ('final'), ('all_states')) as scopes(session_scope)
-    left join reached
-        on reached.session_start_date = categories.session_start_date
-        and reached.category_id is not distinct from categories.category_id
-        and (scopes.session_scope = 'all_states' or reached.session_status = 'final')
-    group by categories.session_start_date, categories.category_id, scopes.session_scope
+    cross join scopes
+    left join counts
+        on counts.session_start_date = categories.session_start_date
+        and counts.category_id is not distinct from categories.category_id
+        and counts.session_scope = scopes.session_scope
 )
 select
     session_start_date,
@@ -81,4 +91,4 @@ select
     purchase_reach::numeric / nullif(cart_reach, 0) as purchase_per_cart_rate,
     'v1'::text as metrics_rule_version,
     'real'::text as data_origin
-from counts
+from category_counts
