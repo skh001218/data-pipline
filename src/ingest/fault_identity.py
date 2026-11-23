@@ -1,6 +1,7 @@
 """4단계 결함 주입 배치와 입력 manifest의 식별자를 계산한다."""
 
 from collections.abc import Iterable
+from contextlib import ExitStack
 from hashlib import sha256
 import json
 import os
@@ -42,6 +43,80 @@ def input_fingerprint(rows: Iterable[list[str]]) -> str:
         ):
             raise ValueError("each manifest row must be a list of five strings")
     return _canonical_sha256(sorted(manifest_rows))
+
+
+def input_fingerprint_from_lake(
+    backend,
+    *,
+    reader_id: str,
+    sources: list[tuple[str, str, str]],
+    bronze_source_file_id: str | None = None,
+    bronze_expected_run_id: str | None = None,
+) -> str:
+    """보호된 읽기로 검증한 게시 manifest에서 입력 fingerprint를 계산한다."""
+    from lake_io import ManifestError, bronze_runs
+    from lake_io.policy import validate_dataset_name
+    from lake_io.staging_reader import validate_staging_name
+
+    if not sources:
+        raise ValueError("입력 manifest를 하나 이상 지정해야 함")
+    partitions = set()
+    for dataset, partition, _ in sources:
+        validate_dataset_name(dataset)
+        key = (dataset, partition)
+        if key in partitions:
+            raise ValueError(f"입력 파티션이 중복됨: {key!r}")
+        partitions.add(key)
+
+    bronze_datasets = {"bronze_real", "quarantine_bronze_split"}
+    has_bronze = any(dataset in bronze_datasets for dataset, _ in partitions)
+    rows = []
+    # 해시 계산이 끝날 때까지 모든 게시 버전의 읽기 보호를 유지한다.
+    with ExitStack() as stack:
+        bronze_outputs = {}
+        if has_bronze:
+            if bronze_source_file_id is None or bronze_expected_run_id is None:
+                raise ValueError("bronze_source_file_id와 bronze_expected_run_id를 모두 지정해야 함")
+            validate_staging_name(bronze_expected_run_id)
+            # 공개 snapshot은 원본 ID 형식을 검사하고 활성 run의 모든 출력 파일을 검증한다.
+            snapshot = stack.enter_context(
+                bronze_runs.reading_bronze_snapshot(
+                    backend, reader_id, bronze_source_file_id, verify=True
+                )
+            )
+            run = snapshot.run
+            if run.source_file_id != bronze_source_file_id:
+                raise ManifestError("예상한 활성 bronze source_file_id와 다름")
+            if run.run_id != bronze_expected_run_id:
+                raise ManifestError(f"예상한 활성 bronze run ID와 다름: {run.run_id!r}")
+            bronze_outputs = {(output.dataset, output.partition): output for output in run.outputs}
+
+        for dataset, partition, expected_version in sources:
+            if dataset in bronze_datasets:
+                output = bronze_outputs.get((dataset, partition))
+                if output is None:
+                    raise ManifestError(f"활성 bronze run에 요청 출력이 없음: {(dataset, partition)!r}")
+                if output.version != expected_version:
+                    raise ManifestError(
+                        f"bronze 출력 버전 불일치: 기대 {expected_version!r}, 읽기 {output.version!r}"
+                    )
+                rows.extend(
+                    [output.dataset, output.partition, output.version, entry.path, entry.sha256]
+                    for entry in output.files
+                )
+                continue
+
+            manifest, _ = stack.enter_context(
+                backend.reading(reader_id, dataset, partition, verify=True)
+            )
+            expected = (dataset, partition, expected_version)
+            actual = (manifest.dataset, manifest.partition, manifest.version)
+            if actual != expected:
+                raise ValueError(f"입력 manifest 식별자 불일치: 기대 {expected!r}, 읽기 {actual!r}")
+            rows.extend(
+                [*actual, entry["path"], entry["sha256"]] for entry in manifest.files
+            )
+        return input_fingerprint(rows)
 
 
 def _read_git(repository: Path, *args: str) -> bytes:
