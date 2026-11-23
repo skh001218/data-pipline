@@ -30,6 +30,7 @@ from .stage2_day_run import (
     _save_publication_evidence, _secret_forms,
     _settings, _step, _table_count, _validate_lake_root, _write_receipt, _write_transaction,
 )
+from .stage3_monthly import check_completed_month
 
 
 _RANGE_END = date(2019, 10, 31)
@@ -375,6 +376,12 @@ def run_day(
         output.mkdir(mode=0o700, parents=True, exist_ok=True)
         with (output / "receipt.json").open("xb") as stream:
             try:
+                with _step(receipt, "monthly_split"):
+                    receipt["monthly_split"] = {"status": "failed"}
+                    monthly = check_completed_month(root)
+                    if monthly["status"] != "already_complete":
+                        raise RuntimeError("월 bronze 완료를 확인할 수 없습니다")
+                    receipt["monthly_split"] = monthly
                 with _step(receipt, "settings"):
                     settings = (settings_provider if settings_provider is not None else _settings)()
                 with _step(receipt, "silver"):
