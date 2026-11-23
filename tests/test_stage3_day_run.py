@@ -235,7 +235,12 @@ def boundaries(tmp_path, monkeypatch):
         state.publishing = True
         state.published.append(run_id)
 
+    def completed_month(root):
+        assert root == tmp_path / "lake"
+        return {"status": "already_complete", "run_id": day_run.BRONZE_RUN, "month": "2019-10"}
+
     state.load_settings = lambda: settings
+    monkeypatch.setattr(day_run, "check_completed_month", completed_month)
     monkeypatch.setattr(psycopg, "connect", connect)
     monkeypatch.setattr(day_run, "connect", connect)
     monkeypatch.setattr(day_run, "ClientCursor", lambda connection: connection.cursor())
@@ -285,6 +290,7 @@ def test_gate_failure_and_identical_input_recompute(tmp_path, boundaries):
     state.publishing = False
     second = call(tmp_path, "day-again", boundaries)
     assert first["status"] == second["status"] == "published"
+    assert first["monthly_split"]["status"] == second["monthly_split"]["status"] == "already_complete"
     assert first["cleanup"]["status"] == second["cleanup"]["status"] == "removed"
     assert first["silver"]["receipt"]["counts"] == second["silver"]["receipt"]["counts"] == {
         "input": 2, "silver": 1, "quarantine": 0, "retransmission": 1,
@@ -355,3 +361,29 @@ def test_unapproved_boundary_stops_before_settings(tmp_path, day, end, input_err
     assert receipt["status"] == "unpublished"
     assert receipt["input_error"] == input_error
     assert not (tmp_path / "output").exists()
+
+
+def test_month_check_failure_precedes_settings_silver_and_pg(tmp_path, monkeypatch):
+    root = tmp_path / "lake"
+    calls = []
+
+    def fail_month(lake_root):
+        assert lake_root == root
+        calls.append(lake_root)
+        raise RuntimeError("합성 월 완료 확인 실패")
+
+    def unexpected(*args, **kwargs):
+        calls.append("후속 단계")
+
+    monkeypatch.setattr(day_run, "check_completed_month", fail_month)
+    monkeypatch.setattr(day_run, "_publish_silver", unexpected)
+    monkeypatch.setattr(day_run, "connect", unexpected)
+
+    receipt = day_run.run_day(
+        lake_root=root, output_dir=tmp_path / "output", run_id="month-precheck-fail",
+        processed_date=DAY, range_end_date=END, settings_provider=unexpected,
+    )
+
+    assert calls == [root]
+    assert receipt["status"] == "unpublished"
+    assert receipt["silver"]["status"] == "not_started"
