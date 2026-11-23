@@ -31,6 +31,7 @@ from .stage2_day_run import (
     _settings, _step, _table_count, _validate_lake_root, _write_receipt, _write_transaction,
 )
 from .stage3_monthly import check_completed_month
+from .stage3_resource_guard import ResourceHold, check_execution_resources
 
 
 _RANGE_END = date(2019, 10, 31)
@@ -428,6 +429,11 @@ def main(argv=None):
         help="승인된 적재 종료일 2019-10-31",
     )
     args = parser.parse_args(argv)
+    try:
+        check_execution_resources()
+    except ResourceHold:
+        print("hold")
+        return 1
     receipt = run_day(**vars(args))
     print(receipt["status"])
     return 0 if receipt["status"] == "published" else 1

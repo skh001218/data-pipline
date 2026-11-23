@@ -4,6 +4,7 @@ from contextlib import contextmanager, nullcontext
 from datetime import date
 import json
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import psycopg
 from psycopg.pq import PipelineStatus, TransactionStatus
@@ -240,6 +241,9 @@ def boundaries(tmp_path, monkeypatch):
         return {"status": "already_complete", "run_id": day_run.BRONZE_RUN, "month": "2019-10"}
 
     state.load_settings = lambda: settings
+    # 별도 worker CLI를 타는 성공 시험도 실제 OS와 Docker를 조회하지 않는다.
+    monkeypatch.setattr(day_run, "check_execution_resources", Mock(return_value={}))
+    monkeypatch.setattr(day_run, "_validate_lake_root", lambda path: path)
     monkeypatch.setattr(day_run, "check_completed_month", completed_month)
     monkeypatch.setattr(psycopg, "connect", connect)
     monkeypatch.setattr(day_run, "connect", connect)
@@ -375,6 +379,7 @@ def test_month_check_failure_precedes_settings_silver_and_pg(tmp_path, monkeypat
     def unexpected(*args, **kwargs):
         calls.append("후속 단계")
 
+    monkeypatch.setattr(day_run, "_validate_lake_root", lambda path: path)
     monkeypatch.setattr(day_run, "check_completed_month", fail_month)
     monkeypatch.setattr(day_run, "_publish_silver", unexpected)
     monkeypatch.setattr(day_run, "connect", unexpected)
@@ -387,3 +392,28 @@ def test_month_check_failure_precedes_settings_silver_and_pg(tmp_path, monkeypat
     assert calls == [root]
     assert receipt["status"] == "unpublished"
     assert receipt["silver"]["status"] == "not_started"
+
+
+
+def test_cli_resource_hold_stops_before_run_day_and_settings(tmp_path, monkeypatch, capsys):
+    from ingest.stage3_resource_guard import ResourceHold
+
+    guard = Mock(side_effect=ResourceHold("대역 조회 오류 원문"))
+    run_day = Mock()
+    settings = Mock()
+    monkeypatch.setattr(day_run, "check_execution_resources", guard)
+    monkeypatch.setattr(day_run, "run_day", run_day)
+    monkeypatch.setattr(day_run, "_settings", settings)
+
+    assert day_run.main([
+        "--lake-root", str(tmp_path / "lake"),
+        "--output-dir", str(tmp_path / "output"),
+        "--run-id", "resource-hold",
+        "--processed-date", DAY.isoformat(),
+        "--range-end-date", END.isoformat(),
+    ]) == 1
+
+    guard.assert_called_once_with()
+    run_day.assert_not_called()
+    settings.assert_not_called()
+    assert capsys.readouterr() == ("hold\n", "")
