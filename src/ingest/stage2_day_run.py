@@ -79,7 +79,7 @@ def _settings():
 
 
 def _publish_silver(lake_root, *, settings, reader_id, source_file_id, expected_run_id, run_id,
-                    day, expected_input_count, equivalence_prior_run=None):
+                    day, expected_input_count, equivalence_prior_run=None, prepared_validator=None):
     # 두 게시 동안 전용 autocommit 잠금 연결을 유지하고 반환 뒤 정확히 닫는다.
     from psycopg import connect
     from lake_io import DatasetPolicy
@@ -95,6 +95,7 @@ def _publish_silver(lake_root, *, settings, reader_id, source_file_id, expected_
             expected_run_id=expected_run_id, run_id=run_id, day=day,
             expected_input_count=expected_input_count,
             equivalence_prior_run=equivalence_prior_run,
+            prepared_validator=prepared_validator,
         )
 
 

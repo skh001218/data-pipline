@@ -115,6 +115,7 @@ def publish_silver_day(
     day: date | str,
     expected_input_count: int | None = None,
     equivalence_prior_run: str | None = None,
+    prepared_validator=None,
 ) -> SilverDayPublication:
     """두 게시를 각각 확인하고 변환에 사용한 결과 객체를 그대로 반환한다."""
     outputs = {
@@ -166,6 +167,12 @@ def publish_silver_day(
             result.silver_count + result.quarantine_count + result.retransmission_count
         ):
             raise ManifestError("silver 분류 집계 불일치")
+        if prepared_validator is not None:
+            # 수치 품질 정책은 새 파일·포인터를 만들기 전에 판단한다.
+            receipt["stage"] = "quality_gate"
+            receipt["quality_gate"] = prepared_validator(backend, reader_id, day, bronze, result)
+            if receipt["quality_gate"]["status"] != "passed":
+                raise ManifestError("게시 전 수치 품질 gate 차단")
         del bronze
         receipt["counts"].update(
             silver=result.silver_count, quarantine=result.quarantine_count,
