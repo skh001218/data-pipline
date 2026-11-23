@@ -17,6 +17,11 @@ from .pg_publish import _creation_oids, _schema_identities
 _DBT = Path(__file__).resolve().parents[2] / "dbt" / "stage2"
 _TARGET_TABLES = ("fct_events", "fct_sessions", "session_index", "dim_product_attr_combo")
 _PREVIOUS_INDEX = "session_index_previous"
+_KEY_HELPERS = {
+    "date_sessions": ("date_sessions_session_key_uidx", "session_key"),
+    "context_users": ("context_users_key_uidx", "key"),
+    "context_sessions": ("context_sessions_session_key_uidx", "session_key"),
+}
 _INDEX_COLUMNS = sql.SQL(
     "session_key, session_start_date, first_event_ts, last_event_ts, last_event_date, status"
 )
@@ -34,6 +39,19 @@ class PreparedPublishScope:
     affected_products_table: str = "affected_products"
     affected_dates_table: str = "affected_dates"
     affected_sessions_table: str = "affected_sessions"
+    date_sessions_table: str = "date_sessions"
+    context_users_table: str = "context_users"
+    context_sessions_table: str = "context_sessions"
+
+
+def _work_names(scope):
+    return {
+        "context": scope.context_table, "replace_keys": scope.replace_keys_table,
+        "affected_products": scope.affected_products_table, "affected_dates": scope.affected_dates_table,
+        "affected_sessions": scope.affected_sessions_table, "previous_index": _PREVIOUS_INDEX,
+        "date_sessions": scope.date_sessions_table, "context_users": scope.context_users_table,
+        "context_sessions": scope.context_sessions_table,
+    }
 
 
 def _read_relations(cursor, oids, owner, target, work, source_table):
@@ -94,6 +112,14 @@ def _build_relations(cursor, names, day, nullable, status):
     """영향 키를 먼저 만든 뒤 완전한 세션 단위로 dbt 문맥을 만든다."""
     def execute(query, params=None):
         cursor.execute(sql.SQL(query).format(**names), params)
+
+    def index_and_analyze(helper):
+        # DISTINCT/UNION의 단일 NULL을 보존하고 다음 소비 전에 이 관계만 분석한다.
+        index, column = _KEY_HELPERS[helper]
+        cursor.execute(sql.SQL("CREATE UNIQUE INDEX {} ON {} ({}) NULLS NOT DISTINCT").format(
+            sql.Identifier(index), names[helper], sql.Identifier(column),
+        ))
+        cursor.execute(sql.SQL("ANALYZE {}").format(names[helper]))
 
     execute("""
         SELECT EXISTS (
@@ -197,14 +223,8 @@ def _build_relations(cursor, names, day, nullable, status):
         ) AS u
     """, {"day": day})
 
-    # 영향일에 시작한 비영향 세션은 이전 인덱스의 귀속이 유지된다.
-    # 해당 세션 사용자의 전체 이력도 포함해야 첫 주문과 최초 구매를 계산할 수 있다.
-    # 범위 키는 C로 비교하고 dbt에 넘기는 텍스트 열에는 staging의 기본 정렬 규칙을 보존한다.
-    # 처리일은 staging의 원문을 쓰고, 이전 이벤트의 원문은 게시 세션의 고유 키로 붙인다.
-    # 게시 세션이 없으면 NULL을 남겨 아래 검사가 거부하도록 한다.
-    execute("""
-        CREATE TABLE {context} AS
-        WITH effective AS NOT MATERIALIZED (
+    # 날짜 교체와 유효 이벤트 투영을 기존 식으로 재사용한다.
+    names["effective"] = sql.SQL("""
             SELECT s.source_event_id, s.event_ts_utc, s.event_date,
                    s.session_key COLLATE pg_catalog."C" AS session_key,
                    s.user_id COLLATE pg_catalog."C" AS user_id,
@@ -223,28 +243,51 @@ def _build_relations(cursor, names, day, nullable, status):
                        price, quality_flags, data_origin, user_session
                 FROM {source}
             ) AS s
-        ), date_sessions AS (
-            SELECT i.session_key COLLATE pg_catalog."C" AS session_key
-            FROM {previous_index} AS i JOIN {affected_dates} AS d ON d.date = i.session_start_date
-        ), context_users AS (
-            SELECT key FROM {replace_keys} WHERE table_name = 'dim_user'
-            UNION
-            SELECT e.user_id FROM effective AS e JOIN date_sessions AS s USING (session_key)
-        ), context_sessions AS (
-            -- 각 IN 조건을 세미 조인 후보로 두고 UNION으로 중복 세션 키를 제거한다.
-            SELECT session_key FROM {affected_sessions}
-            UNION
-            SELECT session_key FROM date_sessions
-            UNION
-            SELECT e.session_key FROM effective AS e
-            WHERE e.user_id IN (SELECT key FROM context_users)
-            UNION
-            SELECT e.session_key FROM effective AS e
-            WHERE e.product_id IN (SELECT product_id FROM {affected_products})
-            UNION
-            SELECT e.session_key FROM effective AS e
-            WHERE e.category_id IN (SELECT key FROM {replace_keys} WHERE table_name = 'dim_category')
-        )
+    """).format(**names)
+
+    # 영향일에 시작한 비영향 세션은 이전 인덱스의 귀속이 유지된다.
+    execute("""
+        CREATE TABLE {date_sessions} AS
+        SELECT DISTINCT i.session_key COLLATE pg_catalog."C" AS session_key
+        FROM {previous_index} AS i JOIN {affected_dates} AS d ON d.date = i.session_start_date
+    """)
+    index_and_analyze("date_sessions")
+
+    # 해당 세션 사용자의 전체 이력도 포함해야 첫 주문과 최초 구매를 계산할 수 있다.
+    execute("""
+        CREATE TABLE {context_users} AS
+        WITH effective AS NOT MATERIALIZED ({effective})
+        SELECT key FROM {replace_keys} WHERE table_name = 'dim_user'
+        UNION
+        SELECT e.user_id FROM effective AS e JOIN {date_sessions} AS s USING (session_key)
+    """, {"day": day})
+    index_and_analyze("context_users")
+
+    execute("""
+        CREATE TABLE {context_sessions} AS
+        WITH effective AS NOT MATERIALIZED ({effective})
+        -- 각 IN 조건을 세미 조인 후보로 두고 UNION으로 중복 세션 키를 제거한다.
+        SELECT session_key FROM {affected_sessions}
+        UNION
+        SELECT session_key FROM {date_sessions}
+        UNION
+        SELECT e.session_key FROM effective AS e
+        WHERE e.user_id IN (SELECT key FROM {context_users})
+        UNION
+        SELECT e.session_key FROM effective AS e
+        WHERE e.product_id IN (SELECT product_id FROM {affected_products})
+        UNION
+        SELECT e.session_key FROM effective AS e
+        WHERE e.category_id IN (SELECT key FROM {replace_keys} WHERE table_name = 'dim_category')
+    """, {"day": day})
+    index_and_analyze("context_sessions")
+
+    # dbt에 넘기는 텍스트 열에는 staging의 기본 정렬 규칙을 보존한다.
+    # 처리일은 staging의 원문을 쓰고, 이전 이벤트의 원문은 게시 세션의 고유 키로 붙인다.
+    # 게시 세션이 없으면 NULL을 남겨 아래 검사가 거부하도록 한다.
+    execute("""
+        CREATE TABLE {context} AS
+        WITH effective AS NOT MATERIALIZED ({effective})
         SELECT e.source_event_id, e.event_ts_utc, e.event_date,
                e.session_key COLLATE pg_catalog."default" AS session_key,
                e.user_id COLLATE pg_catalog."default" AS user_id,
@@ -254,7 +297,7 @@ def _build_relations(cursor, names, day, nullable, status):
                e.price, e.quality_flags, e.data_origin,
                CASE WHEN e.event_date = %(day)s THEN e.user_session
                     ELSE published_session.user_session END AS user_session
-        FROM effective AS e JOIN context_sessions AS s ON s.session_key = e.session_key
+        FROM effective AS e JOIN {context_sessions} AS s ON s.session_key = e.session_key
         LEFT JOIN {old_sessions} AS published_session
           ON e.event_date IS DISTINCT FROM %(day)s
          AND published_session.session_key COLLATE pg_catalog."C" = e.session_key
@@ -282,14 +325,11 @@ def prepare_publish_scope(
         raise ValueError("처리일과 범위 종료일은 순서가 맞는 date 객체여야 합니다.")
     oids = _creation_oids((target_schema, work_schema), created_schemas)
     scope = PreparedPublishScope(work_schema, processed_date, range_end_date)
-    work_names = {
-        "context": scope.context_table, "replace_keys": scope.replace_keys_table,
-        "affected_products": scope.affected_products_table, "affected_dates": scope.affected_dates_table,
-        "affected_sessions": scope.affected_sessions_table, "previous_index": _PREVIOUS_INDEX,
-    }
+    work_names = _work_names(scope)
+    index_names = {index for index, _ in _KEY_HELPERS.values()}
     if (not isinstance(source_table, str) or not source_table or source_table != source_table.strip()
             or "\x00" in source_table or len(source_table.encode("utf-8")) > 63
-            or source_table in work_names.values()):
+            or source_table in work_names.values() or source_table in index_names):
         raise ValueError("유효한 기존 staging 테이블 이름이 필요합니다.")
     if (connection.closed or connection.info.transaction_status != TransactionStatus.IDLE
             or connection.info.pipeline_status != PipelineStatus.OFF):

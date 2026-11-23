@@ -13,6 +13,7 @@ import pytest
 from ingest import pg_incremental_publish as publisher, registered_candidate as adapter
 from ingest import silver, stage2_day_lake as lake, stage3_day_run as day_run
 from ingest.pg_publish import _INSERT_ORDER
+from ingest.publish_scope import _KEY_HELPERS
 from lake_io import DatasetPolicy, LocalBackend, lock_key
 from test_stage2_silver import bronze_row
 
@@ -80,6 +81,9 @@ def boundaries(tmp_path, monkeypatch):
                 del relations[name]
                 if name == "replace_keys":
                     del relations["replace_keys_pkey"]
+                if name in _KEY_HELPERS:
+                    index, _ = _KEY_HELPERS[name]
+                    del relations[index]
             elif "pg_catalog.pg_index" in query:
                 self.row = (True,)
 
@@ -183,6 +187,8 @@ def boundaries(tmp_path, monkeypatch):
         for table in adapter._work_names(scope).values():
             relation(scope.work_schema, table)
         relation(scope.work_schema, "replace_keys_pkey", "i")
+        for index, _ in _KEY_HELPERS.values():
+            relation(scope.work_schema, index, "i")
 
     def compose(cursor, scope, old_relations, candidate, composite):
         for table in _INSERT_ORDER:
@@ -267,6 +273,7 @@ def boundaries(tmp_path, monkeypatch):
         (publisher, "_validate_rows", lambda *a: {}),
         (publisher, "_replace_rows", lambda *a: None),
         (day_run, "_relations", lambda cursor, oid: dict(state.relations[oid])),
+        (adapter, "_relations", lambda cursor, oid: dict(state.relations[oid])),
         (day_run, "_table_count", lambda *a, **k: 1),
         (day_run, "_capture_dbt", dbt_capture),
         (adapter, "_prepare_scope_tables", prepare),

@@ -118,6 +118,7 @@ class RecomputeFixture(PublishFixture):
         self._expect(work, (
             _PRIOR, scope.context_table, scope.replace_keys_table, scope.affected_products_table,
             scope.affected_dates_table, scope.affected_sessions_table,
+            scope.date_sessions_table, scope.context_users_table, scope.context_sessions_table,
         ))
         self._expect(work, _INSERT_ORDER)
         self._expect(candidate, ("replace_keys", *_INSERT_ORDER))
@@ -170,6 +171,18 @@ class RecomputeFixture(PublishFixture):
                 # 인덱스는 그 테이블의 RESTRICT 삭제에 종속되어 함께 제거된다.
                 if {name: kind for name, kind, _ in relations if kind != "i"} != self._expected_relations[schema]:
                     raise RuntimeError("정리할 fixture 관계 집합이 일치하지 않습니다")
+                # 새 키 helper는 소속 인덱스까지 정확히 확인한 뒤에만 표와 함께 정리한다.
+                from ingest.publish_scope import _KEY_HELPERS
+                if _KEY_HELPERS.keys() & self._expected_relations[schema].keys():
+                    from ingest.registered_candidate import _work_index_oids
+                    from ingest.stage2_day_run import _relations
+                    expected = dict(self._expected_relations[schema])
+                    expected.update((index, "i") for index, _ in _KEY_HELPERS.values())
+                    expected["replace_keys_pkey"] = "i"
+                    if {name: kind for name, kind, _ in relations} != expected:
+                        raise RuntimeError("정리할 fixture 키 인덱스 집합이 일치하지 않습니다")
+                    with connection.cursor() as cursor:
+                        _work_index_oids(cursor, _relations(cursor, oid), connection.info.user)
             # 합성 뷰가 게시본과 후보를 참조하므로 먼저 지운다.
             for kind, object_type in (("v", "VIEW"), ("r", "TABLE")):
                 for schema, expected in self._expected_relations.items():

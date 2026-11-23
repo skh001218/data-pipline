@@ -151,8 +151,12 @@ class IncrementalFixture(RecomputeFixture):
             if not fail_gate:
                 raise
         work_types = dict.fromkeys((*_work_names(scope).values(), *_INSERT_ORDER), "r")
+        # 세 키 인덱스도 정확 객체 목록과 scope 생성 OID에 포함한다.
         work_types["replace_keys_pkey"] = "i"
-        self._capture(work, scope.work_oid, work_types)
+        work_types.update(dict.fromkeys(scope.work_indexes, "i"))
+        self._capture(work, scope.work_oid, work_types, {
+            **scope.work_relations, **scope.work_indexes,
+        })
         self._capture(candidate, self.created_schemas[candidate], {
             **dict.fromkeys((*_INSERT_ORDER, "replace_keys"), "r"), "replace_keys_pkey": "i",
         }, tested.candidate if tested else None)

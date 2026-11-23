@@ -25,6 +25,7 @@ from . import registered_candidate as registered
 from .pg_incremental_publish import read_registered_layout
 from .pg_load import load_silver_rows
 from .pg_publish import _creation_oids, _INSERT_ORDER, _MARKER, _schema_identities
+from .publish_scope import _KEY_HELPERS
 from .stage2_day_lake import SilverDayPublicationError
 from .stage2_day_run import (
     BRONZE_RUN, SOURCE_FILE_ID, _Hold, _PG_OPTIONS, _PROFILE, _RUN_ID, _capture_dbt,
@@ -79,6 +80,9 @@ def _create_scratch(connection, owner, receipt):
 def _inventory(cursor, schema_oid, owner, tables, kind="r"):
     objects = _relations(cursor, schema_oid)
     expected = dict.fromkeys(tables, kind)
+    has_work_helpers = bool(_KEY_HELPERS.keys() & expected.keys())
+    if has_work_helpers:
+        expected.update((index, "i") for index, _ in _KEY_HELPERS.values())
     if "replace_keys" in expected:
         expected["replace_keys_pkey"] = "i"
     if objects.keys() != expected.keys() or any(
@@ -96,6 +100,8 @@ def _inventory(cursor, schema_oid, owner, tables, kind="r"):
         """, (objects["replace_keys_pkey"][1], objects["replace_keys"][1]))
         if cursor.fetchone() != (True,):
             raise ValueError("replace_keys 기본키의 소유 관계가 다릅니다")
+    if has_work_helpers:
+        registered._work_index_oids(cursor, objects, owner)
     return objects
 
 
@@ -120,8 +126,10 @@ def _witness_scratch(connection, names, created, owner, scope, source_oid, recei
         }
         if (ledger[names["source"]][_SOURCE_TABLE][1] != source_oid
                 or any(ledger[scope.work_schema][name][1] != oid
-                       for name, oid in scope.work_relations.items())):
-            raise ValueError("작업 관계 OID가 범위 준비 이후 바뀌었습니다")
+                       for name, oid in scope.work_relations.items())
+                or any(ledger[scope.work_schema][name][1] != oid
+                       for name, oid in scope.work_indexes.items())):
+            raise ValueError("작업 관계 또는 게시 키 인덱스 OID가 범위 준비 이후 바뀌었습니다")
     for entry in receipt["temporary_schemas"]:
         entry["relation_oids"] = {name: row[1] for name, row in ledger[entry["name"]].items()}
     return ledger
@@ -147,7 +155,11 @@ def _cleanup(connection, created, owner, ledger):
         if any(_relations(cursor, created[name]) != relations for name, relations in ledger.items()):
             raise ValueError("잠금 이후 임시 관계 OID가 바뀌었습니다")
 
-        # 뷰 의존성을 먼저 해제하며 기본키 인덱스는 확인된 소속 표와 함께 사라진다.
+        for relations in ledger.values():
+            if _KEY_HELPERS.keys() & relations.keys():
+                registered._work_index_oids(cursor, relations, owner)
+
+        # 뷰 의존성을 먼저 해제하고 원장에 기록된 인덱스는 확인된 소속 표와 함께 정리한다.
         for kind, object_type in (("v", "VIEW"), ("r", "TABLE")):
             for name, relations in ledger.items():
                 for table, (actual_kind, _, _, _) in relations.items():
