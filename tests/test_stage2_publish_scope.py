@@ -78,6 +78,11 @@ class ScopeConnection:
             self.statusmessage = "COMMIT"
             self.info.transaction_status = TransactionStatus.IDLE
         else:
+            # PG의 nullable 고유성 선언은 원문에서 확인하고 DuckDB 대역에서만 변환한다.
+            # 이 변환은 PostgreSQL NULL 인덱스 의미나 통계 동작의 검증이 아니다.
+            if query.startswith("CREATE UNIQUE INDEX "):
+                assert query.endswith(" NULLS NOT DISTINCT")
+                query = query.removesuffix(" NULLS NOT DISTINCT")
             # 전송 매개변수, C 정렬 지정, 날짜 포맷 함수의 문법만 변환한다.
             query = re.sub(r"%\((\w+)\)s", r"$\1", query).replace("%s", "?")
             query = re.sub(r' COLLATE pg_catalog."(?:C|default)"', "", query)

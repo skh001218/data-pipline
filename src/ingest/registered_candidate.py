@@ -15,7 +15,8 @@ from .pg_publish import (
     _creation_oids, _DATE, _DATE_TABLES, _INSERT_ORDER, _key_match, _SCHEMA_NAME,
     _schema_identities,
 )
-from .publish_scope import PreparedPublishScope, _build_relations, _model_rules, _PREVIOUS_INDEX
+from .publish_scope import PreparedPublishScope, _build_relations, _KEY_HELPERS, _model_rules, _work_names
+from .stage2_day_run import _relations
 
 
 _TABLE_ROLE = {table: role for role, tables in _TABLES_BY_ROLE.items() for table in tables}
@@ -40,6 +41,7 @@ class RegisteredPublishScope(PreparedPublishScope):
     layout: _RegisteredLayout
     work_oid: int
     work_relations: Mapping[str, int]
+    work_indexes: Mapping[str, int]
 
 
 @dataclass(frozen=True)
@@ -95,15 +97,6 @@ def _require_idle(connection):
         raise ValueError("등록 게시 준비에는 별도의 유휴 연결이 필요합니다.")
 
 
-def _work_names(scope):
-    return {
-        "context": scope.context_table, "replace_keys": scope.replace_keys_table,
-        "affected_products": scope.affected_products_table,
-        "affected_dates": scope.affected_dates_table,
-        "affected_sessions": scope.affected_sessions_table, "previous_index": _PREVIOUS_INDEX,
-    }
-
-
 def _object_oids(cursor, schema_oid, owner, tables, kind="r", *, exact=True):
     """기대 관계를 실제 스키마 OID, 관계 종류, 소유 역할에 결속한다."""
     cursor.execute(
@@ -135,6 +128,35 @@ def _object_oids(cursor, schema_oid, owner, tables, kind="r", *, exact=True):
     if observed.keys() != set(tables) or not all(valid for _, _, valid in rows):
         raise ValueError("준비 관계의 이름, 종류 또는 소유권이 일치하지 않습니다.")
     return observed
+
+
+def _work_index_oids(cursor, objects, owner):
+    """작업 키 인덱스의 OID를 해당 helper의 실제 키 열에 결속한다."""
+    indexes = {}
+    for table, (index, column) in _KEY_HELPERS.items():
+        table_entry = objects.get(table)
+        index_entry = objects.get(index)
+        if (table_entry is None or (table_entry[0], table_entry[2], table_entry[3]) != ("r", owner, "p")
+                or index_entry is None or (index_entry[0], index_entry[2], index_entry[3]) != ("i", owner, "p")):
+            raise ValueError(f"게시 키 인덱스 {index} 또는 소속 표의 이름·종류·소유자가 일치하지 않습니다.")
+        index_oid = index_entry[1]
+        cursor.execute("""
+            SELECT EXISTS (
+                SELECT 1
+                FROM pg_catalog.pg_index AS i
+                JOIN pg_catalog.pg_attribute AS a
+                  ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0]
+                WHERE i.indexrelid = %s::oid AND i.indrelid = %s::oid
+                  AND a.attname = %s AND NOT a.attisdropped
+                  AND i.indisvalid AND i.indisready AND i.indisunique AND i.indnullsnotdistinct
+                  AND i.indnkeyatts = 1 AND i.indnatts = 1
+                  AND i.indpred IS NULL AND i.indexprs IS NULL
+            )
+        """, (index_oid, table_entry[1], column))
+        if cursor.fetchone() != (True,):
+            raise ValueError(f"게시 키 인덱스 {index}의 소속 관계 또는 고유 키가 일치하지 않습니다.")
+        indexes[index] = index_oid
+    return indexes
 
 
 def _lock_tables(cursor, names):
@@ -202,9 +224,11 @@ def prepare_registered_scope(
         _object_oids(cursor, oids[work_schema], expected_owner, ())
         _prepare_scope_tables(cursor, scope, source_schema, source_table, layout)
         work = _object_oids(cursor, oids[work_schema], expected_owner, _work_names(scope).values())
+        indexes = _work_index_oids(cursor, _relations(cursor, oids[work_schema]), expected_owner)
     return RegisteredPublishScope(
         work_schema, processed_date, range_end_date,
         layout=layout, work_oid=oids[work_schema], work_relations=MappingProxyType(work),
+        work_indexes=MappingProxyType(indexes),
     )
 
 
@@ -308,6 +332,9 @@ def build_registered_candidate(
         _lock_tables(cursor, (sql.Identifier(work_schema, table) for table in work))
         if _object_oids(cursor, oids[work_schema], expected_owner, work) != work:
             raise ValueError("잠금을 얻는 동안 작업 관계가 바뀌었습니다.")
+        indexes = _work_index_oids(cursor, _relations(cursor, oids[work_schema]), expected_owner)
+        if indexes != scope.work_indexes:
+            raise ValueError("게시 키 인덱스 OID가 범위 준비 이후 바뀌었습니다.")
         dbt_runner("run", scope, work_schema, run_id, profiles_dir, dbt_env)
 
     # ClientCursor는 고정 모델 이름을 뷰 정의의 리터럴로 남긴다.
@@ -320,6 +347,9 @@ def build_registered_candidate(
         if (_object_oids(cursor, oids[work_schema], expected_owner, work) != work
                 or any(work[table] != oid for table, oid in scope.work_relations.items())):
             raise ValueError("범위 준비와 dbt 모델의 관계 OID가 일치하지 않습니다.")
+        indexes = _work_index_oids(cursor, _relations(cursor, oids[work_schema]), expected_owner)
+        if indexes != scope.work_indexes:
+            raise ValueError("게시 키 인덱스 OID가 범위 준비 이후 바뀌었습니다.")
         _object_oids(cursor, oids[candidate_schema], expected_owner, ())
         _object_oids(cursor, oids[composite_schema], expected_owner, ())
         _cut_and_compose(cursor, scope, layout.names, candidate_schema, composite_schema)

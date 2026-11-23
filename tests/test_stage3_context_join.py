@@ -14,6 +14,13 @@ from ingest import publish_scope
 DAY = date(2019, 10, 2)
 PREVIOUS_DAY = date(2019, 10, 1)
 HISTORY_DAY = date(2019, 9, 30)
+KEY_HELPERS = ("date_sessions", "context_users", "context_sessions")
+
+
+def context_ctas_name(query):
+    match = re.search(r'CREATE TABLE "t2_fixture_work"\."([^"]+)" AS', query)
+    if match and match[1] in (*KEY_HELPERS, "publish_context"):
+        return match[1]
 
 
 class Capture:
@@ -38,6 +45,7 @@ def build_relations(cursor):
         'context':'publish_context', 'replace_keys':'replace_keys',
         'affected_products':'affected_products', 'affected_dates':'affected_dates',
         'affected_sessions':'affected_sessions', 'previous_index':'session_index_previous',
+        **{name: name for name in KEY_HELPERS},
     }.items()}
     names.update({
         'source':sql.Identifier('t2_fixture_source','current_d'),
@@ -50,16 +58,18 @@ def build_relations(cursor):
     publish_scope._build_relations(cursor, names, DAY, nullable, status)
 
 
-def context_sql():
+def generated_context_queries():
     cursor = Capture()
     build_relations(cursor)
-    return next(q for q in cursor.queries if re.search(r'CREATE TABLE .*\."publish_context" AS', q))
+    return {
+        name: query for query in cursor.queries if (name := context_ctas_name(query))
+    }
 
 
 def test_context_has_no_correlated_session_lookup():
-    # 의미 fixture와 별개인 구조 RED다. 실데이터 timeout 재현이나 성능 보장은 아니다.
-    text = context_sql()
-    assert not re.search(r'ELSE\s*\(\s*SELECT\s+\w+\.user_session',text,re.I), 'per-event old-session scalar lookup remains'
+    text = generated_context_queries()["publish_context"]
+    assert not re.search(r'ELSE\s*\(\s*SELECT\s+\w+\.user_session', text, re.I)
+    assert 'LEFT JOIN "t2_fixture_core"."fct_sessions"' in text
 
 
 # 렌더링 기준 SQL을 파일 의존 없이 보존한다. \x20은 원본 행 끝 공백이다.
@@ -213,10 +223,10 @@ def load_fixture(db):
          SESSION_STARTS)
     load("t2_fixture_work.affected_dates", "date DATE", [(day,) for day in sorted(AFFECTED_DATES)])
     load("t2_fixture_work.affected_sessions", "session_key VARCHAR",
-         [(key,) for key in sorted(AFFECTED_SESSIONS)])
+         [(key,) for key in sorted(AFFECTED_SESSIONS, key=repr)])
     load("t2_fixture_work.affected_products", "product_id VARCHAR",
-         [(key,) for key in sorted(AFFECTED_PRODUCTS)])
-    load("t2_fixture_work.replace_keys", "table_name VARCHAR, key VARCHAR", sorted(REPLACE_KEYS))
+         [(key,) for key in sorted(AFFECTED_PRODUCTS, key=repr)])
+    load("t2_fixture_work.replace_keys", "table_name VARCHAR, key VARCHAR", sorted(REPLACE_KEYS, key=repr))
 
 
 def expected_context():
@@ -232,14 +242,26 @@ def expected_context():
 
     date_sessions = {key for key, start in SESSION_STARTS if start in AFFECTED_DATES}
     users = {key for table, key in REPLACE_KEYS if table == "dim_user"}
-    users.update(row["user_id"] for key in date_sessions for row in events_by_session[key])
+    # SQL 동등조인은 NULL 키를 매치하지 않는다.
+    users.update(
+        row["user_id"]
+        for key in date_sessions - {None}
+        for row in events_by_session.get(key, ())
+    )
     categories = {key for table, key in REPLACE_KEYS if table == "dim_category"}
+    selected_sessions = AFFECTED_SESSIONS | date_sessions
+
+    def selected_by_membership(row):
+        return any(
+            row[column] is not None and row[column] in keys
+            for column, keys in (
+                ("user_id", users), ("product_id", AFFECTED_PRODUCTS), ("category_id", categories),
+            )
+        )
+
     output = []
     for key, rows in events_by_session.items():
-        if key not in AFFECTED_SESSIONS | date_sessions and not any(
-            row["user_id"] in users or row["product_id"] in AFFECTED_PRODUCTS
-            or row["category_id"] in categories for row in rows
-        ):
+        if key is None or (key not in selected_sessions and not any(map(selected_by_membership, rows))):
             continue
         for row in rows:
             if row["event_date"] != DAY:
@@ -248,8 +270,9 @@ def expected_context():
     return output
 
 
-def context_rows(db, sql_text):
-    db.execute(dialect_sql(sql_text))
+def context_rows(db, *queries):
+    for query in queries:
+        db.execute(dialect_sql(query))
     result = db.execute('SELECT * FROM "t2_fixture_work"."publish_context"')
     assert tuple(column[0] for column in result.description) == EVENT_COLUMNS
     return result.fetchall()
@@ -265,7 +288,7 @@ def test_context_matches_original_and_python_fixture():
         load_fixture(db)
         original = context_rows(db, ORIGINAL_CONTEXT_SQL)
         db.execute('DROP TABLE "t2_fixture_work"."publish_context"')
-        generated = context_rows(db, context_sql())
+        generated = context_rows(db, *generated_context_queries().values())
 
     assert row_multiset(original) == row_multiset(generated) == row_multiset(expected_context())
     raw_sessions = {row[0]: row[-1] for row in generated}
@@ -286,16 +309,22 @@ def test_context_matches_original_and_python_fixture():
 
 
 def test_context_rejects_missing_old_session_after_ctas():
+    class FixtureCursor(Capture):
+        def execute(self, statement, params=None):
+            super().execute(statement, params)
+            query = self.queries[-1]
+            if context_ctas_name(query):
+                db.execute(dialect_sql(query))
+
     with duckdb.connect(":memory:") as db:
         load_fixture(db)
-        context_rows(db, context_sql())
+        cursor = FixtureCursor(lambda query: db.execute(dialect_sql(query)).fetchone())
+        with pytest.raises(ValueError, match="게시 문맥에 원문 세션 또는 real 출처가 없는 이벤트"):
+            build_relations(cursor)
+
         assert db.execute(
             'SELECT source_event_id FROM "t2_fixture_work"."publish_context" WHERE user_session IS NULL'
         ).fetchall() == [("missing-old",)]
 
-        cursor = Capture(lambda query: db.execute(dialect_sql(query)).fetchone())
-        with pytest.raises(ValueError, match="게시 문맥에 원문 세션 또는 real 출처가 없는 이벤트"):
-            build_relations(cursor)
-
-        assert re.search(r'CREATE TABLE .*\."publish_context" AS', cursor.queries[-2])
-        assert re.search(r"\bWHERE\s+user_session\s+IS\s+NULL\b", cursor.queries[-1], re.I)
+    assert context_ctas_name(cursor.queries[-2]) == "publish_context"
+    assert re.search(r"\bWHERE\s+user_session\s+IS\s+NULL\b", cursor.queries[-1], re.I)
