@@ -6,6 +6,7 @@ import unittest
 from datetime import date, timedelta
 from functools import partial
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import ModuleType
 from unittest.mock import Mock, patch
 
@@ -18,7 +19,7 @@ from airflow.serialization.decoders import decode_timetable
 from airflow.serialization.encoders import encode_timetable
 from airflow.timetables.base import TimeRestriction
 
-from dags.daily_batch import dag
+from dags.daily_batch import _call_runner, dag
 
 
 class DailyBatchTest(unittest.TestCase):
@@ -113,6 +114,43 @@ class DailyBatchTest(unittest.TestCase):
             range_end_date=date(2019, 10, 31),
             settings_provider=self.settings_provider,
         )
+
+    def test_only_matching_date_passes_prior_to_worker_cli(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        prior = "stage3-d20191002-001"
+        rows = {}
+        for offset, suffix in ((0, "002"), (1, "001")):
+            day = self.start.add(days=offset).date()
+            run_id = f"stage3-d{day:%Y%m%d}-{suffix}"
+            output_dir = root / run_id
+            output_dir.mkdir()
+            row = dict(self.conf, lake_root=str(root / "lake"), output_dir=str(output_dir),
+                       run_id=run_id)
+            (output_dir / "receipt.json").write_text(json.dumps({
+                "status": "published", "run_id": run_id, "processed_date": day.isoformat(),
+                "range_end_date": row["range_end_date"],
+            }))
+            rows[day.isoformat()] = row
+        rows["2019-10-02"]["equivalence_prior_run"] = prior
+        self.conf = {"daily_inputs": rows}
+
+        # 실제 SDK 태스크와 argv 조립을 실행하고 worker 프로세스 경계만 대역으로 둔다.
+        with patch("dags.daily_batch._call_runner", _call_runner):
+            with patch("dags.daily_batch.subprocess.Popen") as spawn:
+                spawn.return_value.wait.return_value = 0
+                for offset in (0, 1):
+                    start = self.start.add(days=offset)
+                    self.execute_interval(start, start.add(days=1))
+
+        self.assertEqual(spawn.call_count, 2)
+        first, second = [call.args[0] for call in spawn.call_args_list]
+        option = "--equivalence-prior-run"
+        self.assertEqual(first.count(option), 1)
+        self.assertEqual(first[first.index(option) + 1], prior)
+        self.assertEqual(first[first.index("--processed-date") + 1], "2019-10-02")
+        self.assertEqual(second[second.index("--processed-date") + 1], "2019-10-03")
+        self.assertNotIn(option, second)
+        self.assertNotIn(prior, second)
 
     def test_rejects_invalid_utc_interval_before_calling_handler(self):
         for start, end in (

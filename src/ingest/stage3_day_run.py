@@ -19,6 +19,8 @@ from uuid import uuid4
 from psycopg import ClientCursor, connect, sql
 from psycopg.rows import tuple_row
 
+from lake_io import DatasetPolicy, LocalBackend
+
 from . import registered_candidate as registered
 from .pg_incremental_publish import read_registered_layout
 from .pg_load import load_silver_rows
@@ -337,6 +339,29 @@ def _numeric_quality_report(backend, reader_id, day, bronze, prepared):
     return report
 
 
+def _check_silver_prior(root, day, run_id, prior_run):
+    phase = "silver_prior_manifest"
+    if prior_run is not None and (
+        not isinstance(prior_run, str) or _RUN_ID.fullmatch(prior_run) is None or prior_run == run_id
+    ):
+        raise _Hold(phase, ValueError("이전 비교 버전은 새 run과 다른 유효 이름이어야 합니다"))
+
+    # 활성 버전은 공개 메타데이터로만 확인한다. 보호된 스냅샷과 동등성 비교는 공용 게시가 수행한다.
+    try:
+        backend = LocalBackend(root, policy=DatasetPolicy("real"))
+        partition = f"event_date={day.isoformat()}"
+        manifests = (
+            backend.manifest("silver_events", partition),
+            backend.manifest("quarantine_silver", partition),
+        )
+    except Exception as error:
+        raise _Hold(phase, error) from None
+
+    versions = tuple(manifest.version if manifest is not None else None for manifest in manifests)
+    if versions != (prior_run, prior_run):
+        raise _Hold(phase, ValueError("두 활성 silver 버전이 명시 입력과 일치하지 않습니다"))
+
+
 def run_day(
     *,
     lake_root: Path,
@@ -344,6 +369,7 @@ def run_day(
     run_id: str,
     processed_date: date,
     range_end_date: date | None = None,
+    equivalence_prior_run: str | None = None,
     settings_provider: Callable[[], Mapping[str, str]] | None = None,
 ) -> dict:
     """호출자가 지정한 날짜와 run ID를 한 번 처리해 JSON 영수증을 반환한다."""
@@ -383,13 +409,15 @@ def run_day(
                     if monthly["status"] != "already_complete":
                         raise RuntimeError("월 bronze 완료를 확인할 수 없습니다")
                     receipt["monthly_split"] = monthly
+                with _step(receipt, "silver_prior_manifest"):
+                    _check_silver_prior(root, processed_date, run_id, equivalence_prior_run)
                 with _step(receipt, "settings"):
                     settings = (settings_provider if settings_provider is not None else _settings)()
                 with _step(receipt, "silver"):
                     prepared = _publish_silver(
                         root, settings=settings, reader_id=run_id, source_file_id=SOURCE_FILE_ID,
                         expected_run_id=BRONZE_RUN, run_id=run_id, day=processed_date,
-                        expected_input_count=None,
+                        expected_input_count=None, equivalence_prior_run=equivalence_prior_run,
                         prepared_validator=_numeric_quality_report,
                     )
                     receipt["silver"].update(status="published", receipt=prepared["receipt"])
@@ -398,7 +426,7 @@ def run_day(
                                  range_end_date, run_id, receipt)
             except SilverDayPublicationError as error:
                 receipt["silver"].update(status="failed", receipt=error.receipt)
-                if "quality_gate" in error.receipt:
+                if "quality_gate" in error.receipt or error.receipt["stage"] == "equivalence_baseline":
                     receipt["status"] = "hold"
                 if any(dataset["status"] != "not_published" for dataset in error.receipt["datasets"].values()):
                     receipt["status"] = "hold"
@@ -423,6 +451,7 @@ def main(argv=None):
     parser.add_argument("--lake-root", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--run-id", required=True)
+    parser.add_argument("--equivalence-prior-run")
     parser.add_argument("--processed-date", type=date.fromisoformat, required=True)
     parser.add_argument(
         "--range-end-date", type=date.fromisoformat, required=True,
