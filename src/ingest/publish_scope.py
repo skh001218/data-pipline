@@ -200,6 +200,8 @@ def _build_relations(cursor, names, day, nullable, status):
     # 영향일에 시작한 비영향 세션은 이전 인덱스의 귀속이 유지된다.
     # 해당 세션 사용자의 전체 이력도 포함해야 첫 주문과 최초 구매를 계산할 수 있다.
     # 범위 키는 C로 비교하고 dbt에 넘기는 텍스트 열에는 staging의 기본 정렬 규칙을 보존한다.
+    # 처리일은 staging의 원문을 쓰고, 이전 이벤트의 원문은 게시 세션의 고유 키로 붙인다.
+    # 게시 세션이 없으면 NULL을 남겨 아래 검사가 거부하도록 한다.
     execute("""
         CREATE TABLE {context} AS
         WITH effective AS NOT MATERIALIZED (
@@ -245,10 +247,12 @@ def _build_relations(cursor, names, day, nullable, status):
                e.category_id COLLATE pg_catalog."default" AS category_id,
                e.brand, e.category_code, e.event_type,
                e.price, e.quality_flags, e.data_origin,
-               CASE WHEN e.event_date = %(day)s THEN e.user_session ELSE (
-                   SELECT s.user_session FROM {old_sessions} AS s WHERE s.session_key = e.session_key
-               ) END AS user_session
-        FROM effective AS e JOIN context_sessions AS s USING (session_key)
+               CASE WHEN e.event_date = %(day)s THEN e.user_session
+                    ELSE published_session.user_session END AS user_session
+        FROM effective AS e JOIN context_sessions AS s ON s.session_key = e.session_key
+        LEFT JOIN {old_sessions} AS published_session
+          ON e.event_date IS DISTINCT FROM %(day)s
+         AND published_session.session_key COLLATE pg_catalog."C" = e.session_key
     """, {"day": day})
     execute("""
         SELECT EXISTS (
