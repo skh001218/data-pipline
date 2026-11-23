@@ -24,14 +24,14 @@ from dags.daily_batch import dag
 class DailyBatchTest(unittest.TestCase):
     def setUp(self):
         self.task, = dag.tasks
-        self.start = pendulum.datetime(2019, 10, 1, tz="UTC")
+        self.start = pendulum.datetime(2019, 10, 2, tz="UTC")
         self.conf = {
             "lake_root": "/offline/bronze-silver",
             "output_dir": "/offline/output",
             "run_id": "approved_day_01",
-            "range_end_date": "2019-10-03",
+            "range_end_date": "2019-10-31",
         }
-        self.receipt = {"status": "published", "processed_date": "2019-10-01"}
+        self.receipt = {"status": "published", "processed_date": "2019-10-02"}
         handler = ModuleType("ingest.stage3_day_run")
         self.settings_provider = Mock(name="offline_settings_provider")
         self.run_day = Mock(return_value=self.receipt)
@@ -80,7 +80,7 @@ class DailyBatchTest(unittest.TestCase):
         timetable = decode_timetable(encode_timetable(dag.timetable))
         restriction = TimeRestriction(dag.start_date, dag.end_date, dag.catchup)
         previous = None
-        for day in (1, 2):
+        for day in (2, 3):
             info = timetable.next_dagrun_info(
                 last_automated_data_interval=previous, restriction=restriction
             )
@@ -97,8 +97,8 @@ class DailyBatchTest(unittest.TestCase):
             lake_root=Path("/offline/bronze-silver"),
             output_dir=Path("/offline/output"),
             run_id="approved_day_01",
-            processed_date=date(2019, 10, 1),
-            range_end_date=date(2019, 10, 3),
+            processed_date=date(2019, 10, 2),
+            range_end_date=date(2019, 10, 31),
             settings_provider=self.settings_provider,
         )
 
@@ -109,8 +109,8 @@ class DailyBatchTest(unittest.TestCase):
             lake_root=Path("/offline/bronze-silver"),
             output_dir=Path("/offline/output"),
             run_id="approved_day_02",
-            processed_date=date(2019, 10, 2),
-            range_end_date=date(2019, 10, 3),
+            processed_date=date(2019, 10, 3),
+            range_end_date=date(2019, 10, 31),
             settings_provider=self.settings_provider,
         )
 
