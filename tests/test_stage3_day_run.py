@@ -342,6 +342,7 @@ def test_cleanup_holds_when_relation_inventory_changes(tmp_path, boundaries):
 
 
 @pytest.mark.parametrize(("day", "end", "input_error"), [
+    (date(2019, 10, 1), END, "processed_date_before_stage3"),
     (DAY, DAY, "range_end_date_outside_stage3"),
     (date(2019, 11, 1), END, "processed_date_after_range_end"),
 ])

@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import subprocess
+import re
 
 import pendulum
 from airflow.providers.standard.operators.python import PythonOperator
@@ -77,15 +78,55 @@ def _call_runner(*, lake_root, output_dir, run_id, processed_date, range_end_dat
     return receipt
 
 
-def _run_daily_batch(*, dag_run, data_interval_start=None, data_interval_end=None) -> dict:
+def _mapped_input(conf, params, day):
+    """명시 날짜 매핑만 사용하고 ID·루트·출력의 범위를 검증한다."""
+    if any(name in conf for name in ("run_id", "lake_root", "output_dir", "range_end_date")):
+        # 기존 단일 날짜 수동 입력도 명시값만 사용한다.
+        return conf
+    mapping = conf.get("daily_inputs", (params or {}).get("daily_inputs", {}))
+    if not isinstance(mapping, dict):
+        raise AirflowFailException("daily_inputs는 날짜별 객체여야 합니다.")
+    roots, outputs, identifiers = set(), set(), set()
+    for key, row in mapping.items():
+        try:
+            mapped_day = date.fromisoformat(key)
+        except (ValueError, TypeError):
+            raise AirflowFailException("daily_inputs 날짜가 올바르지 않습니다.") from None
+        if key != mapped_day.isoformat() or not date(2019,10,2) <= mapped_day <= date(2019,10,31):
+            raise AirflowFailException("daily_inputs 날짜가 승인 범위 밖입니다.")
+        if not isinstance(row, dict):
+            raise AirflowFailException("daily_inputs의 입력 객체가 올바르지 않습니다.")
+        values = {name:_required_text(row,name) for name in ("run_id","lake_root","output_dir","range_end_date")}
+        pattern = rf"stage3-d{mapped_day:%Y%m%d}-[0-9]{{3}}"
+        if not re.fullmatch(pattern, values["run_id"]) or values["run_id"].endswith("-000"):
+            raise AirflowFailException("날짜별 run_id가 명시 규칙과 다릅니다.")
+        if values["range_end_date"] != "2019-10-31":
+            raise AirflowFailException("range_end_date는 2019-10-31이어야 합니다.")
+        root, output = Path(values["lake_root"]), Path(values["output_dir"])
+        if not root.is_absolute() or not output.is_absolute() or output == root:
+            raise AirflowFailException("고정 루트와 전용 출력의 절대경로가 필요합니다.")
+        roots.add(str(root))
+        if values["run_id"] in identifiers or str(output) in outputs:
+            raise AirflowFailException("날짜별 run_id 또는 output_dir가 중복입니다.")
+        identifiers.add(values["run_id"]); outputs.add(str(output))
+    if len(roots) > 1 or day.isoformat() not in mapping:
+        raise AirflowFailException("고정 lake 루트가 다르거나 해당 날짜 입력이 없습니다.")
+    return mapping[day.isoformat()]
+
+
+def _run_daily_batch(*, dag_run, data_interval_start=None, data_interval_end=None, params=None) -> dict:
     processed_date = _processed_date(data_interval_start, data_interval_end)
+    if not date(2019,10,2) <= processed_date <= date(2019,10,31):
+        raise AirflowFailException("처리일이 승인된 S3 날짜 범위 밖입니다.")
     # 각 실행의 승인 입력은 호출자가 dag_run.conf로 전달한다.
-    conf = dag_run.conf or {}
+    conf = _mapped_input(dag_run.conf or {}, params, processed_date)
     run_id = _required_text(conf, "run_id")
     lake_root = Path(_required_text(conf, "lake_root"))
     output_dir = Path(_required_text(conf, "output_dir"))
     # 적재 범위의 끝을 처리일이나 스케줄에서 추정하지 않는다.
     range_end_date = _range_end_date(_required_text(conf, "range_end_date"))
+    if range_end_date != date(2019,10,31):
+        raise AirflowFailException("range_end_date는 2019-10-31이어야 합니다.")
 
     # DAG import에 데이터 처리 라이브러리나 접속 설정을 로드하지 않는다.
     receipt = _call_runner(
@@ -102,10 +143,23 @@ def _run_daily_batch(*, dag_run, data_interval_start=None, data_interval_end=Non
     return receipt
 
 
+def _declared_inputs():
+    """배포 설정으로 명시한 날짜 JSON만 읽고 데이터에서 실행값을 추정하지 않는다."""
+    try:
+        mapping = json.loads(os.environ.get("ELP_STAGE3_DAILY_INPUTS_JSON", "{}"))
+        if not isinstance(mapping, dict):
+            raise ValueError("날짜 객체 필요")
+        return mapping
+    except (ValueError, TypeError):
+        raise AirflowFailException("명시 daily_inputs JSON 설정이 올바르지 않습니다.") from None
+
+
 with DAG(
     dag_id="daily_batch",
     schedule=CronDataIntervalTimetable("@daily", timezone="UTC"),
-    start_date=pendulum.datetime(2019, 10, 1, tz="UTC"),
+    start_date=pendulum.datetime(2019, 10, 2, tz="UTC"),
+    end_date=pendulum.datetime(2019, 10, 31, tz="UTC"),
+    params={"daily_inputs": _declared_inputs()},
     catchup=True,
     max_active_runs=1,
     is_paused_upon_creation=True,

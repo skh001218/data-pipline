@@ -359,6 +359,9 @@ def run_day(
             if range_end_date is None:
                 receipt["input_error"] = "range_end_date_required"
             raise ValueError("처리일 및 명시적인 범위 종료일이 필요합니다")
+        if processed_date < date(2019, 10, 2):
+            receipt["input_error"] = "processed_date_before_stage3"
+            raise ValueError("Stage 3는 첫 게시 다음 날인 2019-10-02부터 처리합니다")
         if processed_date > range_end_date:
             receipt["input_error"] = "processed_date_after_range_end"
             raise ValueError("범위 종료일이 처리일보다 빠릅니다")
