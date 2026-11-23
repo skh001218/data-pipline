@@ -46,12 +46,16 @@ def _range_end_date(value: str) -> date:
     raise AirflowFailException("dag_run.conf의 range_end_date는 YYYY-MM-DD 형식이어야 합니다.")
 
 
-def _call_runner(*, lake_root, output_dir, run_id, processed_date, range_end_date):
+def _call_runner(
+    *, lake_root, output_dir, run_id, processed_date, range_end_date, equivalence_prior_run=None,
+):
     """dbt는 기존 프로젝트 Python에서 실행해 Airflow 의존성과 섞지 않는다."""
     root = Path(__file__).resolve().parents[1]
     argv = [str(root / ".venv/bin/python"), "-B", "-m", "ingest.stage3_day_run",
             "--lake-root", str(lake_root), "--output-dir", str(output_dir), "--run-id", run_id,
             "--processed-date", processed_date.isoformat(), "--range-end-date", range_end_date.isoformat()]
+    if equivalence_prior_run is not None:
+        argv.extend(["--equivalence-prior-run", equivalence_prior_run])
     environment = os.environ.copy()
     environment["PYTHONPATH"] = str(root / "src")
     environment["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -81,8 +85,8 @@ def _call_runner(*, lake_root, output_dir, run_id, processed_date, range_end_dat
 def _mapped_input(conf, params, day):
     """명시 날짜 매핑만 사용하고 ID·루트·출력의 범위를 검증한다."""
     if any(name in conf for name in ("run_id", "lake_root", "output_dir", "range_end_date")):
-        # 기존 단일 날짜 수동 입력도 명시값만 사용한다.
-        return conf
+        # 기존 단일 날짜 수동 입력은 유지하며 비교 버전은 날짜별 행에서만 받는다.
+        return {key: value for key, value in conf.items() if key != "equivalence_prior_run"}
     mapping = conf.get("daily_inputs", (params or {}).get("daily_inputs", {}))
     if not isinstance(mapping, dict):
         raise AirflowFailException("daily_inputs는 날짜별 객체여야 합니다.")
@@ -128,6 +132,10 @@ def _run_daily_batch(*, dag_run, data_interval_start=None, data_interval_end=Non
     if range_end_date != date(2019,10,31):
         raise AirflowFailException("range_end_date는 2019-10-31이어야 합니다.")
 
+    worker_options = {}
+    if conf.get("equivalence_prior_run") is not None:
+        worker_options["equivalence_prior_run"] = _required_text(conf, "equivalence_prior_run")
+
     # DAG import에 데이터 처리 라이브러리나 접속 설정을 로드하지 않는다.
     receipt = _call_runner(
         lake_root=lake_root,
@@ -135,6 +143,7 @@ def _run_daily_batch(*, dag_run, data_interval_start=None, data_interval_end=Non
         run_id=run_id,
         processed_date=processed_date,
         range_end_date=range_end_date,
+        **worker_options,
     )
     # 게시가 완료되어야 다음 날짜가 이전 태스크의 성공을 전제로 진행할 수 있다.
     status = receipt["status"]

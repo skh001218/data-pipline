@@ -13,7 +13,7 @@ import pytest
 from ingest import pg_incremental_publish as publisher, registered_candidate as adapter
 from ingest import silver, stage2_day_lake as lake, stage3_day_run as day_run
 from ingest.pg_publish import _INSERT_ORDER
-from lake_io import lock_key
+from lake_io import DatasetPolicy, LocalBackend, lock_key
 from test_stage2_silver import bronze_row
 
 
@@ -276,10 +276,10 @@ def boundaries(tmp_path, monkeypatch):
     return state
 
 
-def call(tmp_path, run_id, boundaries):
+def call(tmp_path, run_id, boundaries, **kwargs):
     return day_run.run_day(lake_root=tmp_path / "lake", output_dir=tmp_path / run_id,
                            run_id=run_id, processed_date=DAY, range_end_date=END,
-                           settings_provider=boundaries.load_settings)
+                           settings_provider=boundaries.load_settings, **kwargs)
 
 
 def test_gate_failure_and_identical_input_recompute(tmp_path, boundaries):
@@ -290,15 +290,24 @@ def test_gate_failure_and_identical_input_recompute(tmp_path, boundaries):
     assert failed["cleanup"]["status"] == "removed"
     assert state.published == [] and not state.schemas
     state.fail_gate = False
-    first = call(tmp_path, "day-first", boundaries)
+    first = call(tmp_path, "day-first", boundaries, equivalence_prior_run="day-fail")
     state.publishing = False
-    second = call(tmp_path, "day-again", boundaries)
+    second = call(tmp_path, "day-again", boundaries, equivalence_prior_run="day-first")
     assert first["status"] == second["status"] == "published"
     assert first["monthly_split"]["status"] == second["monthly_split"]["status"] == "already_complete"
     assert first["cleanup"]["status"] == second["cleanup"]["status"] == "removed"
     assert first["silver"]["receipt"]["counts"] == second["silver"]["receipt"]["counts"] == {
         "input": 2, "silver": 1, "quarantine": 0, "retransmission": 1,
     }
+    for receipt, prior in ((first, "day-fail"), (second, "day-first")):
+        gate = receipt["silver"]["receipt"]["equivalence"]
+        assert gate["prior_run"] == prior
+        assert gate["status"] == "passed"
+    backend = LocalBackend(tmp_path / "lake", policy=DatasetPolicy("real"))
+    for dataset in ("silver_events", "quarantine_silver"):
+        assert set(backend.list_versions(dataset, f"event_date={DAY}")) == {
+            "day-fail", "day-first", "day-again",
+        }
     assert state.published == ["day-first", "day-again"]
     first_rows, second_rows = list(state.copied.values())[-2:]
     assert first_rows == second_rows and len(first_rows) == 1
@@ -417,3 +426,23 @@ def test_cli_resource_hold_stops_before_run_day_and_settings(tmp_path, monkeypat
     run_day.assert_not_called()
     settings.assert_not_called()
     assert capsys.readouterr() == ("hold\n", "")
+
+
+def test_cli_forwards_equivalence_prior_run(tmp_path, monkeypatch):
+    runner = Mock(return_value={"status": "published"})
+    monkeypatch.setattr(day_run, "check_execution_resources", Mock())
+    monkeypatch.setattr(day_run, "run_day", runner)
+
+    assert day_run.main([
+        "--lake-root", str(tmp_path / "lake"),
+        "--output-dir", str(tmp_path / "output"),
+        "--run-id", "fixture-new",
+        "--processed-date", DAY.isoformat(),
+        "--range-end-date", END.isoformat(),
+        "--equivalence-prior-run", "fixture-prior",
+    ]) == 0
+
+    runner.assert_called_once_with(
+        lake_root=tmp_path / "lake", output_dir=tmp_path / "output", run_id="fixture-new",
+        processed_date=DAY, range_end_date=END, equivalence_prior_run="fixture-prior",
+    )
