@@ -64,6 +64,47 @@ def _observe_publish_error(backend, reader_id, dataset, partition, run_id, outpu
         pass
 
 
+def _equivalence_snapshot(backend, reader_id, partition, expected_run):
+    """검증된 public 읽기 안에서 행 수·정확 ID 집합·격리 이유만 메모리에 고정한다."""
+    snapshot = {}
+    for dataset in _DATASETS:
+        with backend.reading(reader_id, dataset, partition, verify=True) as (manifest, files):
+            if (manifest.dataset, manifest.partition, manifest.version) != (dataset, partition, expected_run):
+                raise ManifestError("동등성 비교 버전이 고정 실행과 다릅니다")
+            ids, reasons, count = set(), Counter(), 0
+            columns = ["source_event_id"] + (["reason_code"] if dataset == "quarantine_silver" else [])
+            for path in files:
+                with pq.ParquetFile(path) as parquet:
+                    for batch in parquet.iter_batches(batch_size=65536, columns=columns, use_threads=False):
+                        for row in batch.to_pylist():
+                            event_id = row["source_event_id"]
+                            if not isinstance(event_id, str) or not event_id or event_id in ids:
+                                raise ManifestError("동등성 비교 ID가 없거나 중복입니다")
+                            ids.add(event_id)
+                            count += 1
+
+                            if dataset == "quarantine_silver":
+                                reason = row["reason_code"]
+                                if not isinstance(reason, str) or not reason:
+                                    raise ManifestError("격리 사유가 없습니다")
+                                reasons[reason] += 1
+            snapshot[dataset] = (count, ids, reasons)
+    return snapshot
+
+
+def _compare_equivalence(before, after):
+    """ID 자체를 영수증에 노출하지 않고 모든 필수 비교의 참·거짓을 기록한다."""
+    return {
+        dataset: {
+            "prior_rows": before[dataset][0], "new_rows": after[dataset][0],
+            "row_count_equal": before[dataset][0] == after[dataset][0],
+            "source_event_id_set_equal": before[dataset][1] == after[dataset][1],
+            "quarantine_reason_counts_equal": before[dataset][2] == after[dataset][2],
+        }
+        for dataset in _DATASETS
+    }
+
+
 def publish_silver_day(
     backend: SilverDayBackend,
     *,
@@ -73,6 +114,7 @@ def publish_silver_day(
     run_id: str,
     day: date | str,
     expected_input_count: int | None = None,
+    equivalence_prior_run: str | None = None,
 ) -> SilverDayPublication:
     """두 게시를 각각 확인하고 변환에 사용한 결과 객체를 그대로 반환한다."""
     outputs = {
@@ -83,6 +125,11 @@ def publish_silver_day(
     try:
         for name in (reader_id, expected_run_id, run_id):
             validate_staging_name(name)
+        if equivalence_prior_run is not None:
+            validate_staging_name(equivalence_prior_run)
+            if equivalence_prior_run == run_id:
+                raise ValueError("이전 비교 버전과 새 run이 같습니다")
+            receipt["equivalence"] = {"status": "not_started", "prior_run": equivalence_prior_run}
         source_event_id(source_file_id, 1)
         if isinstance(day, str):
             day = date.fromisoformat(day)
@@ -146,6 +193,12 @@ def publish_silver_day(
                     raise ManifestError("같은 run의 silver 버전이 이미 존재합니다")
                 list_staging_parquets(backend, run_id, dataset, {})
 
+            # 두 게시 잠금을 잡은 상태에서 활성 이전본을 고정한다. 포인터 변경 후 다시 잡지 않는다.
+            if equivalence_prior_run is not None:
+                receipt["stage"] = "equivalence_baseline"
+                before = _equivalence_snapshot(backend, reader_id, partition, equivalence_prior_run)
+                receipt["equivalence"]["status"] = "baseline_fixed"
+
             receipt["stage"] = "write_candidates"
             paths = silver.write_silver_candidates(backend, run_id=run_id, day=day, result=result)
             receipt["stage"] = "validate_candidates"
@@ -184,6 +237,18 @@ def publish_silver_day(
                     ):
                         raise ManifestError("silver 게시 Parquet 스키마 불일치")
                 output["verified"] = True
+            if equivalence_prior_run is not None:
+                receipt["stage"] = "equivalence_compare"
+                after = _equivalence_snapshot(backend, reader_id, partition, run_id)
+                checks = _compare_equivalence(before, after)
+                passed = all(
+                    row[key] for row in checks.values()
+                    for key in ("row_count_equal", "source_event_id_set_equal", "quarantine_reason_counts_equal")
+                )
+                receipt["equivalence"].update(status="passed" if passed else "hold", datasets=checks)
+                del before, after
+                if not passed:
+                    raise ManifestError("재게시 silver 동등성 불일치")
             receipt["stage"] = "release_locks"
         receipt["stage"] = "complete"
         return {"silver": result, "receipt": receipt}

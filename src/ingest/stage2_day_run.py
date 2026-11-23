@@ -79,7 +79,7 @@ def _settings():
 
 
 def _publish_silver(lake_root, *, settings, reader_id, source_file_id, expected_run_id, run_id,
-                    day, expected_input_count):
+                    day, expected_input_count, equivalence_prior_run=None):
     # 두 게시 동안 전용 autocommit 잠금 연결을 유지하고 반환 뒤 정확히 닫는다.
     from psycopg import connect
     from lake_io import DatasetPolicy
@@ -94,6 +94,7 @@ def _publish_silver(lake_root, *, settings, reader_id, source_file_id, expected_
             backend, reader_id=reader_id, source_file_id=source_file_id,
             expected_run_id=expected_run_id, run_id=run_id, day=day,
             expected_input_count=expected_input_count,
+            equivalence_prior_run=equivalence_prior_run,
         )
 
 
@@ -646,7 +647,7 @@ def _new_receipt(run_id):
     }
 
 
-def _execute(pg, lake_root, run_id, output, receipt):
+def _execute(pg, lake_root, run_id, output, receipt, *, equivalence_prior_run=None):
     preflight_passed = False
     preparation_started = False
     publication_started = False
@@ -659,6 +660,7 @@ def _execute(pg, lake_root, run_id, output, receipt):
             result = _publish_silver(
                 lake_root, settings=pg.settings, reader_id=run_id, source_file_id=SOURCE_FILE_ID, expected_run_id=BRONZE_RUN,
                 run_id=run_id, day=DAY, expected_input_count=EXPECTED_INPUT_COUNT,
+                equivalence_prior_run=equivalence_prior_run,
             )
             receipt["silver"].update(status="published", receipt=result["receipt"])
             silver = result["silver"]
@@ -696,6 +698,12 @@ def _execute(pg, lake_root, run_id, output, receipt):
             partial = getattr(error, "receipt", None)
             if partial is not None:
                 receipt["silver"]["receipt"] = partial
+                if "equivalence" in partial:
+                    # 검증된 새 lake 게시와 DW 미착수 HOLD를 서로 다른 사실로 남긴다.
+                    receipt["status"] = "hold"
+                    if all(row["status"] == "published" and row["verified"]
+                           for row in partial["datasets"].values()):
+                        receipt["silver"]["status"] = "published"
 
     if receipt["status"] == "hold":
         receipt["cleanup"]["status"] = "preserved"
@@ -785,9 +793,14 @@ def main(argv=None):
     parser.add_argument("--lake-root", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--run-id", required=True)
+    parser.add_argument("--equivalence-prior-run")
     args = parser.parse_args(argv)
     if _RUN_ID.fullmatch(args.run_id) is None:
         parser.error("run ID는 1~63자의 ASCII 이름이어야 합니다")
+    if args.equivalence_prior_run is not None and (
+            _RUN_ID.fullmatch(args.equivalence_prior_run) is None
+            or args.equivalence_prior_run == args.run_id):
+        parser.error("이전 비교 버전은 새 run과 다른 유효 이름이어야 합니다")
 
     receipt = _new_receipt(args.run_id)
     started = monotonic()
@@ -803,7 +816,8 @@ def main(argv=None):
             try:
                 with _step(receipt, "settings"):
                     pg = _PgDay(_settings(), receipt)
-                _execute(pg, lake_root, args.run_id, output, receipt)
+                _execute(pg, lake_root, args.run_id, output, receipt,
+                         equivalence_prior_run=args.equivalence_prior_run)
             except BaseException as error:
                 receipt.update(_error_details(error))
             finally:
