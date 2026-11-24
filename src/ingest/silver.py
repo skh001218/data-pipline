@@ -123,6 +123,29 @@ def prepare_silver_rows(
     극단값 기준은 호출자가 지정한 가격 상한으로, 상한을 초과할 때 표시한다.
     consume_rows를 켜면 호출자가 소유한 리스트를 사용하며 처리한 슬롯을 None으로 바꾼다.
     """
+    return prepare_silver_rows_for_mode(
+        rows,
+        mode="real",
+        day=day,
+        allowed_event_types=allowed_event_types,
+        price_extreme_threshold=price_extreme_threshold,
+        consume_rows=consume_rows,
+    )
+
+
+def prepare_silver_rows_for_mode(
+    rows: Iterable[dict],
+    *,
+    mode: str,
+    day: date | str,
+    allowed_event_types: Collection[str],
+    price_extreme_threshold: Decimal | str | int | float | None = None,
+    consume_rows: bool = False,
+) -> SilverResult:
+    """명시한 모드와 출처가 일치하는 행을 같은 규칙으로 분류한다."""
+    if mode not in ("real", "fault_test"):
+        raise ValueError("silver mode는 real 또는 fault_test여야 합니다")
+
     if isinstance(day, str):
         day = date.fromisoformat(day)
     threshold = None if price_extreme_threshold is None else Decimal(str(price_extreme_threshold))
@@ -138,9 +161,9 @@ def prepare_silver_rows(
     seen_ids: dict[str, tuple] = {}
     first_by_content: dict[tuple, dict] = {}
     for original in rows:
-        # 비실데이터 행이 같은 ID의 재전송으로 건너뛰어지기 전에 거부한다.
-        if original.get("data_origin") != "real":
-            raise ValueError("silver 입력의 data_origin은 real이어야 합니다")
+        # ID 재전송을 건너뛰기 전에 모드와 원본 출처가 일치하는지 확인한다.
+        if original.get("data_origin") != mode:
+            raise ValueError(f"silver 입력의 data_origin은 {mode}이어야 합니다")
         result.input_count += 1
         event_id = original["source_event_id"]
         content = tuple(original.get(name) for name in _ORIGINAL_FIELDS)
