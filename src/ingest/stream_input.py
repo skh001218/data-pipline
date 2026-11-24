@@ -26,7 +26,8 @@ def _topic(run_generation):
     return topic
 
 
-def build_kafka_stream_source(spark, *, bootstrap_servers, run_generation, start_offset):
+def build_kafka_stream_source(spark, *, bootstrap_servers, run_generation, start_offset,
+                              max_offsets_per_trigger=None):
     """검증 뒤 runtime builder를 실행한다. load()는 네트워크 가능한 경계다.
 
     스트림 시작·checkpoint·게시·브로커 관리는 호출자가 별도로 담당한다.
@@ -38,14 +39,21 @@ def build_kafka_stream_source(spark, *, bootstrap_servers, run_generation, start
         raise ValueError('expected explicit single loopback Kafka broker')
     if type(start_offset) is not int or start_offset < 0:
         raise ValueError('invalid captured Kafka start offset')
-    return (spark.readStream.format('kafka')
+    if (max_offsets_per_trigger is not None
+            and (type(max_offsets_per_trigger) is not int
+                 or not 1 <= max_offsets_per_trigger <= (1 << 63) - 1)):
+        raise ValueError('invalid max_offsets_per_trigger')
+    builder = (spark.readStream.format('kafka')
             .option('kafka.bootstrap.servers', bootstrap_servers)
             .option('assign', json.dumps({topic: [0]}))
             .option('startingOffsets', json.dumps({topic: {'0': start_offset}}))
             .option('failOnDataLoss', 'true')
             # 비트랜잭션 재생 producer의 저장 레코드를 그대로 읽는다.
-            .option('kafka.isolation.level', 'read_uncommitted')
-            .load())
+            .option('kafka.isolation.level', 'read_uncommitted'))
+    # 생략하면 기존 호출자의 builder 옵션을 바꾸지 않는다.
+    if max_offsets_per_trigger is not None:
+        builder = builder.option('maxOffsetsPerTrigger', str(max_offsets_per_trigger))
+    return builder.load()
 
 
 def _normalize_record(topic, partition, offset, key, value, timestamp_ms,
