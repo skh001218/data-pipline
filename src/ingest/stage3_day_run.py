@@ -322,6 +322,13 @@ def _numeric_quality_report(backend, reader_id, day, bronze, prepared):
     from . import silver
 
     denominator = bronze.input_count
+    # 소비 경로는 원본 전체 집계를 넘기며 기존 호출은 보유한 원본에서 같은 값을 계산한다.
+    missing_counts = getattr(bronze, "original_field_missing_counts", None)
+    if missing_counts is None:
+        missing_counts = {
+            field: sum(silver._is_missing(row.get(field)) for row in bronze.rows)
+            for field in silver._ORIGINAL_FIELDS
+        }
     report = {
         "status": "hold" if (prepared.silver_count == 0 or prepared.quarantine_count * 100 > denominator) else "passed",
         "bronze_rows": denominator, "silver_rows": prepared.silver_count,
@@ -329,8 +336,7 @@ def _numeric_quality_report(backend, reader_id, day, bronze, prepared):
         "quarantine_rate": prepared.quarantine_count / denominator if denominator else None,
         "quarantine_reason_counts": dict(prepared.quarantine_reason_counts),
         "field_missing": {
-            field: {"count": sum(silver._is_missing(row.get(field)) for row in bronze.rows),
-                    "denominator": denominator}
+            field: {"count": missing_counts[field], "denominator": denominator}
             for field in silver._ORIGINAL_FIELDS
         },
         "previous_day_change_rate": None, "previous_day_rows": None,

@@ -2,7 +2,7 @@
 
 from collections import Counter
 from contextlib import ExitStack
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import date
 from pathlib import Path
 from typing import TypedDict
@@ -160,8 +160,13 @@ def publish_silver_day(
             raise ManifestError("bronze D 입력 행 수 불일치")
 
         receipt["stage"] = "prepare_silver"
+        # 검증을 마친 원본 전체에서 재전송을 포함한 필드별 결측을 소비 전에 집계한다.
+        bronze = replace(bronze, original_field_missing_counts={
+            field: sum(silver._is_missing(row.get(field)) for row in bronze.rows)
+            for field in silver._ORIGINAL_FIELDS
+        })
         result = silver.prepare_silver_rows(
-            bronze.rows, day=day, allowed_event_types=_ALLOWED_EVENT_TYPES,
+            bronze.rows, day=day, allowed_event_types=_ALLOWED_EVENT_TYPES, consume_rows=True,
         )
         if not bronze.input_count == result.input_count == (
             result.silver_count + result.quarantine_count + result.retransmission_count
