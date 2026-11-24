@@ -139,12 +139,12 @@ def _normalized_df(spark, store, offsets, *, physical=1, topic=None, partition=0
     schema = StructType([
         StructField("topic", StringType()), StructField("partition", LongType()),
         StructField("offset", LongType()), StructField("eid", StringType()),
-        StructField("t", LongType()), StructField("kafka_ts", LongType()),
+        StructField("t_us", LongType()), StructField("kafka_ts_us", LongType()),
         StructField("cat", StringType()), StructField("bad", BooleanType()),
         StructField("gen", StringType()),
     ])
     rows = [(store.topic if topic is None else topic, partition, offset,
-             "synthetic-" + str(offset), 120 + offset, 180, "fixture", False,
+             "synthetic-" + str(offset), (120 + offset) * 1_000_000, 180_000_000, "fixture", False,
              "foreign-generation" if offset == wrong_generation_at else store.run_generation)
             for offset in offsets]
     return spark.createDataFrame(rows, schema).repartition(physical)
@@ -193,7 +193,7 @@ def test_native_foreach_stage_commit_replay_empty(foreach_spark, foreach_store):
     ledger = sorted(after["batch_ledger"], key=lambda r: r["commit_seq"])
     assert [(r["lo"], r["hi"], r["count"], r["empty"]) for r in ledger] == [
         (0, 3, 4, False), (None, None, 0, True)]
-    assert ledger[1]["f_prev"] == ledger[0]["f_new"] == ledger[1]["f_new"]
+    assert ledger[1]["f_prev_us"] == ledger[0]["f_new_us"] == ledger[1]["f_new_us"]
 
 
 @_NATIVE
