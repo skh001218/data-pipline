@@ -14,6 +14,8 @@ if TYPE_CHECKING:
 
 
 _COLUMNS = ('topic', 'partition', 'offset', 'eid', 't_us', 'kafka_ts_us', 'cat', 'bad', 'gen')
+_RAW_COLUMNS = ('raw_key_b64', 'raw_value_b64', 'kafka_timestamp_ms',
+                'wire_payload_json', 'event_type', 'data_origin')
 _RECORD_COLUMNS = ('offset', 'eid', 't_us', 'kafka_ts_us', 'cat', 'bad', 'gen')
 
 
@@ -37,11 +39,18 @@ def _validate_schema(batch_df):
         't_us': (IntegerType, LongType), 'kafka_ts_us': (IntegerType, LongType),
         'cat': (StringType,), 'bad': (BooleanType,), 'gen': (StringType,),
     }
+    raw = set(_RAW_COLUMNS).intersection(name.casefold() for name in names)
+    if raw and not set(_RAW_COLUMNS).issubset(names):
+        raise ValueError('incomplete raw Kafka metadata columns')
+    if raw:
+        expected.update({name: (StringType,) for name in _RAW_COLUMNS})
+        expected['kafka_timestamp_ms'] = (IntegerType, LongType)
     if any(type(field.dataType) not in expected[field.name]
            for field in fields if field.name in expected):
         raise ValueError('invalid normalized column type')
     if batch_df.isStreaming:
         raise ValueError('expected a static microbatch DataFrame')
+    return _RAW_COLUMNS if raw else ()
 
 
 def _driver_bounds(batch_df, store):
@@ -74,8 +83,8 @@ def _driver_bounds(batch_df, store):
 
 
 def _stage_partition(rows, *, connection_factory, store, batch_id,
-                     stage_batch_size, driver_min, driver_max):
-    from ingest.stream_store import stage_stream_records
+                     stage_batch_size, driver_min, driver_max, raw_columns=()):
+    from ingest.stream_store import stage_stream_records, _validate_raw_metadata
 
     connection = None
     try:
@@ -97,7 +106,10 @@ def _stage_partition(rows, *, connection_factory, store, batch_id,
                     raise ValueError('executor offset outside driver range')
                 if row['gen'] != store.run_generation:
                     raise ValueError('executor generation mismatch')
-                records.append({name: row[name] for name in _RECORD_COLUMNS})
+                record = {name: row[name] for name in _RECORD_COLUMNS + raw_columns}
+                # 값 검증도 첫 worker 연결을 열기 전에 끝낸다.
+                _validate_raw_metadata(record)
+                records.append(record)
             # Source7의 payload 검증·분류 정책은 기존 store/kernel이 그대로 담당한다.
             if connection is None:
                 connection = connection_factory()
@@ -126,17 +138,17 @@ def make_stream_foreach_batch(*, connection_factory, store: StreamStore,
         from ingest.stream_store import commit_stream_batch
 
         _integer(batch_id, 'batch_id')
-        _validate_schema(batch_df)
+        raw_columns = _validate_schema(batch_df)
         lo, hi, count = _driver_bounds(batch_df, store)
         if count:
             def stage_partition(rows):
                 _stage_partition(
                     rows, connection_factory=connection_factory, store=store,
                     batch_id=batch_id, stage_batch_size=stage_batch_size,
-                    driver_min=lo, driver_max=hi,
+                    driver_min=lo, driver_max=hi, raw_columns=raw_columns,
                 )
 
-            batch_df.select(*_COLUMNS).foreachPartition(stage_partition)
+            batch_df.select(*(_COLUMNS + raw_columns)).foreachPartition(stage_partition)
         # foreachPartition의 동기 완료 뒤에만 최종 원자 트랜잭션에 진입한다.
         connection = connection_factory()
         try:

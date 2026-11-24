@@ -417,3 +417,78 @@ def test_native_pg_microsecond_timestamp_precision(native_store):
     assert [r['record'] for r in sorted(state['received_records'], key=lambda r: r['offset'])] == records
     # LIKE INCLUDING ALL도 generated 열을 복제한다. 기존 교체 OID 시험은 정확한
     # 관계 원장 대조와 DROP ... RESTRICT를 그대로 유지하며 우회 정리를 하지 않는다.
+
+
+def _assert_input_raw_roundtrip(connection, store, raw_records):
+    """새 부모 input fixture만 호출: bytea와 JSONB의 전 raw 키를 독립 비교한다."""
+    import base64
+    import json
+    from datetime import datetime, timezone
+    from psycopg import sql
+
+    expected = []
+    for offset, (key, value) in enumerate(raw_records):
+        # 원문 고정 fixture의 기대값이며 production parser를 호출하지 않는다.
+        payload = json.loads(value) if offset in (0, 2, 3) else None
+        expected.append(dict(
+            offset=offset, eid="a" * 64 if offset == 0 else None,
+            t_us=120_000_001 if offset == 0 else None, kafka_ts_us=180_001_000,
+            cat="__missing_category_id__" if offset == 0 else None,
+            bad=offset != 0, gen=store.run_generation,
+            raw_key_b64=None if key is None else base64.b64encode(key).decode("ascii"),
+            raw_value_b64=None if value is None else base64.b64encode(value).decode("ascii"),
+            kafka_timestamp_ms=180001, wire_payload_json=payload,
+            event_type="purchase" if offset == 0 else None, data_origin="replay"))
+    for table in ("stage_batch", "received_records"):
+        rows = connection.execute(sql.SQL(
+            'SELECT record, raw_key, raw_value, t_us, kafka_ts_us, event_ts, kafka_ts '
+            'FROM {} ORDER BY "offset"'
+        ).format(sql.Identifier(store.schema, table))).fetchall()
+        assert len(rows) == 5
+        for offset, (record, key, value, t_us, kafka_ts_us, event_ts, kafka_ts) in enumerate(rows):
+            # DB의 JSON 문자열만 역직렬화한다. 기대 dict는 고정 JSON bytes에서 왔다.
+            actual = dict(record)
+            encoded_payload = actual["wire_payload_json"]
+            assert encoded_payload is None or isinstance(encoded_payload, str)
+            actual["wire_payload_json"] = (None if encoded_payload is None
+                                            else json.loads(encoded_payload))
+            assert actual == expected[offset]
+            assert (None if key is None else bytes(key),
+                    None if value is None else bytes(value)) == raw_records[offset]
+            assert t_us == (120_000_001 if offset == 0 else None)
+            assert kafka_ts_us == 180_001_000
+            assert event_ts == (datetime(1970, 1, 1, 0, 2, 0, 1, tzinfo=timezone.utc)
+                                if offset == 0 else None)
+            assert kafka_ts == datetime(1970, 1, 1, 0, 3, 0, 1000, tzinfo=timezone.utc)
+    state = _snapshot(connection, store)
+    assert [(r["offset"], r["classification"]) for r in sorted(
+        state["received_records"], key=lambda r: r["offset"])] == [
+            (0, "accepted"), (1, "malformed"), (2, "malformed"),
+            (3, "malformed"), (4, "malformed")]
+    assert state["stream_events"][0]["record"]["event_type"] == "purchase"
+    assert json.loads(state["stream_events"][0]["record"]["wire_payload_json"])["price"] == "001.2300"
+    assert {(r["metric"], r["dim"], r["value"]) for r in state["stream_metrics"]} == {
+        ("events", "", 1), ("events_by_cat", "__missing_category_id__", 1)}
+    # 다음 metadata 검증에는 실제 저장된 문자열 record를 사용한다.
+    return [r["record"] for r in sorted(state["received_records"], key=lambda r: r["offset"])]
+
+
+def _assert_input_raw_rejections(connection, store, good):
+    """부모 native 전용: metadata 오류 때 기존 6표가 불변인지 확인한다."""
+    from ingest.stream_store import stage_stream_records
+    before = _snapshot(connection, store)
+    defects = [dict(good, data_origin="real"), dict(good, kafka_timestamp_ms=True),
+               dict(good, kafka_timestamp_ms=-1), dict(good, kafka_timestamp_ms=180000),
+               dict(good, kafka_timestamp_ms="180001"), dict(good, raw_key_b64="%%%"),
+               dict(good, raw_value_b64="YQ==\n"), dict(good, raw_value_b64=1),
+               dict(good, wire_payload_json={}), dict(good, event_type=1)]
+    for name in ("raw_key_b64", "raw_value_b64", "kafka_timestamp_ms",
+                 "wire_payload_json", "event_type", "data_origin"):
+        partial = dict(good)
+        del partial[name]
+        defects.append(partial)
+    for record in defects:
+        with pytest.raises(ValueError):
+            stage_stream_records(connection, store, batch_id=1,
+                                 records=[dict(record, offset=5)])
+        assert _snapshot(connection, store) == before
