@@ -1,4 +1,4 @@
-"""Stage 3 CLI가 새 날짜를 시작하기 전에 C1 자원 조건을 확인한다."""
+"""다음 실행의 개발 우선 자원 예산과 날짜/태스크 사이의 PG·가용량을 확인한다."""
 
 import json
 import os
@@ -8,7 +8,7 @@ import subprocess
 
 
 _BASELINE_ENV = "ELP_STAGE3_EXECUTION_GUARD_JSON"
-_MIN_AVAILABLE_BYTES = 1_610_612_736
+_MIN_AVAILABLE_BYTES = 3_221_225_472
 _INSPECT_FORMAT = (
     '{"Id":{{json .Id}},"RestartCount":{{json .RestartCount}},'
     '"State":{"Running":{{json .State.Running}},"OOMKilled":{{json .State.OOMKilled}},'
@@ -26,6 +26,45 @@ def _unique_json_object(pairs):
     if len(fields) != len(pairs):
         raise ValueError("JSON 필드가 중복됩니다")
     return fields
+
+
+def calculate_execution_budget(*, mem_available_bytes, mem_total_bytes,
+                               pg_connections=0, work_mem_bytes=0,
+                               maintenance_work_mem_bytes=0,
+                               separate_service_caps=(), installation_only=False) -> dict:
+    """향후 실행 묶음의 강제 상한을 산정한다. 호출자가 cgroup에 적용해야 한다.
+
+    기존 서비스 현재 사용량/과거 PG peak는 MemAvailable에 다시 가산하지 않는다.
+    이 함수는 프로세스를 기동·종료하지 않으며 실규모 적합성을 보장하지 않는다.
+    """
+    values = (mem_available_bytes, mem_total_bytes, pg_connections,
+              work_mem_bytes, maintenance_work_mem_bytes)
+    if any(type(v) is not int or v < 0 for v in values):
+        raise ResourceHold("자원 입력은 비음수 정수여야 합니다")
+    if (mem_total_bytes == 0 or mem_available_bytes > mem_total_bytes
+            or type(installation_only) is not bool
+            or not isinstance(separate_service_caps, (tuple, list))
+            or any(type(v) is not int or v < 0 for v in separate_service_caps)):
+        raise ResourceHold("자원 입력 또는 새 서비스 상한을 확인할 수 없습니다")
+    g = 1024 ** 3
+    system = max(4*g, (mem_total_bytes+3)//4)
+    # 순차 설치에는 별도의 엔진 묶음 증가 예산을 요구하지 않는다.
+    if installation_only:
+        if separate_service_caps or mem_available_bytes-system < g:
+            raise ResourceHold("순차 1GiB 설치를 위한 시스템 여유가 부족합니다")
+        pg_growth = other_growth = new_caps = 0
+        cap = g
+    else:
+        pg_growth = max(g, pg_connections*work_mem_bytes*4 + maintenance_work_mem_bytes)
+        other_growth = g
+        new_caps = sum(separate_service_caps)
+        cap = min(8*g, ((mem_available_bytes-system-pg_growth-other_growth-new_caps)//g)*g)
+        if cap < g:
+            raise ResourceHold("새 처리 묶음에 배분할 1GiB 이상의 여유가 없습니다")
+    return {"cap_bytes": cap, "system_reserve_bytes": system,
+            "pg_growth_bytes": pg_growth, "other_growth_bytes": other_growth,
+            "separate_service_caps_bytes": new_caps, "swap_max_bytes": 0,
+            "oom_group": True, "installation_only": installation_only}
 
 
 def check_execution_resources() -> dict:
@@ -65,7 +104,7 @@ def check_execution_resources() -> dict:
     except (OSError, ValueError):
         raise ResourceHold("가용 메모리를 확인할 수 없습니다") from None
     if available_bytes < _MIN_AVAILABLE_BYTES:
-        raise ResourceHold("가용 메모리가 1.5 GiB 미만입니다")
+        raise ResourceHold("가용 메모리가 3 GiB 미만이므로 다음 배치/날짜를 보류합니다")
 
     # 지정된 컨테이너의 상태 필드만 읽고 제한 시간은 이 조회에만 적용한다.
     try:
