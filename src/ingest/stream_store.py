@@ -8,6 +8,8 @@ SQL 배치: 아래 TABLES의 여섯 표만 생성한다. 시간은 kernel과 같
 microseconds(bigint)이며 각 표는 query_name과 progress 외래 키로 동일 세대를 한정한다.
 정규화 원문은 record 열에 보존한다.
 """
+import base64
+import binascii
 from dataclasses import dataclass
 import json
 import re
@@ -115,6 +117,14 @@ _LAYOUT = {
         PRIMARY KEY (query_name, batch_id)
     """,
 }
+
+
+# 새 스키마 생성 정의에만 추가한다. 기존 객체 ALTER는 수행하지 않는다.
+for _raw_table in ('stage_batch', 'received_records'):
+    for _raw_name in ('raw_key', 'raw_value'):
+        _LAYOUT[_raw_table] += (
+            f", {_raw_name} bytea GENERATED ALWAYS AS "
+            f"(decode(record->>'{_raw_name}_b64', 'base64')) STORED")
 
 
 def _timestamp_us(column):
@@ -300,6 +310,40 @@ def create_stream_store(connection: Connection, *, schema, owner_token, query_na
     return store
 
 
+_RAW_COLUMNS = frozenset(('raw_key_b64', 'raw_value_b64', 'kafka_timestamp_ms',
+                          'wire_payload_json', 'event_type', 'data_origin'))
+
+
+def _validate_raw_metadata(record):
+    present = _RAW_COLUMNS.intersection(record)
+    if not present:
+        return
+    if present != _RAW_COLUMNS:
+        raise ValueError('incomplete raw Kafka metadata')
+    ms = record['kafka_timestamp_ms']
+    _nonnegative(ms, 'Kafka timestamp milliseconds')
+    if (type(record.get('kafka_ts_us')) is not int
+            or ms * 1000 != record['kafka_ts_us']
+            or record['data_origin'] != 'replay'):
+        raise ValueError('invalid raw Kafka origin/timestamp')
+    for name in ('wire_payload_json', 'event_type'):
+        if record[name] is not None and not isinstance(record[name], str):
+            raise ValueError('invalid raw Kafka metadata type')
+    for name in ('raw_key_b64', 'raw_value_b64'):
+        value = record[name]
+        if value is None:
+            continue
+        if not isinstance(value, str):
+            raise ValueError('invalid raw Kafka base64 type')
+        try:
+            decoded = base64.b64decode(value, validate=True)
+        except (ValueError, binascii.Error):
+            raise ValueError('invalid raw Kafka base64') from None
+        # 비정규 padding과 pad bit까지 거부해 정확한 ASCII 표현을 보장한다.
+        if base64.b64encode(decoded).decode('ascii') != value:
+            raise ValueError('invalid raw Kafka base64 representation')
+
+
 def _snapshot_records(records, store):
     # JSON 직렬화를 SQL 진입 전에 끝내고 원입력과 분리한다. 상충 재시도는 거부한다.
     unique = {}
@@ -311,6 +355,7 @@ def _snapshot_records(records, store):
         if not isinstance(record, dict) or 'offset' not in record:
             raise ValueError("record must be a normalized mapping")
         _nonnegative(record['offset'], 'offset')
+        _validate_raw_metadata(record)
         try:
             encoded = json.dumps(record, sort_keys=True, allow_nan=False, ensure_ascii=False)
         except (TypeError, ValueError) as exc:
@@ -375,6 +420,7 @@ def _stage_rows(cur, store, batch_id):
                 or r['record'].get('offset') != r['offset']):
             raise ValueError("stage scope/record mismatch")
         _nonnegative(r['offset'], 'offset')
+        _validate_raw_metadata(r['record'])
         rows.append(r['record'])
     return rows
 
