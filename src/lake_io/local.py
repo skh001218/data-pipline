@@ -257,11 +257,15 @@ class LocalBackend:
         return final
 
     # ---- data: staging → 버전 디렉터리 → 포인터 ----
-    def staging_dir(self, dataset: str, partition: str, run_id: str) -> Path:
+    def staging_dir(self, dataset: str, partition: str, run_id: str, *,
+                    exclusive: bool = False) -> Path:
         _check_name(dataset, partition, run_id)
         self.policy.validate_write("staging", dataset)
         d = self._data_path(self.data / "_staging" / run_id / dataset / partition)
-        d.mkdir(parents=True, exist_ok=True)
+        if type(exclusive) is not bool:
+            raise ValueError("exclusive는 bool이어야 합니다")
+        # 독점 생성은 실제 leaf mkdir에서 기존 빈 디렉터리도 원자적으로 거부한다.
+        d.mkdir(parents=True, exist_ok=not exclusive)
         return d
 
     def _version_dir(self, dataset: str, partition: str, version: str) -> Path:
