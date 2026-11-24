@@ -48,6 +48,8 @@ class StreamStore:
 _LAYOUT = {
     "progress": """
         query_name text PRIMARY KEY, run_generation text NOT NULL,
+        checkpoint_generation text NOT NULL CHECK (checkpoint_generation = run_generation),
+        start_intent_us bigint CHECK (start_intent_us >= 0),
         topic text NOT NULL, "partition" integer NOT NULL CHECK ("partition" = 0),
         start_offset bigint NOT NULL CHECK (start_offset >= 0),
         next_offset bigint NOT NULL CHECK (next_offset >= start_offset),
@@ -296,11 +298,11 @@ def create_stream_store(connection: Connection, *, schema, owner_token, query_na
                     sql.Identifier(schema, name), body))
             cur.execute(sql.SQL('INSERT INTO {} (query_name, run_generation, topic, '
                 '"partition", start_offset, next_offset, commit_seq, status, '
-                'window_us, horizon_us, future_tolerance_us) '
-                "VALUES (%s,%s,%s,0,%s,%s,0,'running',%s,%s,%s)").format(
+                'window_us, horizon_us, future_tolerance_us, checkpoint_generation) '
+                "VALUES (%s,%s,%s,0,%s,%s,0,'running',%s,%s,%s,%s)").format(
                     sql.Identifier(schema, 'progress')),
                 (query_name, run_generation, topic, start_offset, start_offset,
-                 window_us, horizon_us, future_tolerance_us))
+                 window_us, horizon_us, future_tolerance_us, run_generation))
             namespace, relations = _catalog(cur, schema)
             store = StreamStore(schema, namespace['schema_oid'], namespace['owner'],
                                 marker, {r['relname']: r['oid'] for r in relations},
@@ -570,4 +572,72 @@ def finalize_stream(connection: Connection, store: StreamStore, *,
                     _execute(cur, store, """UPDATE {progress} SET boundary_us = %s,
                         status = 'finalized' WHERE query_name = %s""", (boundary_us, store.query_name))
                     result = dict(status='finalized')
+    return result
+
+
+
+def begin_stream_start(connection, store, *, manifest_identity, checkpoint_identity,
+                       spark_metadata_present, checkpoint_last_batch, now_us,
+                       checkpoint_offsets_batch0_present=False) -> dict:
+    """실제 serving 상태를 잠금 아래 판정하고 intent COMMIT 뒤에만 반환한다."""
+    from ingest.stream_checkpoint import (CheckpointHoldError, _hold, _int64,
+                                         evaluate_checkpoint_start)
+    if not _int64(now_us) or connection.autocommit is not True:
+        _hold()
+    try:
+        _idle(connection)
+    except ValueError:
+        _hold()
+    with connection.transaction():
+        with connection.cursor(row_factory=dict_row) as cur:
+            try:
+                p = _locked_progress(cur, store)
+            except (ValueError, RuntimeError):
+                raise CheckpointHoldError("checkpoint start HOLD") from None
+            if p.get('status') not in ('running', 'finalized'):
+                _hold()
+            intent = p.get('start_intent_us')
+            # 새 열이 없는 기존 스키마를 빈 최초 상태로 오인하지 않는다.
+            if 'start_intent_us' not in p or (intent is not None and not _int64(intent)):
+                _hold()
+            serving_identity = dict(run_generation=p['run_generation'],
+                query_name=p['query_name'], topic=p['topic'], start_offset=p['start_offset'],
+                serving_schema_oid=store.schema_oid,
+                checkpoint_generation=p.get('checkpoint_generation'))
+            summary = _execute(cur, store, """SELECT count(*) AS ledger_count,
+                max(batch_id) AS last_batch, min(commit_seq) AS first_seq,
+                max(commit_seq) AS last_seq FROM {batch_ledger}""").fetchone()
+            events = _execute(cur, store,
+                'SELECT EXISTS (SELECT 1 FROM {stream_events}) AS present').fetchone()
+            if summary is None or events is None or type(events.get('present')) is not bool:
+                _hold()
+            count = summary['ledger_count']
+            if (not _int64(count) or not _int64(p['commit_seq'])
+                    or count != p['commit_seq']
+                    or (count == 0 and (summary['last_batch'] is not None
+                        or summary['first_seq'] is not None or summary['last_seq'] is not None))
+                    or (count > 0 and (summary['first_seq'] != 1
+                        or summary['last_seq'] != count))):
+                _hold()
+            # 기존 장부의 scope·연속 진행 검사도 재사용한다. 없는 상태는 보정하지 않는다.
+            try:
+                _coverage(cur, store, p, p['next_offset'])
+            except (ValueError, TypeError):
+                raise CheckpointHoldError("checkpoint start HOLD") from None
+            decision = evaluate_checkpoint_start(manifest_identity=manifest_identity,
+                serving_identity=serving_identity, checkpoint_identity=checkpoint_identity,
+                start_intent=intent is not None,
+                spark_metadata_present=spark_metadata_present,
+                ledger_last_batch=summary['last_batch'],
+                checkpoint_last_batch=checkpoint_last_batch,
+                ledger_empty=count == 0, stream_events_empty=not events['present'],
+                finalized=p['status'] == 'finalized',
+                checkpoint_offsets_batch0_present=checkpoint_offsets_batch0_present)
+            if intent is None:
+                _execute(cur, store, """UPDATE {progress} SET start_intent_us = %s
+                    WHERE query_name = %s""", (now_us, store.query_name))
+                intent = now_us
+            result = dict(decision=decision, start_intent_us=intent)
+    # transaction 문맥 종료가 실제 COMMIT이다. COMMIT/rollback 예외는 전파된다.
+    _idle(connection)
     return result
