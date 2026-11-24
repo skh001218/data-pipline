@@ -13,8 +13,8 @@ if TYPE_CHECKING:
     from ingest.stream_store import StreamStore
 
 
-_COLUMNS = ('topic', 'partition', 'offset', 'eid', 't', 'kafka_ts', 'cat', 'bad', 'gen')
-_RECORD_COLUMNS = ('offset', 'eid', 't', 'kafka_ts', 'cat', 'bad', 'gen')
+_COLUMNS = ('topic', 'partition', 'offset', 'eid', 't_us', 'kafka_ts_us', 'cat', 'bad', 'gen')
+_RECORD_COLUMNS = ('offset', 'eid', 't_us', 'kafka_ts_us', 'cat', 'bad', 'gen')
 
 
 def _integer(value, name, *, minimum=0):
@@ -34,7 +34,7 @@ def _validate_schema(batch_df):
     expected = {
         'topic': (StringType,), 'partition': (IntegerType, LongType),
         'offset': (IntegerType, LongType), 'eid': (StringType,),
-        't': (IntegerType, LongType), 'kafka_ts': (IntegerType, LongType),
+        't_us': (IntegerType, LongType), 'kafka_ts_us': (IntegerType, LongType),
         'cat': (StringType,), 'bad': (BooleanType,), 'gen': (StringType,),
     }
     if any(type(field.dataType) not in expected[field.name]

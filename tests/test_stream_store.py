@@ -94,7 +94,7 @@ def native_store():
         assert store.run_generation == generation
         assert store.topic == "shop.events.replay." + generation
         assert store.partition == 0
-        assert (store.window_seconds, store.horizon_seconds, store.future_tolerance_seconds) == (60, 600, 300)
+        assert (store.window_us, store.horizon_us, store.future_tolerance_us) == (60_000_000, 600_000_000, 300_000_000)
         identity = _identity(connection, schema)
         relations = _relations(connection, store.schema_oid)
         assert identity == (store.schema_oid, store.owner, store.marker, store.owner)
@@ -140,8 +140,8 @@ def native_store():
 
 
 def _record(store, offset, *, bad=False):
-    return dict(offset=offset, eid="synthetic-" + str(offset), t=120 + offset,
-                kafka_ts=180, cat="fixture", bad=bad, gen=store.run_generation)
+    return dict(offset=offset, eid="synthetic-" + str(offset), t_us=(120 + offset) * 1_000_000,
+                kafka_ts_us=180_000_000, cat="fixture", bad=bad, gen=store.run_generation)
 
 
 def _commit(connection, store, batch_id, lo=None, hi=None, count=0):
@@ -181,16 +181,17 @@ def test_native_pg_idempotent_aggregation_and_finalize(native_store):
     stage_stream_records(connection, store, batch_id=1, records=[_record(store, 1)])
     assert _commit(connection, store, 1, 1, 1, 1)["status"] == "committed"
     state = _snapshot(connection, store)
-    metrics = {(r["window_start"], r["metric"], r["dim"]):
+    metrics = {(r["window_start_us"], r["metric"], r["dim"]):
                (r["value"], r["finalized"]) for r in state["stream_metrics"]}
-    assert metrics == {(120, "events", ""): (2, False),
-                       (120, "events_by_cat", "fixture"): (2, False)}
+    assert metrics == {(120_000_000, "events", ""): (2, False),
+                       (120_000_000, "events_by_cat", "fixture"): (2, False)}
     assert len(state["stream_events"]) == 2
     expected_records = [_record(store, 0), _record(store, 1)]
     for table in ("received_records", "stream_events"):
         assert sorted((r["record"] for r in state[table]), key=lambda r: r["offset"]) == expected_records
     assert sorted(r["classification"] for r in state["received_records"]) == ["accepted", "accepted"]
-    assert state["progress"][0]["boundary"] == -479
+    assert state["progress"][0]["time_unit"] == "us"
+    assert state["progress"][0]["boundary_us"] == -479_000_000
     assert _commit(connection, store, 0, 999, 999, 1)["status"] == "skipped"
     assert _snapshot(connection, store) == state
     assert finalize_stream(connection, store, end_offset_exclusive=3)["status"] == "not_ready"
@@ -203,20 +204,22 @@ def test_native_pg_idempotent_aggregation_and_finalize(native_store):
     assert _commit(connection, store, 3)["status"] == "committed"
     state = _snapshot(connection, store)
     assert state["stream_metrics"] == pending["stream_metrics"]
-    assert state["progress"][0]["boundary"] == -479
-    assert state["progress"][0]["max_event_time"] == 121
+    assert state["progress"][0]["time_unit"] == "us"
+    assert state["progress"][0]["boundary_us"] == -479_000_000
+    assert state["progress"][0]["max_event_time_us"] == 121_000_000
     assert state["progress"][0]["next_offset"] == 3
     ledger = sorted(state["batch_ledger"], key=lambda r: r["commit_seq"])
     assert [(r["lo"], r["hi"], r["count"], r["empty"]) for r in ledger] == [
         (0, 0, 1, False), (1, 1, 1, False), (2, 2, 1, False), (None, None, 0, True)]
-    assert [(r["f_prev"], r["f_new"]) for r in ledger] == [
-        (None, -480), (-480, -479), (-479, -479), (-479, -479)]
+    assert [(r["f_prev_us"], r["f_new_us"]) for r in ledger] == [
+        (None, -480_000_000), (-480_000_000, -479_000_000),
+        (-479_000_000, -479_000_000), (-479_000_000, -479_000_000)]
     assert len({r["commit_seq"] for r in ledger}) == 4
     assert sorted(r["classification"] for r in state["received_records"]) == [
         "accepted", "accepted", "malformed"]
     assert finalize_stream(connection, store, end_offset_exclusive=3)["status"] == "finalized"
     final = _snapshot(connection, store)
-    assert final["progress"][0]["boundary"] == 180
+    assert final["progress"][0]["boundary_us"] == 180_000_000
     assert final["progress"][0]["status"] == "finalized"
     assert all(r["finalized"] for r in final["stream_metrics"])
     assert finalize_stream(connection, store, end_offset_exclusive=3)["status"] == "already"
@@ -362,3 +365,55 @@ def test_native_pg_range_generation_oid_and_schema_fail_closed(native_store):
     assert _identity(connection, store.schema) == identity
     assert _relations(connection, store.schema_oid) == relations
     assert _snapshot(connection, store) == before
+
+
+def test_native_pg_microsecond_timestamp_precision(native_store):
+    """부모 전용: bigint와 UTC 표현의 1µs/999999µs를 독립 리터럴로 대조한다."""
+    from datetime import datetime, timezone
+    from psycopg import sql
+    from ingest.stream_store import stage_stream_records
+
+    connection, store = native_store
+    records = [dict(_record(store, 0), t_us=120_000_001, kafka_ts_us=180_000_001),
+               dict(_record(store, 1), t_us=120_999_999, kafka_ts_us=180_999_999)]
+    stage_stream_records(connection, store, batch_id=0, records=records)
+    assert _commit(connection, store, 0, 0, 1, 2)['status'] == 'committed'
+    utc = timezone.utc
+    # 기대 시각은 생산 변환 함수나 datetime 산술로 계산하지 않는다.
+    expected = [
+        (120_000_001, 180_000_001, datetime(1970, 1, 1, 0, 2, 0, 1, tzinfo=utc),
+         datetime(1970, 1, 1, 0, 3, 0, 1, tzinfo=utc)),
+        (120_999_999, 180_999_999, datetime(1970, 1, 1, 0, 2, 0, 999999, tzinfo=utc),
+         datetime(1970, 1, 1, 0, 3, 0, 999999, tzinfo=utc)),
+    ]
+    for table in ('stage_batch', 'received_records'):
+        rows = connection.execute(sql.SQL(
+            'SELECT t_us, kafka_ts_us, event_ts, kafka_ts FROM {} ORDER BY "offset"'
+        ).format(sql.Identifier(store.schema, table))).fetchall()
+        assert rows == expected
+    events = connection.execute(sql.SQL(
+        'SELECT event_time_us, event_time FROM {} ORDER BY "offset"'
+    ).format(sql.Identifier(store.schema, 'stream_events'))).fetchall()
+    assert events == [(120_000_001, datetime(1970, 1, 1, 0, 2, 0, 1, tzinfo=utc)),
+                      (120_999_999, datetime(1970, 1, 1, 0, 2, 0, 999999, tzinfo=utc))]
+    progress = connection.execute(sql.SQL(
+        'SELECT time_unit, max_event_time_us, boundary_us, max_event_time, boundary FROM {}'
+    ).format(sql.Identifier(store.schema, 'progress'))).fetchone()
+    assert progress == ('us', 120_999_999, -479_000_001,
+                        datetime(1970, 1, 1, 0, 2, 0, 999999, tzinfo=utc),
+                        datetime(1969, 12, 31, 23, 52, 0, 999999, tzinfo=utc))
+    ledger = connection.execute(sql.SQL(
+        'SELECT f_prev_us, f_new_us, f_prev, f_new FROM {}'
+    ).format(sql.Identifier(store.schema, 'batch_ledger'))).fetchone()
+    assert ledger == (None, -479_000_001, None,
+                      datetime(1969, 12, 31, 23, 52, 0, 999999, tzinfo=utc))
+    metrics = connection.execute(sql.SQL(
+        'SELECT window_start_us, window_end_us, window_start, window_end FROM {} ORDER BY metric'
+    ).format(sql.Identifier(store.schema, 'stream_metrics'))).fetchall()
+    assert metrics == [(120_000_000, 180_000_000,
+                        datetime(1970, 1, 1, 0, 2, tzinfo=utc),
+                        datetime(1970, 1, 1, 0, 3, tzinfo=utc))] * 2
+    state = _snapshot(connection, store)
+    assert [r['record'] for r in sorted(state['received_records'], key=lambda r: r['offset'])] == records
+    # LIKE INCLUDING ALL도 generated 열을 복제한다. 기존 교체 OID 시험은 정확한
+    # 관계 원장 대조와 DROP ... RESTRICT를 그대로 유지하며 우회 정리를 하지 않는다.

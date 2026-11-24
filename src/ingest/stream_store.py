@@ -5,7 +5,7 @@
 재시도·연결 생성·환경 설정 로드·정리 작업은 하지 않는다.
 
 SQL 배치: 아래 TABLES의 여섯 표만 생성한다. 시간은 kernel과 같은 epoch
-seconds(bigint)이며 각 표는 query_name과 progress 외래 키로 동일 세대를 한정한다.
+microseconds(bigint)이며 각 표는 query_name과 progress 외래 키로 동일 세대를 한정한다.
 정규화 원문은 record 열에 보존한다.
 """
 from dataclasses import dataclass
@@ -37,9 +37,9 @@ class StreamStore:
     run_generation: str
     topic: str
     partition: int
-    window_seconds: int
-    horizon_seconds: int
-    future_tolerance_seconds: int
+    window_us: int
+    horizon_us: int
+    future_tolerance_us: int
 
 
 # 각 표의 정의는 B 및 부모 fixture가 그대로 확인할 수 있는 공개 SQL 배치다.
@@ -49,13 +49,14 @@ _LAYOUT = {
         topic text NOT NULL, "partition" integer NOT NULL CHECK ("partition" = 0),
         start_offset bigint NOT NULL CHECK (start_offset >= 0),
         next_offset bigint NOT NULL CHECK (next_offset >= start_offset),
-        max_event_time bigint, boundary bigint,
+        max_event_time_us bigint, boundary_us bigint,
+        time_unit text NOT NULL DEFAULT 'us' CHECK (time_unit = 'us'),
         commit_seq bigint NOT NULL CHECK (commit_seq >= 0),
         status text NOT NULL CHECK (status IN ('running','finalized')),
         end_offset_exclusive bigint CHECK (end_offset_exclusive >= next_offset),
-        window_seconds bigint NOT NULL CHECK (window_seconds > 0),
-        horizon_seconds bigint NOT NULL CHECK (horizon_seconds >= 0),
-        future_tolerance_seconds bigint NOT NULL CHECK (future_tolerance_seconds >= 0),
+        window_us bigint NOT NULL CHECK (window_us > 0),
+        horizon_us bigint NOT NULL CHECK (horizon_us >= 0),
+        future_tolerance_us bigint NOT NULL CHECK (future_tolerance_us >= 0),
         UNIQUE (query_name, topic, "partition")
     """,
     "stage_batch": """
@@ -63,6 +64,9 @@ _LAYOUT = {
         batch_id bigint NOT NULL CHECK (batch_id >= 0), topic text NOT NULL,
         "partition" integer NOT NULL CHECK ("partition" = 0),
         "offset" bigint NOT NULL CHECK ("offset" >= 0), record jsonb NOT NULL,
+        t_us bigint, kafka_ts_us bigint NOT NULL,
+        CHECK ((record->>'t_us')::bigint IS NOT DISTINCT FROM t_us),
+        CHECK ((record->>'kafka_ts_us')::bigint = kafka_ts_us),
         CHECK (jsonb_typeof(record) = 'object'),
         CHECK ((record->>'offset')::bigint = "offset"),
         PRIMARY KEY (query_name, batch_id, topic, "partition", "offset")
@@ -74,13 +78,16 @@ _LAYOUT = {
         classification text NOT NULL CHECK (classification IN
             ('malformed','future','duplicate','late','accepted')),
         record jsonb NOT NULL,
+        t_us bigint, kafka_ts_us bigint NOT NULL,
+        CHECK ((record->>'t_us')::bigint IS NOT DISTINCT FROM t_us),
+        CHECK ((record->>'kafka_ts_us')::bigint = kafka_ts_us),
         CHECK (jsonb_typeof(record) = 'object'),
         CHECK ((record->>'offset')::bigint = "offset"),
         PRIMARY KEY (query_name, topic, "partition", "offset")
     """,
     "stream_events": """
         query_name text NOT NULL,
-        event_id text NOT NULL, event_time bigint NOT NULL, category text NOT NULL,
+        event_id text NOT NULL, event_time_us bigint NOT NULL, category text NOT NULL,
         topic text NOT NULL, "partition" integer NOT NULL CHECK ("partition" = 0),
         "offset" bigint NOT NULL CHECK ("offset" >= 0), record jsonb NOT NULL,
         CHECK (jsonb_typeof(record) = 'object'),
@@ -90,10 +97,10 @@ _LAYOUT = {
     """,
     "stream_metrics": """
         query_name text NOT NULL,
-        window_start bigint NOT NULL, metric text NOT NULL, dim text NOT NULL,
+        window_start_us bigint NOT NULL, window_end_us bigint NOT NULL, metric text NOT NULL, dim text NOT NULL,
         value bigint NOT NULL CHECK (value >= 0), finalized boolean NOT NULL,
         CHECK (metric = 'events_by_cat' OR (metric = 'events' AND dim = '')),
-        PRIMARY KEY (query_name, window_start, metric, dim)
+        PRIMARY KEY (query_name, window_start_us, metric, dim)
     """,
     "batch_ledger": """
         query_name text NOT NULL,
@@ -101,13 +108,40 @@ _LAYOUT = {
         commit_seq bigint NOT NULL UNIQUE CHECK (commit_seq > 0),
         topic text NOT NULL, "partition" integer NOT NULL CHECK ("partition" = 0),
         lo bigint, hi bigint, "count" bigint NOT NULL CHECK ("count" >= 0),
-        empty boolean NOT NULL, f_prev bigint, f_new bigint,
+        empty boolean NOT NULL, f_prev_us bigint, f_new_us bigint,
         CHECK ((empty AND "count" = 0 AND lo IS NULL AND hi IS NULL) OR
                (NOT empty AND "count" > 0 AND lo >= 0 AND hi >= lo
                 AND "count" = hi - lo + 1)),
         PRIMARY KEY (query_name, batch_id)
     """,
 }
+
+
+def _timestamp_us(column):
+    """정수 day/remainder로 UTC 표현을 만든다. 전체 epoch를 float로 바꾸지 않는다.
+
+    PG 정수 나눗셈의 음수 몫·나머지도 합이 원래 us와 같다. 생성 열은
+    원천 bigint만 참조하므로 LIKE INCLUDING ALL에 외부 관계 의존성을 더하지 않는다.
+    실제 생성식 유효성과 미세초 표현은 부모 native 검증 대상이다.
+    """
+    return (f"((TIMESTAMP '1970-01-01 00:00:00' + "
+            f"({column} / 86400000000) * INTERVAL '1 day' + "
+            f"({column} % 86400000000) * INTERVAL '1 microsecond') "
+            "AT TIME ZONE 'UTC')")
+
+
+# 시간 계산·키는 bigint에만 의존한다. 표현 열 실패/overflow는 DB 오류로 전파한다.
+for _name, _times in {
+    'progress': (('max_event_time', 'max_event_time_us'), ('boundary', 'boundary_us')),
+    'stage_batch': (('event_ts', 't_us'), ('kafka_ts', 'kafka_ts_us')),
+    'received_records': (('event_ts', 't_us'), ('kafka_ts', 'kafka_ts_us')),
+    'stream_events': (('event_time', 'event_time_us'),),
+    'stream_metrics': (('window_start', 'window_start_us'), ('window_end', 'window_end_us')),
+    'batch_ledger': (('f_prev', 'f_prev_us'), ('f_new', 'f_new_us')),
+}.items():
+    for _display, _integer_column in _times:
+        _LAYOUT[_name] += (f", {_display} timestamptz GENERATED ALWAYS AS "
+                           f"({_timestamp_us(_integer_column)}) STORED")
 
 
 def _nonnegative(value, name):
@@ -165,10 +199,10 @@ def _check_owned(cur, store):
 def _locked_progress(cur, store):
     _nonnegative(store.partition, "partition")
     classify_stream_batch([], run_generation=store.run_generation, accepted_ids=set(),
-                          F_prev=None, max_event_time=None,
-                          window_seconds=store.window_seconds,
-                          horizon_seconds=store.horizon_seconds,
-                          future_tolerance_seconds=store.future_tolerance_seconds)
+                          F_prev_us=None, max_event_time_us=None,
+                          window_us=store.window_us,
+                          horizon_us=store.horizon_us,
+                          future_tolerance_us=store.future_tolerance_us)
     _check_owned(cur, store)
     # 교체·삭제 DDL을 막은 뒤 OID를 다시 대조한다. 모든 writer가 같은 순서다.
     cur.execute(sql.SQL('LOCK TABLE {} IN ACCESS SHARE MODE').format(
@@ -180,10 +214,10 @@ def _locked_progress(cur, store):
         raise ValueError("progress must contain exactly one owned query")
     p = rows[0]
     expected = dict(query_name=store.query_name, run_generation=store.run_generation,
-                    topic=store.topic, partition=store.partition,
-                    window_seconds=store.window_seconds,
-                    horizon_seconds=store.horizon_seconds,
-                    future_tolerance_seconds=store.future_tolerance_seconds)
+                    topic=store.topic, partition=store.partition, time_unit='us',
+                    window_us=store.window_us,
+                    horizon_us=store.horizon_us,
+                    future_tolerance_us=store.future_tolerance_us)
     if store.partition != 0 or any(p[k] != v for k, v in expected.items()):
         raise ValueError("progress identity/config mismatch")
     return p
@@ -213,10 +247,18 @@ def create_stream_store(connection: Connection, *, schema, owner_token, query_na
             or not query_name.endswith('-' + run_generation)):
         raise ValueError("query/topic generation mismatch")
     _nonnegative(start_offset, 'start_offset')
+    # 생성 호환 입력만 초에서 올린다. 내부와 저장 경로는 정수 us로 고정한다.
+    for name, value in (("window_seconds", window_seconds),
+                        ("horizon_seconds", horizon_seconds),
+                        ("future_tolerance_seconds", future_tolerance_seconds)):
+        _nonnegative(value, name)
+    window_us = window_seconds * 1_000_000
+    horizon_us = horizon_seconds * 1_000_000
+    future_tolerance_us = future_tolerance_seconds * 1_000_000
     classify_stream_batch([], run_generation=run_generation, accepted_ids=set(),
-                          F_prev=None, max_event_time=None,
-                          window_seconds=window_seconds, horizon_seconds=horizon_seconds,
-                          future_tolerance_seconds=future_tolerance_seconds)
+                          F_prev_us=None, max_event_time_us=None,
+                          window_us=window_us, horizon_us=horizon_us,
+                          future_tolerance_us=future_tolerance_us)
     _idle(connection)
     marker = 'elp-stage5-owned:' + token
     with connection.transaction():
@@ -244,16 +286,16 @@ def create_stream_store(connection: Connection, *, schema, owner_token, query_na
                     sql.Identifier(schema, name), body))
             cur.execute(sql.SQL('INSERT INTO {} (query_name, run_generation, topic, '
                 '"partition", start_offset, next_offset, commit_seq, status, '
-                'window_seconds, horizon_seconds, future_tolerance_seconds) '
+                'window_us, horizon_us, future_tolerance_us) '
                 "VALUES (%s,%s,%s,0,%s,%s,0,'running',%s,%s,%s)").format(
                     sql.Identifier(schema, 'progress')),
                 (query_name, run_generation, topic, start_offset, start_offset,
-                 window_seconds, horizon_seconds, future_tolerance_seconds))
+                 window_us, horizon_us, future_tolerance_us))
             namespace, relations = _catalog(cur, schema)
             store = StreamStore(schema, namespace['schema_oid'], namespace['owner'],
                                 marker, {r['relname']: r['oid'] for r in relations},
-                                query_name, run_generation, topic, 0, window_seconds,
-                                horizon_seconds, future_tolerance_seconds)
+                                query_name, run_generation, topic, 0, window_us,
+                                horizon_us, future_tolerance_us)
             _check_owned(cur, store)
     return store
 
@@ -279,10 +321,10 @@ def _snapshot_records(records, store):
         unique[record['offset']] = (encoded, json.loads(encoded))
     rows = [unique[key][1] for key in sorted(unique)]
     classify_stream_batch(rows, run_generation=store.run_generation,
-                          accepted_ids=set(), F_prev=None, max_event_time=None,
-                          window_seconds=store.window_seconds,
-                          horizon_seconds=store.horizon_seconds,
-                          future_tolerance_seconds=store.future_tolerance_seconds)
+                          accepted_ids=set(), F_prev_us=None, max_event_time_us=None,
+                          window_us=store.window_us,
+                          horizon_us=store.horizon_us,
+                          future_tolerance_us=store.future_tolerance_us)
     return rows
 
 
@@ -307,9 +349,9 @@ def stage_stream_records(connection: Connection, store: StreamStore, *, batch_id
                 for row in rows:
                     key = (store.query_name, batch_id, store.topic, store.partition, row['offset'])
                     _execute(cur, store, """INSERT INTO {stage_batch}
-                        (query_name, batch_id, topic, "partition", "offset", record)
-                        VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
-                        (*key, Jsonb(row)))
+                        (query_name, batch_id, topic, "partition", "offset", record, t_us, kafka_ts_us)
+                        VALUES (%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
+                        (*key, Jsonb(row), row['t_us'], row['kafka_ts_us']))
                     match = _execute(cur, store, """SELECT record = %s AS matches
                         FROM {stage_batch} WHERE query_name = %s AND batch_id = %s
                         AND topic = %s AND "partition" = %s AND "offset" = %s""",
@@ -339,25 +381,25 @@ def _stage_rows(cur, store, batch_id):
 
 def _recompute(cur, store, windows):
     for start in sorted(windows):
-        end = start + store.window_seconds
+        end = start + store.window_us
         fixed = _execute(cur, store, """SELECT 1 FROM {stream_metrics}
-            WHERE query_name = %s AND window_start = %s AND finalized""",
+            WHERE query_name = %s AND window_start_us = %s AND finalized""",
             (store.query_name, start)).fetchone()
         if fixed is not None:
             raise ValueError("cannot alter an already finalized window")
         # 신규 수용분 삽입 뒤 저장된 전체 창을 SQL로 재집계한다.
         _execute(cur, store, """INSERT INTO {stream_metrics} AS target
-            (query_name, window_start, metric, dim, value, finalized)
-            SELECT %s, %s, 'events', '', count(*), false
-            FROM {stream_events} WHERE query_name = %s AND event_time >= %s AND event_time < %s
+            (query_name, window_start_us, window_end_us, metric, dim, value, finalized)
+            SELECT %s, %s, %s, 'events', '', count(*), false
+            FROM {stream_events} WHERE query_name = %s AND event_time_us >= %s AND event_time_us < %s
             UNION ALL
-            SELECT %s, %s, 'events_by_cat', category, count(*), false
-            FROM {stream_events} WHERE query_name = %s AND event_time >= %s AND event_time < %s
+            SELECT %s, %s, %s, 'events_by_cat', category, count(*), false
+            FROM {stream_events} WHERE query_name = %s AND event_time_us >= %s AND event_time_us < %s
             GROUP BY category
-            ON CONFLICT (query_name, window_start, metric, dim)
+            ON CONFLICT (query_name, window_start_us, metric, dim)
             DO UPDATE SET value = EXCLUDED.value WHERE NOT target.finalized""",
-            (store.query_name, start, store.query_name, start, end,
-             store.query_name, start, store.query_name, start, end))
+            (store.query_name, start, end, store.query_name, start, end,
+             store.query_name, start, end, store.query_name, start, end))
 
 
 def commit_stream_batch(connection: Connection, store: StreamStore, *, batch_id,
@@ -386,54 +428,54 @@ def commit_stream_batch(connection: Connection, store: StreamStore, *, batch_id,
                     'SELECT event_id FROM {stream_events} WHERE query_name = %s '
                     'AND event_id = ANY(%s::text[])', (store.query_name, ids)).fetchall()}
                 classified = classify_stream_batch(rows, run_generation=store.run_generation,
-                    accepted_ids=accepted_ids, F_prev=p['boundary'],
-                    max_event_time=p['max_event_time'], window_seconds=store.window_seconds,
-                    horizon_seconds=store.horizon_seconds,
-                    future_tolerance_seconds=store.future_tolerance_seconds)
+                    accepted_ids=accepted_ids, F_prev_us=p['boundary_us'],
+                    max_event_time_us=p['max_event_time_us'], window_us=store.window_us,
+                    horizon_us=store.horizon_us,
+                    future_tolerance_us=store.future_tolerance_us)
                 for row in rows:
                     _execute(cur, store, """INSERT INTO {received_records}
                         (query_name, topic, "partition", "offset",
-                         classification, record) VALUES (%s,%s,%s,%s,%s,%s)""",
+                         classification, record, t_us, kafka_ts_us) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)""",
                         (store.query_name, store.topic, store.partition,
                          row['offset'], classified['classifications'][row['offset']],
-                         Jsonb(row)))
+                         Jsonb(row), row['t_us'], row['kafka_ts_us']))
                 for row in classified['accepted']:
                     _execute(cur, store, """INSERT INTO {stream_events}
-                        (query_name, event_id, event_time, category,
+                        (query_name, event_id, event_time_us, category,
                          topic, "partition", "offset", record) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)""",
-                        (store.query_name, row['eid'], row['t'], row['cat'],
+                        (store.query_name, row['eid'], row['t_us'], row['cat'],
                          store.topic, store.partition, row['offset'], Jsonb(row)))
-                _recompute(cur, store, classified['affected_windows'])
+                _recompute(cur, store, classified['affected_windows_us'])
                 seq = p['commit_seq'] + 1
                 _execute(cur, store, """UPDATE {progress} SET next_offset = %s,
-                    max_event_time = %s, boundary = %s, commit_seq = %s WHERE query_name = %s""",
-                    (bounds['next_offset'], classified['max_event_time'], classified['F_new'],
+                    max_event_time_us = %s, boundary_us = %s, commit_seq = %s WHERE query_name = %s""",
+                    (bounds['next_offset'], classified['max_event_time_us'], classified['F_new_us'],
                      seq, store.query_name))
-                if classified['accepted'] and classified['F_new'] is not None:
+                if classified['accepted'] and classified['F_new_us'] is not None:
                     _execute(cur, store, """UPDATE {stream_metrics} SET finalized = true
                         WHERE query_name = %s AND NOT finalized
-                        AND window_start::numeric + %s <= %s""",
-                        (store.query_name, store.window_seconds, classified['F_new']))
+                        AND window_end_us <= %s""",
+                        (store.query_name, classified['F_new_us']))
                 _execute(cur, store, """INSERT INTO {batch_ledger}
                     (query_name, batch_id, commit_seq, topic, "partition",
-                     lo, hi, "count", empty, f_prev, f_new)
+                     lo, hi, "count", empty, f_prev_us, f_new_us)
                     VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
                     (store.query_name, batch_id, seq, store.topic,
                      store.partition, bounds['lo'], bounds['hi'], bounds['count'],
-                     bounds['count'] == 0, p['boundary'], classified['F_new']))
+                     bounds['count'] == 0, p['boundary_us'], classified['F_new_us']))
                 result = dict(status='committed', commit_seq=seq, count=bounds['count'])
     return result
 
 
 def _coverage(cur, store, p, end):
     ledger = _execute(cur, store, 'SELECT * FROM {batch_ledger} ORDER BY commit_seq').fetchall()
-    offset, seq, boundary = p['start_offset'], 0, None
+    offset, seq, boundary_us = p['start_offset'], 0, None
     for r in ledger:
         seq += 1
         if (r['query_name'] != store.query_name
                 or r['topic'] != store.topic or r['partition'] != store.partition
-                or r['commit_seq'] != seq or r['f_prev'] != boundary):
-            raise ValueError("ledger identity/sequence/boundary discontinuity")
+                or r['commit_seq'] != seq or r['f_prev_us'] != boundary_us):
+            raise ValueError("ledger identity/sequence/boundary_us discontinuity")
         if r['empty']:
             if r['count'] != 0 or r['lo'] is not None or r['hi'] is not None:
                 raise ValueError("invalid empty ledger range")
@@ -444,8 +486,8 @@ def _coverage(cur, store, p, end):
             offset = r['hi'] + 1
         if offset > end:
             raise ValueError("ledger exceeds captured generation end")
-        boundary = r['f_new']
-    if seq != p['commit_seq'] or offset != p['next_offset'] or boundary != p['boundary']:
+        boundary_us = r['f_new_us']
+    if seq != p['commit_seq'] or offset != p['next_offset'] or boundary_us != p['boundary_us']:
         raise ValueError("ledger/progress mismatch")
     return offset == end
 
@@ -473,13 +515,13 @@ def finalize_stream(connection: Connection, store: StreamStore, *,
                 if not _coverage(cur, store, p, end_offset_exclusive):
                     result = dict(status='not_ready')
                 else:
-                    boundary = p['boundary']
-                    if p['max_event_time'] is not None:
-                        last_end = (p['max_event_time'] // store.window_seconds + 1) * store.window_seconds
-                        boundary = last_end if boundary is None else max(boundary, last_end)
+                    boundary_us = p['boundary_us']
+                    if p['max_event_time_us'] is not None:
+                        last_end = (p['max_event_time_us'] // store.window_us + 1) * store.window_us
+                        boundary_us = last_end if boundary_us is None else max(boundary_us, last_end)
                     _execute(cur, store, """UPDATE {stream_metrics} SET finalized = true
                         WHERE query_name = %s AND NOT finalized""", (store.query_name,))
-                    _execute(cur, store, """UPDATE {progress} SET boundary = %s,
-                        status = 'finalized' WHERE query_name = %s""", (boundary, store.query_name))
+                    _execute(cur, store, """UPDATE {progress} SET boundary_us = %s,
+                        status = 'finalized' WHERE query_name = %s""", (boundary_us, store.query_name))
                     result = dict(status='finalized')
     return result
