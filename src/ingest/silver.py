@@ -1,12 +1,13 @@
 """하루치 bronze 원본을 보존하며 최소 silver 행과 격리 행을 준비한다."""
 
 from collections import Counter
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 import re
+from typing import cast
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -99,23 +100,38 @@ def _parse_price(value: str | None, threshold: Decimal | None) -> tuple[Decimal 
     return price, flags
 
 
+def _consume_original_rows(rows: list[dict]) -> Iterator[dict]:
+    """변환이 끝난 원본 슬롯의 참조를 입력 순서대로 해제한다."""
+    slots = cast(list[dict | None], rows)
+    for index in range(len(rows)):
+        yield rows[index]
+        slots[index] = None
+
+
 def prepare_silver_rows(
     rows: Iterable[dict],
     *,
     day: date | str,
     allowed_event_types: Collection[str],
     price_extreme_threshold: Decimal | str | int | float | None = None,
+    consume_rows: bool = False,
 ) -> SilverResult:
     """명시적으로 real인 D 행을 분류하고 재전송 제거를 별도 집계한다.
 
     출처 컬럼이 없는 기존 bronze는 검증된 D reader를 거쳐야 한다.
     극단값 기준은 호출자가 지정한 가격 상한으로, 상한을 초과할 때 표시한다.
+    consume_rows를 켜면 호출자가 소유한 리스트를 사용하며 처리한 슬롯을 None으로 바꾼다.
     """
     if isinstance(day, str):
         day = date.fromisoformat(day)
     threshold = None if price_extreme_threshold is None else Decimal(str(price_extreme_threshold))
     if threshold is not None and not threshold.is_finite():
         raise ValueError("가격 상한은 유한한 수여야 합니다")
+
+    if consume_rows:
+        if not isinstance(rows, list):
+            raise TypeError("원본 행 소비에는 리스트가 필요합니다")
+        rows = _consume_original_rows(rows)
 
     result = SilverResult()
     seen_ids: dict[str, tuple] = {}
@@ -165,6 +181,7 @@ class BronzeDay:
     day: date
     input_count: int
     rows: list[dict]
+    original_field_missing_counts: dict[str, int] | None = None
 
 
 def read_bronze_day(

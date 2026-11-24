@@ -38,7 +38,9 @@ def lake(tmp_path, monkeypatch):
         assert kwargs == dict(reader_id=READER, source_file_id=SOURCE,
                               expected_run_id=BRONZE_RUN, day=DAY)
         calls.append(kwargs)
-        return silver.BronzeDay(BRONZE_RUN, "synthetic-version", SOURCE, DAY, len(rows), rows)
+        # 실제 bronze reader처럼 매번 독립적으로 소비할 원본 행을 반환한다.
+        owned_rows = [row.copy() for row in rows]
+        return silver.BronzeDay(BRONZE_RUN, "synthetic-version", SOURCE, DAY, len(owned_rows), owned_rows)
 
     from lake_io import lock_key
 
