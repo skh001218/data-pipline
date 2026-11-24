@@ -8,7 +8,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from ingest import silver, stage2_day_lake as day_lake
-from lake_io import DatasetPolicy
+from lake_io import DatasetPolicy, ManifestError
 from test_stage2_silver import DAY, SOURCE, bronze_row
 
 
@@ -21,7 +21,7 @@ READER = "synthetic-reader"
 
 @pytest.fixture
 def lake(tmp_path, monkeypatch):
-    """보호 bronze reader와 PG 잠금 경계만 대역으로 둔다."""
+    """외부 bronze 입력과 PG 잠금 경계만 대역으로 둔다."""
     owner_connection = object()
     backend = day_lake.SilverDayBackend(tmp_path / "lake", policy=DatasetPolicy("real"),
                                        lock_connection=owner_connection)
@@ -33,14 +33,28 @@ def lake(tmp_path, monkeypatch):
         bronze_row(4, event_type="purchase"), bronze_row(5, event_type="other"),
     ]
 
-    def read(backend_arg, **kwargs):
+    def prepare_from_fixture(
+        backend_arg, *, reader_id, source_file_id, expected_run_id, day,
+        allowed_event_types, expected_input_count=None, batch_size=65536, stage_callback=None,
+    ):
         assert backend_arg is backend
-        assert kwargs == dict(reader_id=READER, source_file_id=SOURCE,
-                              expected_run_id=BRONZE_RUN, day=DAY)
-        calls.append(kwargs)
-        # 실제 bronze reader처럼 매번 독립적으로 소비할 원본 행을 반환한다.
-        owned_rows = [row.copy() for row in rows]
-        return silver.BronzeDay(BRONZE_RUN, "synthetic-version", SOURCE, DAY, len(owned_rows), owned_rows)
+        identity = dict(reader_id=reader_id, source_file_id=source_file_id,
+                        expected_run_id=expected_run_id, day=day)
+        assert identity == dict(reader_id=READER, source_file_id=SOURCE,
+                                expected_run_id=BRONZE_RUN, day=DAY)
+        calls.append(identity)
+        bronze = silver.BronzeDay(
+            BRONZE_RUN, "synthetic-version", SOURCE, DAY, len(rows), [],
+            {field: sum(silver._is_missing(row.get(field)) for row in rows)
+             for field in silver._ORIGINAL_FIELDS},
+        )
+        stage_callback("input_count", bronze)
+        if expected_input_count is not None and expected_input_count != len(rows):
+            raise ManifestError("합성 입력 행 수 불일치")
+        stage_callback("prepare_silver", None)
+        # 기존 fixture처럼 보호 reader가 돌려준 원본을 대역으로 주입하고 실제 분류를 호출한다.
+        result = silver.prepare_silver_rows(iter(rows), day=day, allowed_event_types=allowed_event_types)
+        return {"bronze": bronze, "silver": result}
 
     from lake_io import lock_key
 
@@ -68,7 +82,7 @@ def lake(tmp_path, monkeypatch):
         def assert_held(self):
             assert tuple(held) == DATASETS
 
-    monkeypatch.setattr(silver, "read_bronze_day", read)
+    monkeypatch.setattr(silver, "prepare_silver_day_from_lake", prepare_from_fixture)
     monkeypatch.setattr(day_lake, "PartitionLock", Lock)
     return backend, rows, calls, held
 
