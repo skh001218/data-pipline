@@ -1,18 +1,19 @@
 """하루치 bronze 원본을 보존하며 최소 silver 행과 격리 행을 준비한다."""
 
 from collections import Counter
-from collections.abc import Collection, Iterable, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 import re
-from typing import cast
+from typing import TypedDict, cast
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from lake_io import LocalBackend, ManifestError, reading_bronze_snapshot
+from lake_io import BronzeSnapshot, LocalBackend, ManifestError, reading_bronze_snapshot
+from lake_io.bronze_runs import BronzeOutput
 
 
 _ORIGINAL_FIELDS = (
@@ -184,6 +185,35 @@ class BronzeDay:
     original_field_missing_counts: dict[str, int] | None = None
 
 
+def _bronze_partition(
+    snapshot: BronzeSnapshot, source_file_id: str, expected_run_id: str, day: date,
+) -> tuple[BronzeOutput, tuple[Path, ...]]:
+    """공개 스냅샷에서 예상 run과 원본에 해당하는 D 파티션을 고른다."""
+    run = snapshot.run
+    if run.run_id != expected_run_id:
+        raise ManifestError(f"예상한 활성 bronze run ID와 다름: {run.run_id}")
+    if run.source_file_id != source_file_id:
+        raise ManifestError("예상한 활성 bronze source_file_id와 다름")
+
+    partition = f"event_date={day.isoformat()}"
+    for output, paths in zip(run.outputs, snapshot.files, strict=True):
+        if (output.dataset, output.partition) == ("bronze_real", partition):
+            return output, paths
+    raise ManifestError(f"활성 bronze run에 요청 파티션이 없음: {partition}")
+
+
+def _bronze_file_columns(parquet: pq.ParquetFile) -> list[str]:
+    """파일마다 필수 컬럼을 검사하고 기존 파일의 선택적 출처 컬럼을 처리한다."""
+    columns = [*_ORIGINAL_FIELDS, *_SOURCE_FIELDS, "source_event_id"]
+    field_names = parquet.schema_arrow.names
+    missing_fields = set(columns).difference(field_names)
+    if missing_fields:
+        raise ManifestError(f"D Parquet 필수 컬럼 누락: {', '.join(sorted(missing_fields))}")
+    if "data_origin" in field_names:
+        columns.append("data_origin")
+    return columns
+
+
 def read_bronze_day(
     backend: LocalBackend,
     *,
@@ -195,32 +225,14 @@ def read_bronze_day(
     """활성 run 전체의 pin·기본 검증을 유지하고 D 행만 읽어 집계한다."""
     if isinstance(day, str):
         day = date.fromisoformat(day)
-    partition = f"event_date={day.isoformat()}"
     # 전체 run의 파일 크기·SHA 검증은 공개 스냅샷 API가 수행한다.
     with reading_bronze_snapshot(backend, reader_id, source_file_id) as snapshot:
         run = snapshot.run
-        if run.run_id != expected_run_id:
-            raise ManifestError(f"예상한 활성 bronze run ID와 다름: {run.run_id}")
-
-        if run.source_file_id != source_file_id:
-            raise ManifestError("예상한 활성 bronze source_file_id와 다름")
-
-        for output, paths in zip(run.outputs, snapshot.files, strict=True):
-            if (output.dataset, output.partition) == ("bronze_real", partition):
-                break
-        else:
-            raise ManifestError(f"활성 bronze run에 요청 파티션이 없음: {partition}")
-
-        columns = [*_ORIGINAL_FIELDS, *_SOURCE_FIELDS, "source_event_id"]
+        output, paths = _bronze_partition(snapshot, source_file_id, expected_run_id, day)
         rows = []
         for path in paths:
             with pq.ParquetFile(path) as parquet:
-                field_names = parquet.schema_arrow.names
-                missing_fields = set(columns).difference(field_names)
-                if missing_fields:
-                    raise ManifestError(f"D Parquet 필수 컬럼 누락: {', '.join(sorted(missing_fields))}")
-                file_columns = [*columns, "data_origin"] if "data_origin" in field_names else columns
-                for batch in parquet.iter_batches(columns=file_columns):
+                for batch in parquet.iter_batches(columns=_bronze_file_columns(parquet)):
                     rows.extend(batch.to_pylist())
         if len(rows) != output.rows:
             raise ManifestError("D 파일의 실제 행 수가 manifest와 다름")
@@ -233,6 +245,92 @@ def read_bronze_day(
             if row.setdefault("data_origin", "real") != "real":
                 raise ManifestError("bronze_real D 행의 data_origin은 real이어야 합니다")
         return BronzeDay(run.run_id, output.version, run.source_file_id, day, output.rows, rows)
+
+
+class _PreparedSilverDay(TypedDict):
+    bronze: BronzeDay
+    silver: SilverResult
+
+
+def prepare_silver_day_from_lake(
+    backend: LocalBackend,
+    *,
+    reader_id: str,
+    source_file_id: str,
+    expected_run_id: str,
+    day: date | str,
+    allowed_event_types: Collection[str],
+    expected_input_count: int | None = None,
+    batch_size: int = 65536,
+    stage_callback: Callable[[str, BronzeDay | None], None] | None = None,
+) -> _PreparedSilverDay:
+    """고정한 D 파티션을 스트리밍하고 전체 입력을 검사한 결과만 돌려준다.
+
+    콜백은 영수증 단계와 검증을 마친 bronze 메타데이터만 전달한다.
+    """
+    if isinstance(day, str):
+        day = date.fromisoformat(day)
+    missing_counts = dict.fromkeys(_ORIGINAL_FIELDS, 0)
+
+    def report(stage: str, bronze: BronzeDay | None = None) -> None:
+        if stage_callback is not None:
+            stage_callback(stage, bronze)
+
+    report("read_bronze")
+    # 공개 API가 전체 run의 파일을 검증하고 실제 행 수 검사까지 pin을 유지한다.
+    with reading_bronze_snapshot(backend, reader_id, source_file_id, verify=True) as snapshot:
+        output, paths = _bronze_partition(snapshot, source_file_id, expected_run_id, day)
+        actual_count = 0
+
+        def verified_rows() -> Iterator[dict]:
+            nonlocal actual_count
+            try:
+                for path in paths:
+                    with pq.ParquetFile(path) as parquet:
+                        columns = _bronze_file_columns(parquet)
+                        for batch in parquet.iter_batches(
+                            batch_size=batch_size, columns=columns, use_threads=False,
+                        ):
+                            # Arrow 배치에서 현재 행만 Python dict로 만든다.
+                            arrays = tuple(zip(batch.schema.names, batch.columns, strict=True))
+                            for index in range(batch.num_rows):
+                                row = {name: array[index].as_py() for name, array in arrays}
+                                if row["source_file_id"] != source_file_id:
+                                    raise ManifestError("D 행의 source_file_id가 활성 run과 다름")
+                                if row["event_date"] != day:
+                                    raise ManifestError("D 행의 event_date가 요청한 파티션과 다름")
+                                # 검증된 bronze_real의 기존 행에서만 출처 기본값을 사용한다.
+                                if row.setdefault("data_origin", "real") != "real":
+                                    raise ManifestError("bronze_real D 행의 data_origin은 real이어야 합니다")
+                                actual_count += 1
+                                # 분류가 재전송을 건너뛰기 전에 원본 결측을 센다.
+                                for field in _ORIGINAL_FIELDS:
+                                    missing_counts[field] += _is_missing(row.get(field))
+                                yield row
+                if actual_count != output.rows:
+                    raise ManifestError("D 파일의 실제 행 수가 manifest와 다름")
+            except Exception:
+                report("read_bronze")
+                raise
+
+        report("prepare_silver")
+        # 한 번의 호출에서 모든 배치와 파일에 걸쳐 ID 및 내용 중복을 판정한다.
+        rows = verified_rows()
+        try:
+            result = prepare_silver_rows(rows, day=day, allowed_event_types=allowed_event_types)
+        finally:
+            rows.close()
+
+        bronze = BronzeDay(
+            snapshot.run.run_id, output.version, snapshot.run.source_file_id, day,
+            actual_count, [], missing_counts,
+        )
+        report("input_count", bronze)
+        if expected_input_count is not None and expected_input_count != actual_count:
+            raise ManifestError("bronze D 입력 행 수 불일치")
+
+    report("prepare_silver")
+    return {"bronze": bronze, "silver": result}
 
 
 def _parquet_price_type(rows: Iterable[dict]) -> pa.DataType:

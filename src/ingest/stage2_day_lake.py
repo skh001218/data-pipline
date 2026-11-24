@@ -2,7 +2,7 @@
 
 from collections import Counter
 from contextlib import ExitStack
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from datetime import date
 from pathlib import Path
 from typing import TypedDict
@@ -146,28 +146,22 @@ def publish_silver_day(
         )
         partition = f"event_date={day.isoformat()}"
 
-        receipt["stage"] = "read_bronze"
-        bronze = silver.read_bronze_day(
-            backend, reader_id=reader_id, source_file_id=source_file_id,
-            expected_run_id=expected_run_id, day=day,
-        )
-        receipt.update(
-            bronze_run_id=bronze.run_id, bronze_version=bronze.version, bronze_verified=True,
-            counts={"input": bronze.input_count},
-        )
-        receipt["stage"] = "input_count"
-        if expected_input_count is not None and expected_input_count != bronze.input_count:
-            raise ManifestError("bronze D 입력 행 수 불일치")
+        def preparation_stage(stage: str, bronze: silver.BronzeDay | None) -> None:
+            """준비 단계와 검증된 bronze 메타데이터를 기존 영수증에 반영한다."""
+            receipt["stage"] = stage
+            if bronze is not None:
+                receipt.update(
+                    bronze_run_id=bronze.run_id, bronze_version=bronze.version, bronze_verified=True,
+                    counts={"input": bronze.input_count},
+                )
 
-        receipt["stage"] = "prepare_silver"
-        # 검증을 마친 원본 전체에서 재전송을 포함한 필드별 결측을 소비 전에 집계한다.
-        bronze = replace(bronze, original_field_missing_counts={
-            field: sum(silver._is_missing(row.get(field)) for row in bronze.rows)
-            for field in silver._ORIGINAL_FIELDS
-        })
-        result = silver.prepare_silver_rows(
-            bronze.rows, day=day, allowed_event_types=_ALLOWED_EVENT_TYPES, consume_rows=True,
+        prepared = silver.prepare_silver_day_from_lake(
+            backend, reader_id=reader_id, source_file_id=source_file_id,
+            expected_run_id=expected_run_id, day=day, allowed_event_types=_ALLOWED_EVENT_TYPES,
+            expected_input_count=expected_input_count, stage_callback=preparation_stage,
         )
+        bronze, result = prepared["bronze"], prepared["silver"]
+        del prepared
         if not bronze.input_count == result.input_count == (
             result.silver_count + result.quarantine_count + result.retransmission_count
         ):
