@@ -203,11 +203,13 @@ def postflight(p,helper,r):
 
 def execute_once(p,helper,root):
     """실제 AF runtime 자식 한 개만 기다린다. 실패/미확정 시 재시도하지 않는다."""
+    runtime_env=guarded('worker_runtime',worker_runtime_environment,p)
     start=stamp();home=Path(p['airflow_home']);home.mkdir(mode=0o700)
     env=os.environ.copy()
     for name in list(env):
         if name.startswith('AIRFLOW__') or name in ('AIRFLOW_HOME','AIRFLOW_CONFIG','PYTHONPATH','PYTHONHOME'):env.pop(name)
-    env.update(AIRFLOW_HOME=str(home),AIRFLOW_CONFIG=str(home/'airflow.cfg'),AIRFLOW__DATABASE__SQL_ALCHEMY_CONN='sqlite:///'+str(home/'airflow.db'),AIRFLOW__CORE__DAGS_FOLDER=str(root/'dags'),AIRFLOW__CORE__LOAD_EXAMPLES='False',AIRFLOW__API__HOST='127.0.0.1',ELP_STAGE3_DAILY_INPUTS_JSON=json.dumps(p['daily_inputs']),PYTHONDONTWRITEBYTECODE='1',TMPDIR=str(H/'cache/scratch'))
+    env.update(AIRFLOW_HOME=str(home),AIRFLOW_CONFIG=str(home/'airflow.cfg'),AIRFLOW__DATABASE__SQL_ALCHEMY_CONN='sqlite:///'+str(home/'airflow.db'),AIRFLOW__CORE__LOAD_EXAMPLES='False',AIRFLOW__API__HOST='127.0.0.1',ELP_STAGE3_DAILY_INPUTS_JSON=json.dumps(p['daily_inputs']),PYTHONDONTWRITEBYTECODE='1',TMPDIR=str(H/'cache/scratch'))
+    env.update(runtime_env)
     env.update(AIRFLOW__CORE__EXECUTOR='LocalExecutor',AIRFLOW__CORE__PARALLELISM='1',AIRFLOW__CORE__MAX_ACTIVE_TASKS_PER_DAG='1',AIRFLOW__DAG_PROCESSOR__PARSING_PROCESSES='1',AIRFLOW__SCHEDULER__USE_JOB_SCHEDULE='False',AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK='False',AIRFLOW__CORE__EXECUTION_API_SERVER_URL='http://127.0.0.1:'+str(p['ephemeral_API_port'])+'/execution/',AIRFLOW__API__BASE_URL='http://127.0.0.1:'+str(p['ephemeral_API_port']),AIRFLOW__API_AUTH__JWT_SECRET=secrets.token_urlsafe(48),AIRFLOW__API__SECRET_KEY=secrets.token_urlsafe(48))
     with (home/'taskrunner.private.log').open('xb') as log:
         child=subprocess.Popen(p['airflow_argv'],env=env,stdout=log,stderr=subprocess.STDOUT);rc=child.wait()
@@ -240,7 +242,11 @@ def assert_empty_bootstrap(counts):
 
 def taskrunner_child(p):
     """실제 scheduler를 통해 명시 D4 backfill 1건만 처리하고 소유 프로세스를 회수한다."""
-    exact_authority(p);validate_claim(p);claim=json.loads(CLAIM.read_text())
+    exact_authority(p);validate_claim(p)
+    # Airflow 설정 import 및 모든 자식 생성 전에 같은 핀을 재확인해 전달한다.
+    os.environ.update(guarded('worker_runtime',worker_runtime_environment,p))
+    os.environ.pop('PYTHONHOME',None)
+    claim=json.loads(CLAIM.read_text())
     save_new(Path(p['airflow_home'])/'011-scheduler-owner.json',{'pid':os.getpid(),'parent_pid':os.getppid(),'packet_sha256':digest(PACKET)})
     if claim['pid']!=os.getppid() or claim['packet_sha256']!=digest(PACKET):raise legacy_hold('taskrunner_child', 'missingliveparent')
     if digest(p['cgroup_guard_controller'])!=p['cgroup_guard_sha256']:raise legacy_hold('taskrunner_child', 'cgroupguard changed')
@@ -501,6 +507,7 @@ def destinations(p):
             'airflow_home':str(NEW_HOME),'run_output':str(RUN_OUTPUT),'day_run_id':DAY_RUN_ID}
 
 def validate_bindings(p):
+    guarded('worker_runtime',worker_runtime_environment,p)
     expected=destinations(p)
     if p.get('destinations')!=expected or p.get('day_run_id')!=DAY_RUN_ID or p.get('airflow_home')!=str(NEW_HOME):
         raise Hold('DESTINATION_BINDING_MISMATCH','binding')
@@ -519,6 +526,45 @@ def validate_bindings(p):
     return expected
 
 TEMPLATE_ROOT=H/'paseo-team/dev-lead/stage3-streaming-fixed/repo'
+RUNTIME_INVENTORY=K/'S3-011-binding-preparation/runtime-candidates-r2-complete.json'
+RUNTIME_INVENTORY_SHA='da209213ff699f3d4df79945596f94260e0d053107c582f8194ac8c04db5d65f'
+DAG_OVERLAY=CONTROLLER.parents[1]/'dags/daily_batch.py'
+
+def validate_dag_overlay(p):
+    """새 후보의 정확 DAG만 허용하며 원본305 inventory는 대체하지 않는다."""
+    if p.get('dag_overlay_path')!=str(DAG_OVERLAY) or DAG_OVERLAY.is_symlink():
+        raise Hold('DAG_OVERLAY_PATH_MISMATCH','binding')
+    raw=safe_bytes(DAG_OVERLAY)
+    if p.get('dag_overlay_sha256')!=hashlib.sha256(raw).hexdigest():
+        raise Hold('DAG_OVERLAY_PIN_MISMATCH','binding')
+    compile(raw,str(DAG_OVERLAY),'exec')
+    return DAG_OVERLAY.parent
+
+def worker_runtime_environment(p):
+    """기존 선택 메타데이터의 binary/cfg/entrypoint 핀으로만 공개 환경을 만든다."""
+    overlay=validate_dag_overlay(p)
+    if p.get('source_archive')!=str(TEMPLATE_ROOT):
+        raise Hold('WORKER_SOURCE_ROOT_MISMATCH','binding')
+    raw=safe_bytes(RUNTIME_INVENTORY)
+    if hashlib.sha256(raw).hexdigest()!=RUNTIME_INVENTORY_SHA:
+        raise Hold('WORKER_RUNTIME_INVENTORY_MISMATCH','binding')
+    selected=next(r for r in json.loads(raw)['candidates'] if r['name']=='stage3-incremental-candidate')
+    worker=Path(selected['python_path'])
+    if (p.get('worker_python')!=str(worker) or not worker.is_absolute()
+            or not worker.is_file() or not worker.stat().st_mode & 0o111
+            or str(worker.resolve())!=selected['resolved_binary']
+            or digest(worker)!=selected['binary_sha256']
+            or digest(Path(selected['venv_path'])/'pyvenv.cfg')!=selected['pyvenv_cfg_sha256']
+            or selected['metadata_compatibility']!='LOCK_CLOSURE_MATCH_STATIC_ONLY'
+            or selected['missing_or_different']
+            or not selected['entrypoint_file_pins']
+            or any(row['present'] is not True or digest(row['path'])!=row['sha256'] for row in selected['entrypoint_file_pins'])):
+        raise Hold('WORKER_RUNTIME_PIN_MISMATCH','binding')
+    if not (TEMPLATE_ROOT/'src').is_dir():raise Hold('WORKER_SOURCE_ROOT_MISSING','binding')
+    return {'ELP_STAGE3_WORKER_PYTHON':str(worker),
+            'ELP_STAGE3_WORKER_SOURCE_ROOT':str(TEMPLATE_ROOT),
+            'AIRFLOW__CORE__DAGS_FOLDER':str(overlay)}
+
 TEMPLATE_SHA='28115cb411d3b8a4c24bf3ed7c1535678a54eae2d2f634323c4c8b61e7d74f21'
 TEMPLATE_BINDING=K/'S3-stream-scheduler-010-runtime-binding.json'
 TEMPLATE_BINDING_SHA='fea67e712473692bd37adc4f422d5fca3b92cde2a724e3fd254c0351ee54d186'
