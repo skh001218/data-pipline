@@ -20,33 +20,54 @@ with events as (
     select
         events.*,
         row_number() over session_product as view_rank,
-        min(event_ts_utc) filter (where event_type = 'view') over session_product as view_ts
+        event_ts_utc as view_ts
     from events
-    where product_id is not null and event_type in ('view', 'cart', 'purchase')
+    where product_id is not null and event_type = 'view'
     window session_product as (
         partition by session_key, product_id
-        order by (event_type = 'view') desc, event_ts_utc asc nulls last, source_event_id asc nulls last
+        order by event_ts_utc asc nulls last, source_event_id asc nulls last
         rows between unbounded preceding and unbounded following
     )
+), representative_views as (
+    -- 시각이 모두 NULL인 조회도 세션·상품당 대표 한 행을 보존한다.
+    select * from first_views where view_rank = 1
 ), first_later_carts as (
-    -- 조회보다 엄격히 늦은 장바구니 중 최초 시각을 같은 세션·상품에 붙인다.
+    -- 대표 조회보다 엄격히 늦은 장바구니만 좁은 세션·상품 키로 집계한다.
     select
-        first_views.*,
-        min(event_ts_utc) filter (where event_type = 'cart' and event_ts_utc > view_ts)
-            over (partition by session_key, product_id) as cart_ts
-    from first_views
+        v.session_key,
+        v.product_id,
+        min(e.event_ts_utc) as cart_ts
+    from representative_views as v
+    join events as e
+        on e.session_key = v.session_key and e.product_id = v.product_id
+        and e.event_type = 'cart' and e.event_ts_utc > v.view_ts
+    group by v.session_key, v.product_id
+), first_later_purchases as (
+    -- 최초 장바구니보다 엄격히 늦은 구매만 같은 키로 집계한다.
+    select
+        c.session_key,
+        c.product_id,
+        min(e.event_ts_utc) as purchase_ts
+    from first_later_carts as c
+    join events as e
+        on e.session_key = c.session_key and e.product_id = c.product_id
+        and e.event_type = 'purchase' and e.event_ts_utc > c.cart_ts
+    group by c.session_key, c.product_id
 ), reached as (
-    -- 최초 장바구니보다 엄격히 늦은 구매 중 최초 시각을 같은 세션·상품에 붙인다.
+    -- 후속 도달이 없어도 대표 조회의 날짜·상태·카테고리를 그대로 남긴다.
     select
-        session_start_date,
-        session_status,
-        category_id,
-        event_type,
-        view_rank,
-        cart_ts,
-        min(event_ts_utc) filter (where event_type = 'purchase' and event_ts_utc > cart_ts)
-            over (partition by session_key, product_id) as purchase_ts
-    from first_later_carts
+        v.session_start_date,
+        v.session_status,
+        v.category_id,
+        v.event_type,
+        v.view_rank,
+        c.cart_ts,
+        p.purchase_ts
+    from representative_views as v
+    left join first_later_carts as c
+        on c.session_key = v.session_key and c.product_id = v.product_id
+    left join first_later_purchases as p
+        on p.session_key = v.session_key and p.product_id = v.product_id
 ), scopes(session_scope) as (
     values ('final'), ('all_states')
 ), counts as (
