@@ -27,11 +27,12 @@ import threading
 import types
 
 
-ROOT = Path('/home/skh/.hermes/profiles/ub370-ube0c/paseo-team/dev-lead/stage5-stream-recovery-runner-candidate')
+# 원 r3 후보·패킷을 보존하고 의존성 수정본만 별도 경로에 결속한다.
+ROOT = Path('/home/skh/.hermes/profiles/ub370-ube0c/paseo-team/dev-lead/stage5-stream-recovery-resourcefix-candidate')
 K = Path('/home/skh/.hermes/profiles/ub370-ube0c/outputs/stage2-run/kickoff')
 SCOPE = 'synthetic-stream-recovery-001'
-FINAL_PACKET = '/home/skh/.hermes/profiles/ub370-ube0c/outputs/stage2-run/kickoff/S5-RECOVERY-native-001-packet.json'
-FINAL_DECISION = '/home/skh/.hermes/profiles/detective/outputs/log-data-pipeline/stage5/S5-RECOVERY-native-001-decision.json'
+FINAL_PACKET = '/home/skh/.hermes/profiles/ub370-ube0c/outputs/stage2-run/kickoff/S5-RECOVERY-native-001-resourcefix-packet.json'
+FINAL_DECISION = '/home/skh/.hermes/profiles/detective/outputs/log-data-pipeline/stage5/S5-RECOVERY-native-001-resourcefix-decision.json'
 INPUT = str(K / 'S5-RECOVERY-native-min-input.csv')
 INPUT_SHA256 = 'e13bf231735d219a9f3865a2c3808fd29ff644437906044b8e23e233b5a52b16'
 SELF = str(ROOT / 'scripts/run_s5_stream_recovery_001.py')
@@ -299,6 +300,42 @@ def _check_argv(packet):
             shlex.quote(packet['stdout']) + ' 2>&1', 'exact command mismatch')
 
 
+def resource_admission(packet, *, memory=None):
+    """해시 검사한 동일 정책 bytes의 API를 호출한다. 기동·PG 연결은 없다.
+
+    memory 주입은 준비 단계의 합성 계약 확인용이다. 실제 실행 전에는
+    주입 없이 /proc 값을 새로 읽어 동일한 고정 cap 판정을 수행한다.
+    """
+    path = packet['resource_guard']
+    source = canonical_path(path).read_bytes()
+    require(hashlib.sha256(source).hexdigest() == packet['pins'].get(path),
+            'resource source hash changed')
+    module = types.ModuleType('_s5_recovery_pinned_resource')
+    module.__file__ = path
+    exec(compile(source, path, 'exec'), module.__dict__)
+    calculate = getattr(module, 'calculate_execution_budget', None)
+    require(callable(calculate), 'resource budget API missing')
+    if memory is None:
+        memory = {}
+        for line in Path('/proc/meminfo').read_text(encoding='ascii').splitlines():
+            match = re.fullmatch(r'(MemTotal|MemAvailable):\s+([0-9]+)\s+kB', line)
+            if match:
+                require(match[1] not in memory, 'duplicate memory observation')
+                memory[match[1]] = int(match[2]) * 1024
+    require(type(memory) is dict and set(memory) == {'MemTotal', 'MemAvailable'},
+            'memory observation missing')
+    pg = packet['pg']
+    connections = sum(pg[k] for k in ('driver_connections', 'executor_connections', 'lock_connections'))
+    computed_growth = max(1024**3, connections*pg['work_mem_bytes']*4 + pg['maintenance_work_mem_bytes'])
+    extra_growth = max(0, pg['growth_reserve_bytes']-computed_growth)
+    budget = calculate(mem_available_bytes=memory['MemAvailable'],
+        mem_total_bytes=memory['MemTotal'], pg_connections=connections,
+        work_mem_bytes=pg['work_mem_bytes'], maintenance_work_mem_bytes=pg['maintenance_work_mem_bytes'],
+        separate_service_caps=[extra_growth], installation_only=False)
+    require(budget['cap_bytes'] >= CAPS['joint_bytes'], 'latest resource admission below frozen cap')
+    return budget
+
+
 def prepare_check(packet_path, *, launcher_owned=False, worker_owned=False):
     """최종 경로의 prospective packet을 읽기만 하며 권한을 만들지 않는다."""
     require(str(packet_path) == FINAL_PACKET, 'literal final packet path required')
@@ -355,6 +392,8 @@ def prepare_check(packet_path, *, launcher_owned=False, worker_owned=False):
                 dict(path=case['work'] + '/broker.properties', bytes=text,
                      sha256=hashlib.sha256(text.encode()).hexdigest()), 'broker bytes not pinned')
     check_pins(packet)
+    # 실제 정책 API도 호출해야 준비 성공이다. 합성 입력이며 실기동 admission은 아니다.
+    resource_admission(packet, memory={'MemAvailable': 16*1024**3, 'MemTotal': 32*1024**3})
     if not worker_owned:
         check_destinations(packet, launcher_owned=launcher_owned)
     else:
@@ -876,28 +915,9 @@ class NativeProvider:
         self.check_factory_authority(authority)
         _check_pg(packet)
         pg = packet['pg']
-        path = packet['resource_guard']
-        source = canonical_path(path).read_bytes()
-        require(hashlib.sha256(source).hexdigest() == packet['pins'][path], 'resource source hash changed')
-        module = types.ModuleType('_s5_recovery_pinned_resource')
-        exec(compile(source, path, 'exec'), module.__dict__)
-        memory = {}
-        for line in Path('/proc/meminfo').read_text(encoding='ascii').splitlines():
-            match = re.fullmatch(r'(MemTotal|MemAvailable):\s+([0-9]+)\s+kB', line)
-            if match:
-                require(match[1] not in memory, 'duplicate memory observation')
-                memory[match[1]] = int(match[2])*1024
-        require(set(memory) == {'MemTotal', 'MemAvailable'}, 'memory observation missing')
+        # 준비와 동일한 해시 검사/bytes compile/API를 쓰되 실기동 직전 메모리를 새로 읽는다.
+        budget = resource_admission(packet)
         connections = sum(pg[k] for k in ('driver_connections', 'executor_connections', 'lock_connections'))
-        # 장기 관측 driver와 callback driver 최대 2, executor 1, lock 1.
-        # callback 단계는 순차지만 네 역할의 합을 보수적으로 admission에 넣는다.
-        computed_growth = max(1024**3, connections*pg['work_mem_bytes']*4 + pg['maintenance_work_mem_bytes'])
-        extra_growth = max(0, pg['growth_reserve_bytes']-computed_growth)
-        budget = module.calculate_execution_budget(mem_available_bytes=memory['MemAvailable'],
-            mem_total_bytes=memory['MemTotal'], pg_connections=connections,
-            work_mem_bytes=pg['work_mem_bytes'], maintenance_work_mem_bytes=pg['maintenance_work_mem_bytes'],
-            separate_service_caps=[extra_growth], installation_only=False)
-        require(budget['cap_bytes'] >= CAPS['joint_bytes'], 'latest resource admission below frozen cap')
         # 기존 PG 서비스의 상태만 고정 docker inspect로 읽는다. 자동 kill은 없다.
         inspect_argv = pg['inspect_argv']
         require(type(inspect_argv) is list and len(inspect_argv) == 7 and
