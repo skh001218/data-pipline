@@ -1602,11 +1602,19 @@ def real_worker(packet, case, phase, *, provider=None, record=None, handoff=None
                 require(query.isActive is True and p.monotonic() < deadline, 'query wait timeout/inactive')
                 snap = snapshot()
                 if target is not None and snap['progress'][0]['next_offset'] == target:
-                    # 필요없는live 관측을피하되오류후/목표도달후의기존검사는모두유지한다.
-                    physical = p.physical_checkpoint(case)
                     nonempty = [r for r in snap['batch_ledger'] if not r['empty'] and r['hi'] == target-1]
-                    if nonempty and _checkpoint_has(physical, 'commits', nonempty[-1]['batch_id']):
-                        return snap, physical
+                    latest = query.lastProgress if nonempty else None
+                    if latest is not None:
+                        completed_batch = latest.batchId
+                        require(type(completed_batch) is int and completed_batch >= 0,
+                                'invalid public completed batch progress')
+                        if completed_batch >= nonempty[-1]['batch_id']:
+                            # 최종검사는기존정상stop뒤에한다. 첫ACKhandoff는query를살려둔다.
+                            if target == 2:
+                                return snap, None
+                            physical = p.physical_checkpoint(case)
+                            if _checkpoint_has(physical, 'commits', nonempty[-1]['batch_id']):
+                                return snap, physical
                 p.sleep(0.1)
 
         def first_ack_handoff(producer_ack):
@@ -1666,8 +1674,6 @@ def real_worker(packet, case, phase, *, provider=None, record=None, handoff=None
         else:
             snap, physical = observe_until(2)
             checker_end = capture('S5-RRUN-checker-end')
-            require(checker_end['end_offset_exclusive'] == 2 and physical['query_id'] == query_id,
-                    'checker/query physical identity mismatch')
             live_before_stop = query.isActive
             require(live_before_stop is True and query.exception() is None,'query not live at final offset')
             query_stop_attempted = True
@@ -1675,6 +1681,13 @@ def real_worker(packet, case, phase, *, provider=None, record=None, handoff=None
             require(query.isActive is False, 'query stop unknown')
             query_stopped_explicitly = True
             record(dict(stage='query:stopped', query_id=query_id, run_id=run_id))
+            # writer종료후에도query동일성/목표batchcommit검사는생략하지않는다.
+            physical = p.physical_checkpoint(case)
+            require(checker_end['end_offset_exclusive'] == 2 and physical['query_id'] == query_id,
+                    'checker/query physical identity mismatch')
+            nonempty = [r for r in snap['batch_ledger'] if not r['empty'] and r['hi'] == 1]
+            require(nonempty and _checkpoint_has(physical, 'commits', nonempty[-1]['batch_id']),
+                    'target batch not checkpoint committed')
             before_final = snapshot()
             # 마지막 callback이 종료한 후 history 전부와 PG commit_seq를 다시 대조한다.
             require(len(histories) == before_final['progress'][0]['commit_seq'], 'history incomplete')
