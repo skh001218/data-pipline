@@ -32,27 +32,33 @@ with events as (
     -- 시각이 모두 NULL인 조회도 세션·상품당 대표 한 행을 보존한다.
     select * from first_views where view_rank = 1
 ), first_later_carts as (
-    -- 대표 조회보다 엄격히 늦은 장바구니만 좁은 세션·상품 키로 집계한다.
+    -- 미일치 키도 보존하고 대표 조회보다 엄격히 늦은 장바구니 시각만 집계한다.
     select
-        v.session_key,
-        v.product_id,
-        min(e.event_ts_utc) as cart_ts
+        coalesce(v.session_key, e.session_key) as session_key,
+        coalesce(v.product_id, e.product_id) as product_id,
+        min(e.event_ts_utc) filter (where e.event_ts_utc > v.view_ts) as cart_ts
     from representative_views as v
-    join events as e
+    full outer join (
+        select session_key, product_id, event_ts_utc
+        from events
+        where event_type = 'cart'
+    ) as e
         on e.session_key = v.session_key and e.product_id = v.product_id
-        and e.event_type = 'cart' and e.event_ts_utc > v.view_ts
-    group by v.session_key, v.product_id
+    group by coalesce(v.session_key, e.session_key), coalesce(v.product_id, e.product_id)
 ), first_later_purchases as (
-    -- 최초 장바구니보다 엄격히 늦은 구매만 같은 키로 집계한다.
+    -- 미일치 키도 보존하고 최초 장바구니보다 엄격히 늦은 구매 시각만 집계한다.
     select
-        c.session_key,
-        c.product_id,
-        min(e.event_ts_utc) as purchase_ts
+        coalesce(c.session_key, e.session_key) as session_key,
+        coalesce(c.product_id, e.product_id) as product_id,
+        min(e.event_ts_utc) filter (where e.event_ts_utc > c.cart_ts) as purchase_ts
     from first_later_carts as c
-    join events as e
+    full outer join (
+        select session_key, product_id, event_ts_utc
+        from events
+        where event_type = 'purchase'
+    ) as e
         on e.session_key = c.session_key and e.product_id = c.product_id
-        and e.event_type = 'purchase' and e.event_ts_utc > c.cart_ts
-    group by c.session_key, c.product_id
+    group by coalesce(c.session_key, e.session_key), coalesce(c.product_id, e.product_id)
 ), reached as (
     -- 후속 도달이 없어도 대표 조회의 날짜·상태·카테고리를 그대로 남긴다.
     select

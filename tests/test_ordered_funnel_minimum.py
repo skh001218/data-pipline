@@ -185,6 +185,26 @@ class OrderedFunnelTests(unittest.TestCase):
                            + [event('cart', 2, product=p) for p in ('p', 'q')]
                            + [event('purchase', 3)], explicit=expected)
 
+    def test_full_join_unmatched_and_duplicate_stages(self):
+        # FULL 양쪽의 미매칭 키는 축을 보존하고 같은 키의 중복 도달은 한 번만 센다.
+        expected = [(DAY, category, False, scope, v, c, p,
+                     c / v if v else None, p / c if c else None, 'v1', 'real')
+                    for category, v, c, p in [('cart_only', 0, 0, 0),
+                                              ('purchase_only', 0, 0, 0),
+                                              ('view_only', 1, 0, 0),
+                                              ('mixed', 1, 1, 1)]
+                    for scope in ('final', 'all_states')]
+        self.check_fixture('full_join_unmatched_and_duplicate_stages', [session()],
+                           [event('cart', 2, 'cart_only', 'cart_only'),
+                            event('purchase', 3, 'purchase_only', 'purchase_only'),
+                            event('view', 1, 'view_only', 'view_only'),
+                            event('view', 1, 'mixed', 'mixed')]
+                           + [event('cart', tick, 'mixed', 'mixed', source=str(i))
+                              for i, tick in enumerate((1, 2, 2, 3))]
+                           + [event('purchase', tick, 'mixed', 'mixed', source=str(i))
+                              for i, tick in enumerate((2, 2, 3, 3, 4))],
+                           explicit=expected)
+
     def test_explicit_full_row_contract(self):
         expected = [(DAY, 'c', False, scope, 1, 1, 1, 1.0, 1.0, 'v1', 'real')
                     for scope in ('final', 'all_states')]
