@@ -50,8 +50,19 @@ def _call_runner(
     *, lake_root, output_dir, run_id, processed_date, range_end_date, equivalence_prior_run=None,
 ):
     """dbt는 기존 프로젝트 Python에서 실행해 Airflow 의존성과 섞지 않는다."""
-    root = Path(__file__).resolve().parents[1]
-    argv = [str(root / ".venv/bin/python"), "-B", "-m", "ingest.stage3_day_run",
+    # 검증된 controller 환경만 받으며 conf/태스크 인자로 런타임을 교체하지 않는다.
+    worker_value = os.environ.get("ELP_STAGE3_WORKER_PYTHON")
+    source_value = os.environ.get("ELP_STAGE3_WORKER_SOURCE_ROOT")
+    if not isinstance(worker_value, str) or not worker_value or not isinstance(source_value, str) or not source_value:
+        raise AirflowFailException("명시 worker/source 결속이 없습니다; HOLD")
+    worker, root = Path(worker_value), Path(source_value)
+    if (not worker.is_absolute() or not root.is_absolute()
+            or '..' in worker.parts or '..' in root.parts
+            or str(worker) != worker_value or str(root) != source_value
+            or not worker.is_file() or not worker.stat().st_mode & 0o111
+            or not (root / "src").is_dir()):
+        raise AirflowFailException("worker/source 결속이 올바르지 않습니다; HOLD")
+    argv = [str(worker), "-B", "-m", "ingest.stage3_day_run",
             "--lake-root", str(lake_root), "--output-dir", str(output_dir), "--run-id", run_id,
             "--processed-date", processed_date.isoformat(), "--range-end-date", range_end_date.isoformat()]
     if equivalence_prior_run is not None:
