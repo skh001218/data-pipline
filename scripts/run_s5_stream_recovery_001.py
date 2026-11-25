@@ -300,40 +300,67 @@ def _check_argv(packet):
             shlex.quote(packet['stdout']) + ' 2>&1', 'exact command mismatch')
 
 
-def resource_admission(packet, *, memory=None):
+def resource_admission(packet, *, memory=None, record=None):
     """해시 검사한 동일 정책 bytes의 API를 호출한다. 기동·PG 연결은 없다.
 
     memory 주입은 준비 단계의 합성 계약 확인용이다. 실제 실행 전에는
     주입 없이 /proc 값을 새로 읽어 동일한 고정 cap 판정을 수행한다.
     """
-    path = packet['resource_guard']
-    source = canonical_path(path).read_bytes()
-    require(hashlib.sha256(source).hexdigest() == packet['pins'].get(path),
-            'resource source hash changed')
-    module = types.ModuleType('_s5_recovery_pinned_resource')
-    module.__file__ = path
-    exec(compile(source, path, 'exec'), module.__dict__)
-    calculate = getattr(module, 'calculate_execution_budget', None)
-    require(callable(calculate), 'resource budget API missing')
-    if memory is None:
-        memory = {}
-        for line in Path('/proc/meminfo').read_text(encoding='ascii').splitlines():
-            match = re.fullmatch(r'(MemTotal|MemAvailable):\s+([0-9]+)\s+kB', line)
-            if match:
-                require(match[1] not in memory, 'duplicate memory observation')
-                memory[match[1]] = int(match[2]) * 1024
-    require(type(memory) is dict and set(memory) == {'MemTotal', 'MemAvailable'},
-            'memory observation missing')
-    pg = packet['pg']
-    connections = sum(pg[k] for k in ('driver_connections', 'executor_connections', 'lock_connections'))
-    computed_growth = max(1024**3, connections*pg['work_mem_bytes']*4 + pg['maintenance_work_mem_bytes'])
-    extra_growth = max(0, pg['growth_reserve_bytes']-computed_growth)
-    budget = calculate(mem_available_bytes=memory['MemAvailable'],
-        mem_total_bytes=memory['MemTotal'], pg_connections=connections,
-        work_mem_bytes=pg['work_mem_bytes'], maintenance_work_mem_bytes=pg['maintenance_work_mem_bytes'],
-        separate_service_caps=[extra_growth], installation_only=False)
-    require(budget['cap_bytes'] >= CAPS['joint_bytes'], 'latest resource admission below frozen cap')
-    return budget
+    # 실패시점값만고정필드로남긴다. 예외본문/경로/환경은기록하지않는다.
+    detail = dict(substage='policy_read', mem_total_bytes=None, mem_available_bytes=None,
+                  budget_cap_bytes=None, required_cap_bytes=CAPS['joint_bytes'],
+                  memory_input_kind='injected' if memory is not None else 'proc_meminfo')
+    try:
+        path = packet['resource_guard']
+        source = canonical_path(path).read_bytes()
+        detail['substage'] = 'policy_sha'
+        require(hashlib.sha256(source).hexdigest() == packet['pins'].get(path),
+                'resource source hash changed')
+        detail['substage'] = 'policy_compile'
+        module = types.ModuleType('_s5_recovery_pinned_resource')
+        module.__file__ = path
+        exec(compile(source, path, 'exec'), module.__dict__)
+        detail['substage'] = 'policy_api'
+        calculate = getattr(module, 'calculate_execution_budget', None)
+        require(callable(calculate), 'resource budget API missing')
+        detail['substage'] = 'memory_read'
+        if memory is None:
+            memory = {}
+            for line in Path('/proc/meminfo').read_text(encoding='ascii').splitlines():
+                match = re.fullmatch(r'(MemTotal|MemAvailable):\s+([0-9]+)\s+kB', line)
+                if match:
+                    require(match[1] not in memory, 'duplicate memory observation')
+                    memory[match[1]] = int(match[2]) * 1024
+        detail['substage'] = 'memory_validate'
+        for key, field in (('MemTotal', 'mem_total_bytes'), ('MemAvailable', 'mem_available_bytes')):
+            value = memory.get(key) if type(memory) is dict else None
+            if type(value) is int and value >= 0:
+                detail[field] = value
+        require(type(memory) is dict and set(memory) == {'MemTotal', 'MemAvailable'},
+                'memory observation missing')
+        pg = packet['pg']
+        connections = sum(pg[k] for k in ('driver_connections', 'executor_connections', 'lock_connections'))
+        computed_growth = max(1024**3, connections*pg['work_mem_bytes']*4 + pg['maintenance_work_mem_bytes'])
+        extra_growth = max(0, pg['growth_reserve_bytes']-computed_growth)
+        detail['substage'] = 'budget_compute'
+        budget = calculate(mem_available_bytes=memory['MemAvailable'],
+            mem_total_bytes=memory['MemTotal'], pg_connections=connections,
+            work_mem_bytes=pg['work_mem_bytes'], maintenance_work_mem_bytes=pg['maintenance_work_mem_bytes'],
+            separate_service_caps=[extra_growth], installation_only=False)
+        detail['substage'] = 'cap_check'
+        value = budget.get('cap_bytes') if type(budget) is dict else None
+        if type(value) is int and value >= 0:
+            detail['budget_cap_bytes'] = value
+        require(budget['cap_bytes'] >= CAPS['joint_bytes'], 'latest resource admission below frozen cap')
+        return budget
+    except Exception as error:
+        if record is not None:
+            try:
+                record(dict(stage='resource:failure', error_type=type(error).__name__, **detail))
+            except Exception:
+                # 관측저장실패가원검사실패를덮지않게한다.
+                pass
+        raise
 
 
 def prepare_check(packet_path, *, launcher_owned=False, worker_owned=False):
@@ -1096,7 +1123,7 @@ class NativeProvider:
         preflight_event(getattr(self, 'failure_record', None), 'BEGIN', self.preflight_stage,
                         os.getpid(), 'driver')
         # 준비와 동일한 해시 검사/bytes compile/API를 쓰되 실기동 직전 메모리를 새로 읽는다.
-        budget = resource_admission(packet)
+        budget = resource_admission(packet, record=getattr(self, 'failure_record', None))
         connections = sum(pg[k] for k in ('driver_connections', 'executor_connections', 'lock_connections'))
         # 기존 PG 서비스의 상태만 고정 docker inspect로 읽는다. 자동 kill은 없다.
         inspect_argv = pg['inspect_argv']
