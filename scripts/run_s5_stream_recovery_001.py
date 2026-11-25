@@ -2105,6 +2105,65 @@ def run_parent(packet, packet_path, decision_path, *, boundary=None):
         return held
 
 
+def checkpoint_failure_diagnostic(exc, *, phase, runner_sha256, observed_at_monotonic_ns) -> dict | None:
+    """다음 실패의 고정 관측만 남기며 예외 본문이나 원경로는 읽지 않는다."""
+    modules = {
+        'ingest.stream_checkpoint_io': ('checkpoint_io', (
+            '_path_parts', '_open_dir', '_walk', '_stamp', '_read_file', '_pairs',
+            '_constant', '_json', '_read_identity', '_write_identity', '_same_root',
+            'create_checkpoint_files', '_metadata', '_lines', '_commit_log',
+            '_offset_log', '_logs', 'observe_checkpoint_files', 'start_from_checkpoint_files')),
+        'ingest.stream_checkpoint': ('checkpoint', (
+            '_int64', '_identity_valid', 'evaluate_checkpoint_start', 'start_guarded_query')),
+    }
+    kind = type(exc)
+    if kind.__name__ != 'CheckpointHoldError' or kind.__module__ not in modules:
+        return None
+    if (type(phase) is not str or phase not in (
+            'expected_fault', 'planned_resume', 'broker_restart', 'after_restart')
+            or type(runner_sha256) is not str
+            or re.fullmatch('[0-9a-f]{64}', runner_sha256) is None
+            or type(observed_at_monotonic_ns) is not int
+            or observed_at_monotonic_ns < 0):
+        return None
+    diagnostic = dict(reason_code='CHECKPOINT_FAILURE_OBSERVED',
+        error_type='CheckpointHoldError', origin_module='UNKNOWN',
+        origin_function=None, origin_line=None, caller_boundary=None, caller_line=None,
+        underlying_error_type=None, phase=phase, runner_sha256=runner_sha256,
+        observed_at_monotonic_ns=observed_at_monotonic_ns)
+    runner_modules = ('__main__', 'run_s5_stream_recovery_001',
+                      'scripts.run_s5_stream_recovery_001')
+    frame_tb = exc.__traceback__
+    # 끝까지 도달한 실제 허용 predicate만 선택한다. _hold와 _boundary는 제외한다.
+    for _ in range(32):
+        if frame_tb is None:
+            break
+        frame = frame_tb.tb_frame
+        module = frame.f_globals.get('__name__')
+        function = frame.f_code.co_name
+        line = frame_tb.tb_lineno
+        if type(module) is str and type(function) is str and type(line) is int and line > 0:
+            allowed = modules.get(module)
+            if allowed is not None and function in allowed[1]:
+                diagnostic.update(origin_module=allowed[0], origin_function=function, origin_line=line)
+            if ((module in runner_modules and function in ('physical_checkpoint', 'observe_until'))
+                    or (module == 'ingest.stream_query' and function == 'start_kafka_query')
+                    or (module in modules and function == 'start_from_checkpoint_files')):
+                diagnostic.update(caller_boundary=function, caller_line=line)
+        frame_tb = frame_tb.tb_next
+    # 즉시 context의 고정 IO/parse 클래스만 확인하고 연쇄 예외는 따라가지 않는다.
+    context_kind = type(exc.__context__)
+    if context_kind in (OSError, FileNotFoundError, PermissionError, IsADirectoryError,
+            NotADirectoryError, FileExistsError, BlockingIOError, InterruptedError,
+            TimeoutError, ConnectionError, BrokenPipeError, ConnectionAbortedError,
+            ConnectionRefusedError, ConnectionResetError, EOFError, ValueError,
+            UnicodeDecodeError, UnicodeEncodeError, UnicodeTranslateError):
+        diagnostic['underlying_error_type'] = context_kind.__name__
+    elif context_kind.__module__ == 'json.decoder' and context_kind.__name__ == 'JSONDecodeError':
+        diagnostic['underlying_error_type'] = 'JSONDecodeError'
+    return diagnostic
+
+
 def worker_entry(packet_path, decision_path, actual_argv, *, provider=None):
     """부모의 exact claim·FD·phase 검사를 통과한 worker만 Native API를 연다."""
     require(str(packet_path) == FINAL_PACKET and str(decision_path) == FINAL_DECISION,
@@ -2183,9 +2242,22 @@ def worker_entry(packet_path, decision_path, actual_argv, *, provider=None):
             p.write_json(phase_paths(case,phase)['result'],result)
             return result
         except BaseException as exc:
+            checkpoint_diagnostic = None
+            # 진단 생성이나 기록 실패로 원 primary 예외와 기존 HOLD 경로를 덮지 않는다.
+            try:
+                checkpoint_diagnostic = checkpoint_failure_diagnostic(exc, phase=phase,
+                    runner_sha256=packet['pins'][SELF], observed_at_monotonic_ns=time.monotonic_ns())
+            except BaseException:
+                pass
+            if checkpoint_diagnostic is not None:
+                try:
+                    record(dict(stage='worker:checkpoint_failure', checkpoint_diagnostic=checkpoint_diagnostic))
+                except BaseException:
+                    pass
             record(dict(stage='worker:HOLD',error_type=type(exc).__name__,gateway_unknown=gateway_unknown))
             p.write_json(phase_paths(case,phase)['result'],dict(status='HOLD',error_type=type(exc).__name__,
-                gateway_reaped=not gateway_unknown, commit_known=False, fault_point=case['fault_point']))
+                gateway_reaped=not gateway_unknown, commit_known=False, fault_point=case['fault_point'],
+                **({'checkpoint_diagnostic': checkpoint_diagnostic} if checkpoint_diagnostic is not None else {})))
             if gateway_unknown and provider is None:
                 # stdin과 소유 관계를 보존한다. 강제 종료나 재기동하지 않는다.
                 record(dict(stage='worker:preserved',pid=os.getpid(),reaped=False,status='HOLD'))
