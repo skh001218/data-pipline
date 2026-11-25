@@ -11,6 +11,8 @@ class Query:
     def __init__(self,normal):self.normal=normal;self.calls=0;self.failed=False
     @property
     def isActive(self):return not self.failed
+    @property
+    def lastProgress(self):return types.SimpleNamespace(batchId=0)
     def exception(self):
         self.calls+=1
         if not self.normal and self.calls>=2:
@@ -51,6 +53,7 @@ class ObservationBoundary(unittest.TestCase):
         refused=exercise(refuse_final=True)
         self.assertEqual(refused,{'status':'CHECKPOINT_HOLD','same_exception':True,'physical_failure_states':[True]})
         normal=exercise(normal=True)
-        self.assertEqual(normal,{'status':'RETURNED','physical_failure_states':[False],'error_writes':0})
+        # 최종물리검사는stop뒤caller에서검증한다. 별도실caller시험이정상/거부를담당한다.
+        self.assertEqual(normal,{'status':'RETURNED','physical_failure_states':[],'error_writes':0})
 
 if __name__=='__main__':unittest.main()
