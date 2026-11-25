@@ -370,6 +370,11 @@ def prepare_check(packet_path, *, launcher_owned=False, worker_owned=False):
     canonical_path(packet['resource_guard'])
     _check_pg(packet)
     _check_argv(packet)
+    # 선택한 terminal argv 해시는 전체 packet SHA를 통해 새 결정에 결속된다.
+    if 'launcher_shell_argv_sha256' in packet:
+        bound_hash = packet['launcher_shell_argv_sha256']
+        require(type(bound_hash) is str and re.fullmatch(r'[0-9a-f]{64}', bound_hash) is not None,
+                'invalid launcher shell argv hash')
     from uuid import UUID
     owners = packet.get('owner_tokens', {})
     require(set(owners) == {'1','2','3'} and len(set(owners.values())) == 3, 'three ownership UUIDs required')
@@ -450,9 +455,10 @@ def public_identity(identity):
 
 class PreflightHold(Hold):
     """원문 예외 대신 고정 코드·단계·PID·소유 판정만 전달한다."""
-    def __init__(self, reason_code, stage, pid, ownership):
+    def __init__(self, reason_code, stage, pid, ownership, mismatch_fields=None):
         self.reason_code, self.stage = reason_code, stage
         self.pid, self.ownership = pid, ownership
+        self.mismatch_fields = _checked_mismatch_fields(mismatch_fields)
         super().__init__(reason_code)
 
 
@@ -461,15 +467,33 @@ _PREFLIGHT_REASONS = frozenset({'BEGIN', 'OK', 'CHECK_FAILED', 'OWNED_LAUNCHER',
 _PREFLIGHT_STAGES = frozenset({'authority', 'cgroup', 'resource', 'pg_identity',
     'related_process_scan', 'ports', 'schema_collision', 'complete', 'unknown'})
 
+_PREFLIGHT_MISMATCH_FIELDS = frozenset({'argv', 'argv_flags', 'argv_command', 'uid',
+    'pid', 'ppid', 'startticks', 'cgroup', 'unit', 'identity_read', 'identity_shape',
+    'ancestor_chain'})
 
-def preflight_event(record, reason_code, stage, pid, ownership):
+
+def _checked_mismatch_fields(fields):
+    """불일치 값 대신 고정된 필드명만 증거에 허용한다."""
+    if fields is None:
+        return None
+    require(type(fields) in (list, tuple) and bool(fields)
+            and all(type(field) is str and field in _PREFLIGHT_MISMATCH_FIELDS for field in fields),
+            'invalid preflight mismatch fields')
+    return tuple(sorted(set(fields)))
+
+
+def preflight_event(record, reason_code, stage, pid, ownership, mismatch_fields=None):
     """argv·환경·원문 예외는 logger에 전달하지 않는다."""
     require(reason_code in _PREFLIGHT_REASONS and stage in _PREFLIGHT_STAGES,
             'invalid preflight evidence code')
     require(type(pid) is int and pid > 0 and ownership in ('owned', 'unowned', 'unknown', 'driver'),
             'invalid preflight evidence identity')
+    fields = _checked_mismatch_fields(mismatch_fields)
     if record is not None:
-        record(dict(reason_code=reason_code, stage=stage, pid=pid, ownership=ownership))
+        event = dict(reason_code=reason_code, stage=stage, pid=pid, ownership=ownership)
+        if fields is not None:
+            event['mismatch_fields'] = list(fields)
+        record(event)
 
 
 def launcher_process_identity(pid):
@@ -483,9 +507,18 @@ def scan_related_processes(packet, *, driver_pid=None, identity_reader=None,
     driver_pid = os.getpid() if driver_pid is None else driver_pid
     reader = launcher_process_identity if identity_reader is None else identity_reader
     stage = 'related_process_scan'
-    def reject(code, pid, ownership='unknown'):
-        preflight_event(record, code, stage, pid, ownership)
-        raise PreflightHold(code, stage, pid, ownership)
+    def reject(code, pid, ownership='unknown', mismatch_fields=None):
+        preflight_event(record, code, stage, pid, ownership, mismatch_fields)
+        raise PreflightHold(code, stage, pid, ownership, mismatch_fields)
+    def changed_fields(now, saved):
+        # 실제 달라진 신원 필드명만 남기고 값이나 argv는 보관하지 않는다.
+        return [key for key in ('argv', 'uid', 'pid', 'ppid', 'startticks', 'cgroup')
+                if now.get(key) != saved.get(key)] or ['identity_shape']
+    def reread(saved):
+        now = identity(saved['pid'])
+        if now != saved:
+            reject('PROCESS_IDENTITY_CHANGED', saved['pid'],
+                   mismatch_fields=changed_fields(now, saved))
     def identity(pid):
         try:
             value = reader(pid)
@@ -497,19 +530,25 @@ def scan_related_processes(packet, *, driver_pid=None, identity_reader=None,
                 and type(value.get('argv')) is list and bool(value['argv'])
                 and all(type(x) is bytes and b'\0' not in x for x in value['argv']))
         except Exception:
-            reject('PROCESS_IDENTITY_UNKNOWN', pid)
+            reject('PROCESS_IDENTITY_UNKNOWN', pid, mismatch_fields=['identity_read'])
         if not valid:
-            reject('PROCESS_IDENTITY_UNKNOWN', pid)
+            reject('PROCESS_IDENTITY_UNKNOWN', pid, mismatch_fields=['identity_shape'])
         return value
     driver = identity(driver_pid)
     expected_driver = [os.fsencode(x) for x in packet['parent_argv']]
     if (driver['argv'] != expected_driver or driver['uid'] != os.getuid()
             or driver['cgroup'] != packet['cgroup']['path']):
-        reject('PROCESS_IDENTITY_UNKNOWN', driver_pid)
+        reject('PROCESS_IDENTITY_UNKNOWN', driver_pid, mismatch_fields=[
+            key for key, expected in (('argv', expected_driver), ('uid', os.getuid()),
+                ('cgroup', packet['cgroup']['path'])) if driver[key] != expected])
     expected_launcher = [os.fsencode(x) for x in packet['systemd_launcher']]
     unit = os.fsencode('--unit=' + packet['cgroup']['unit'])
     if expected_launcher.count(unit) != 1:
-        reject('PROCESS_IDENTITY_UNKNOWN', driver_pid)
+        reject('PROCESS_IDENTITY_UNKNOWN', driver_pid, mismatch_fields=['unit'])
+    bound_hash = packet.get('launcher_shell_argv_sha256')
+    if 'launcher_shell_argv_sha256' in packet and not (type(bound_hash) is str
+            and re.fullmatch(r'[0-9a-f]{64}', bound_hash) is not None):
+        reject('PROCESS_IDENTITY_UNKNOWN', driver_pid, mismatch_fields=['argv'])
     def exact_launcher(argv):
         systemd = (len(argv) == len(expected_launcher)
             and argv[0] in (expected_launcher[0], b'/usr/bin/systemd-run', b'/bin/systemd-run')
@@ -517,7 +556,13 @@ def scan_related_processes(packet, *, driver_pid=None, identity_reader=None,
         shell = (len(argv) == 3 and argv[0] in
             (b'/bin/bash', b'/usr/bin/bash', b'bash', b'/bin/sh', b'/usr/bin/sh', b'sh')
             and argv[1] in (b'-c', b'-lc') and argv[2] == os.fsencode(packet['command']))
-        return systemd or shell
+        # 본문 해석 없이 NUL 종료 전체 argv의 정확한 해시만 대조한다.
+        terminal = (bound_hash is not None and len(argv) == 3 and argv[0] in
+            (b'/bin/bash', b'/usr/bin/bash', b'bash', b'/bin/sh', b'/usr/bin/sh', b'sh')
+            and argv[1] == b'-lic'
+            and hashlib.sha256(b'\0'.join(argv) + b'\0').hexdigest() == bound_hash)
+        return systemd or shell or terminal
+    stopped = {}
     allowed, chain = {}, {driver_pid: driver}
     child = driver
     for _ in range(64):
@@ -525,21 +570,22 @@ def scan_related_processes(packet, *, driver_pid=None, identity_reader=None,
         if pid <= 1:
             break
         if pid in chain:
-            reject('PROCESS_IDENTITY_UNKNOWN', pid)
+            reject('PROCESS_IDENTITY_UNKNOWN', pid, mismatch_fields=['ancestor_chain'])
         parent = identity(pid)
         if parent['startticks'] > child['startticks']:
-            reject('PROCESS_IDENTITY_UNKNOWN', pid)
+            reject('PROCESS_IDENTITY_UNKNOWN', pid, mismatch_fields=['startticks'])
         if not exact_launcher(parent['argv']):
+            stopped[pid] = ['argv']
             break  # 다른 조상을 포괄적으로 허용하지 않는다.
         if parent['uid'] != driver['uid']:
-            reject('PROCESS_IDENTITY_UNKNOWN', pid)
-        if identity(child['pid']) != child or identity(pid) != parent:
-            reject('PROCESS_IDENTITY_CHANGED', pid)
+            reject('PROCESS_IDENTITY_UNKNOWN', pid, mismatch_fields=['uid'])
+        reread(child)
+        reread(parent)
         allowed[pid] = parent
         chain[pid] = parent
         child = parent
     else:
-        reject('PROCESS_IDENTITY_UNKNOWN', child['pid'])
+        reject('PROCESS_IDENTITY_UNKNOWN', child['pid'], mismatch_fields=['ancestor_chain'])
     entries = Path('/proc').iterdir() if proc_entries is None else proc_entries
     for directory in entries:
         if not directory.name.isdecimal() or int(directory.name) == driver_pid:
@@ -550,7 +596,7 @@ def scan_related_processes(packet, *, driver_pid=None, identity_reader=None,
         except FileNotFoundError:
             continue
         except OSError:
-            reject('PROCESS_IDENTITY_UNKNOWN', pid)
+            reject('PROCESS_IDENTITY_UNKNOWN', pid, mismatch_fields=['identity_read'])
         # 이전 고정본의 별개 driver도 같은 실행 family로 보수적으로 거부한다.
         related = (b'/scripts/run_s5_stream_recovery_001.py' in raw or SELF.encode() in raw
             or any(c['work'].encode() in raw or c['generation'].encode() in raw
@@ -559,14 +605,16 @@ def scan_related_processes(packet, *, driver_pid=None, identity_reader=None,
             continue
         now = identity(pid)
         if raw != b'\0'.join(now['argv']) + b'\0':
-            reject('PROCESS_IDENTITY_CHANGED', pid)
+            reject('PROCESS_IDENTITY_CHANGED', pid, mismatch_fields=['argv'])
         if pid not in allowed:
-            reject('RELATED_PROCESS', pid, 'unowned')
-        if now != allowed[pid] or any(identity(p) != saved for p, saved in chain.items()):
-            reject('PROCESS_IDENTITY_CHANGED', pid)
+            reject('RELATED_PROCESS', pid, 'unowned', stopped.get(pid, ['ancestor_chain']))
+        if now != allowed[pid]:
+            reject('PROCESS_IDENTITY_CHANGED', pid, mismatch_fields=changed_fields(now, allowed[pid]))
+        for saved in chain.values():
+            reread(saved)
         preflight_event(record, 'OWNED_LAUNCHER', stage, pid, 'owned')
-    if any(identity(p) != saved for p, saved in chain.items()):
-        reject('PROCESS_IDENTITY_CHANGED', driver_pid)
+    for saved in chain.values():
+        reread(saved)
     return sorted(allowed)
 
 
@@ -1696,7 +1744,8 @@ class NativeBoundary:
                  else getattr(self.provider, 'preflight_stage', 'unknown'))
         pid = error.pid if isinstance(error, PreflightHold) else os.getpid()
         ownership = error.ownership if isinstance(error, PreflightHold) else 'driver'
-        preflight_event(jsonl_recorder(stream), reason, stage, pid, ownership)
+        mismatch_fields = error.mismatch_fields if isinstance(error, PreflightHold) else None
+        preflight_event(jsonl_recorder(stream), reason, stage, pid, ownership, mismatch_fields)
         stream.close()
         self.provider.failure_record = None
 
