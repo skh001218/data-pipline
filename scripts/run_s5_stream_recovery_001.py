@@ -27,12 +27,12 @@ import threading
 import types
 
 
-# 원 r3 후보·패킷을 보존하고 의존성 수정본만 별도 경로에 결속한다.
-ROOT = Path('/home/skh/.hermes/profiles/ub370-ube0c/paseo-team/dev-lead/stage5-stream-recovery-resourcefix-candidate')
+# 원 실행/HOLD는 보존하고 launcher 소유권 수정본만 별도 결속한다.
+ROOT = Path('/home/skh/.hermes/profiles/ub370-ube0c/paseo-team/dev-lead/stage5-stream-recovery-launcherfix-candidate')
 K = Path('/home/skh/.hermes/profiles/ub370-ube0c/outputs/stage2-run/kickoff')
 SCOPE = 'synthetic-stream-recovery-001'
-FINAL_PACKET = '/home/skh/.hermes/profiles/ub370-ube0c/outputs/stage2-run/kickoff/S5-RECOVERY-native-001-resourcefix-packet.json'
-FINAL_DECISION = '/home/skh/.hermes/profiles/detective/outputs/log-data-pipeline/stage5/S5-RECOVERY-native-001-resourcefix-decision.json'
+FINAL_PACKET = '/home/skh/.hermes/profiles/ub370-ube0c/outputs/stage2-run/kickoff/S5-RECOVERY-native-001-launcherfix-r2-packet.json'
+FINAL_DECISION = '/home/skh/.hermes/profiles/detective/outputs/log-data-pipeline/stage5/S5-RECOVERY-native-001-launcherfix-r2-decision.json'
 INPUT = str(K / 'S5-RECOVERY-native-min-input.csv')
 INPUT_SHA256 = 'e13bf231735d219a9f3865a2c3808fd29ff644437906044b8e23e233b5a52b16'
 SELF = str(ROOT / 'scripts/run_s5_stream_recovery_001.py')
@@ -380,7 +380,8 @@ def prepare_check(packet_path, *, launcher_owned=False, worker_owned=False):
     require(packet.get('phase_outputs') == expected_outputs, 'exact phase output paths not bound')
     require(packet.get('journal_paths') == {str(c['fault_point']):c['work']+'/producer.jsonl'
             for c in packet['cases']},'one exact journal per generation required')
-    require('preflight_log' in packet['outputs'], 'preflight audit output not bound')
+    require({'preflight_log', 'failure_log'} <= packet['outputs'].keys(),
+            'preflight sanitized audit outputs not bound')
     require(packet.get('commands') == expected_commands(packet), 'broker command mismatch')
     require(set(packet.get('broker_configs', {})) == {'1', '2', '3'}, 'missing broker config bytes')
     require(len(set(packet['cluster_ids'].values())) == 3 and
@@ -445,6 +446,128 @@ def process_identity(pid):
 
 def public_identity(identity):
     return {k: v for k, v in identity.items() if k != 'argv'}
+
+
+class PreflightHold(Hold):
+    """원문 예외 대신 고정 코드·단계·PID·소유 판정만 전달한다."""
+    def __init__(self, reason_code, stage, pid, ownership):
+        self.reason_code, self.stage = reason_code, stage
+        self.pid, self.ownership = pid, ownership
+        super().__init__(reason_code)
+
+
+_PREFLIGHT_REASONS = frozenset({'BEGIN', 'OK', 'CHECK_FAILED', 'OWNED_LAUNCHER',
+    'RELATED_PROCESS', 'PROCESS_IDENTITY_UNKNOWN', 'PROCESS_IDENTITY_CHANGED'})
+_PREFLIGHT_STAGES = frozenset({'authority', 'cgroup', 'resource', 'pg_identity',
+    'related_process_scan', 'ports', 'schema_collision', 'complete', 'unknown'})
+
+
+def preflight_event(record, reason_code, stage, pid, ownership):
+    """argv·환경·원문 예외는 logger에 전달하지 않는다."""
+    require(reason_code in _PREFLIGHT_REASONS and stage in _PREFLIGHT_STAGES,
+            'invalid preflight evidence code')
+    require(type(pid) is int and pid > 0 and ownership in ('owned', 'unowned', 'unknown', 'driver'),
+            'invalid preflight evidence identity')
+    if record is not None:
+        record(dict(reason_code=reason_code, stage=stage, pid=pid, ownership=ownership))
+
+
+def launcher_process_identity(pid):
+    """/proc의 동일 PID 신원에 실제 소유 UID를 함께 읽는다."""
+    return dict(process_identity(pid), uid=Path(f'/proc/{pid}').stat().st_uid)
+
+
+def scan_related_processes(packet, *, driver_pid=None, identity_reader=None,
+                           proc_entries=None, record=None):
+    """정확한 연속 조상 launcher만 제외하고 별개 관련 작업은 거부한다."""
+    driver_pid = os.getpid() if driver_pid is None else driver_pid
+    reader = launcher_process_identity if identity_reader is None else identity_reader
+    stage = 'related_process_scan'
+    def reject(code, pid, ownership='unknown'):
+        preflight_event(record, code, stage, pid, ownership)
+        raise PreflightHold(code, stage, pid, ownership)
+    def identity(pid):
+        try:
+            value = reader(pid)
+            valid = (type(value) is dict and value.get('pid') == pid
+                and all(type(value.get(k)) is int for k in ('pid', 'ppid', 'startticks', 'uid'))
+                and value['pid'] > 0 and value['ppid'] >= 0 and value['ppid'] != pid
+                and value['startticks'] > 0 and value['uid'] >= 0
+                and type(value.get('cgroup')) is str and value['cgroup'].startswith('/')
+                and type(value.get('argv')) is list and bool(value['argv'])
+                and all(type(x) is bytes and b'\0' not in x for x in value['argv']))
+        except Exception:
+            reject('PROCESS_IDENTITY_UNKNOWN', pid)
+        if not valid:
+            reject('PROCESS_IDENTITY_UNKNOWN', pid)
+        return value
+    driver = identity(driver_pid)
+    expected_driver = [os.fsencode(x) for x in packet['parent_argv']]
+    if (driver['argv'] != expected_driver or driver['uid'] != os.getuid()
+            or driver['cgroup'] != packet['cgroup']['path']):
+        reject('PROCESS_IDENTITY_UNKNOWN', driver_pid)
+    expected_launcher = [os.fsencode(x) for x in packet['systemd_launcher']]
+    unit = os.fsencode('--unit=' + packet['cgroup']['unit'])
+    if expected_launcher.count(unit) != 1:
+        reject('PROCESS_IDENTITY_UNKNOWN', driver_pid)
+    def exact_launcher(argv):
+        systemd = (len(argv) == len(expected_launcher)
+            and argv[0] in (expected_launcher[0], b'/usr/bin/systemd-run', b'/bin/systemd-run')
+            and argv[1:] == expected_launcher[1:])
+        shell = (len(argv) == 3 and argv[0] in
+            (b'/bin/bash', b'/usr/bin/bash', b'bash', b'/bin/sh', b'/usr/bin/sh', b'sh')
+            and argv[1] in (b'-c', b'-lc') and argv[2] == os.fsencode(packet['command']))
+        return systemd or shell
+    allowed, chain = {}, {driver_pid: driver}
+    child = driver
+    for _ in range(64):
+        pid = child['ppid']
+        if pid <= 1:
+            break
+        if pid in chain:
+            reject('PROCESS_IDENTITY_UNKNOWN', pid)
+        parent = identity(pid)
+        if parent['startticks'] > child['startticks']:
+            reject('PROCESS_IDENTITY_UNKNOWN', pid)
+        if not exact_launcher(parent['argv']):
+            break  # 다른 조상을 포괄적으로 허용하지 않는다.
+        if parent['uid'] != driver['uid']:
+            reject('PROCESS_IDENTITY_UNKNOWN', pid)
+        if identity(child['pid']) != child or identity(pid) != parent:
+            reject('PROCESS_IDENTITY_CHANGED', pid)
+        allowed[pid] = parent
+        chain[pid] = parent
+        child = parent
+    else:
+        reject('PROCESS_IDENTITY_UNKNOWN', child['pid'])
+    entries = Path('/proc').iterdir() if proc_entries is None else proc_entries
+    for directory in entries:
+        if not directory.name.isdecimal() or int(directory.name) == driver_pid:
+            continue
+        pid = int(directory.name)
+        try:
+            raw = (directory / 'cmdline').read_bytes()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            reject('PROCESS_IDENTITY_UNKNOWN', pid)
+        # 이전 고정본의 별개 driver도 같은 실행 family로 보수적으로 거부한다.
+        related = (b'/scripts/run_s5_stream_recovery_001.py' in raw or SELF.encode() in raw
+            or any(c['work'].encode() in raw or c['generation'].encode() in raw
+                   for c in packet['cases']))
+        if not related:
+            continue
+        now = identity(pid)
+        if raw != b'\0'.join(now['argv']) + b'\0':
+            reject('PROCESS_IDENTITY_CHANGED', pid)
+        if pid not in allowed:
+            reject('RELATED_PROCESS', pid, 'unowned')
+        if now != allowed[pid] or any(identity(p) != saved for p, saved in chain.items()):
+            reject('PROCESS_IDENTITY_CHANGED', pid)
+        preflight_event(record, 'OWNED_LAUNCHER', stage, pid, 'owned')
+    if any(identity(p) != saved for p, saved in chain.items()):
+        reject('PROCESS_IDENTITY_CHANGED', driver_pid)
+    return sorted(allowed)
 
 
 def wait_owned(proc, *, timeout, stage, record):
@@ -911,10 +1034,16 @@ class NativeProvider:
         return all(versions.get(key) == value['version'] for key, value in receipts.items())
 
     def parent_preflight(self, packet, authority):
-        # 여기까지 오기 전에 모든 bytes/argv/권한이 검사되어 있어야 한다.
+        # 호출 권한을 확인한 다음 단계만 고정 코드로 기록한다.
+        self.preflight_stage = 'authority'
+        preflight_event(getattr(self, 'failure_record', None), 'BEGIN', self.preflight_stage,
+                        os.getpid(), 'driver')
         self.check_factory_authority(authority)
         _check_pg(packet)
         pg = packet['pg']
+        self.preflight_stage = 'resource'
+        preflight_event(getattr(self, 'failure_record', None), 'BEGIN', self.preflight_stage,
+                        os.getpid(), 'driver')
         # 준비와 동일한 해시 검사/bytes compile/API를 쓰되 실기동 직전 메모리를 새로 읽는다.
         budget = resource_admission(packet)
         connections = sum(pg[k] for k in ('driver_connections', 'executor_connections', 'lock_connections'))
@@ -924,6 +1053,9 @@ class NativeProvider:
                 Path(inspect_argv[0]).is_absolute() and inspect_argv[1:] ==
                 ['inspect', '--type', 'container', '--format', PG_INSPECT_FORMAT, 'elp-stage0-postgres-1'] and
                 inspect_argv[0] in packet['pins'], 'PG inspect argv not pinned')
+        self.preflight_stage = 'pg_identity'
+        preflight_event(getattr(self, 'failure_record', None), 'BEGIN', self.preflight_stage,
+                        os.getpid(), 'driver')
         self.preflight_stream = Path(packet['outputs']['preflight_log']).open('x', encoding='utf-8')
         pre_record = jsonl_recorder(self.preflight_stream)
         pre_record(dict(stage='pg-inspect:before_launch',argv=inspect_argv))
@@ -943,20 +1075,21 @@ class NativeProvider:
                 observed['State']['StartedAt'] == baseline['started_at'] and
                 observed['State']['Running'] is True and observed['State']['OOMKilled'] is False,
                 'existing PG service baseline changed')
-        # 환경 변수는 읽지 않는다. 관련 process의 공개 argv만 확인한다.
-        for directory in Path('/proc').iterdir():
-            if not directory.name.isdecimal() or int(directory.name) == os.getpid():
-                continue
-            try:
-                argv = (directory/'cmdline').read_bytes()
-            except FileNotFoundError:
-                continue
-            require(not (SELF.encode() in argv or any(c['work'].encode() in argv or c['generation'].encode() in argv
-                                                     for c in packet['cases'])), 'related process already exists')
+        # 실제 UID/PID/startticks/명령/unit/연속 parentchain으로 입증된 launcher만 제외한다.
+        self.preflight_stage = 'related_process_scan'
+        preflight_event(getattr(self, 'failure_record', None), 'BEGIN', self.preflight_stage,
+                        os.getpid(), 'driver')
+        scan_related_processes(packet, record=getattr(self, 'failure_record', None))
+        self.preflight_stage = 'ports'
+        preflight_event(getattr(self, 'failure_record', None), 'BEGIN', self.preflight_stage,
+                        os.getpid(), 'driver')
         for port in (19096, 19097):
             with socket.socket() as sock:
                 sock.bind(('127.0.0.1', port))
         # 연결은 새 권한 확인 뒤에만 연다. CREATE는 worker의 실제 공개 API만 한다.
+        self.preflight_stage = 'schema_collision'
+        preflight_event(getattr(self, 'failure_record', None), 'BEGIN', self.preflight_stage,
+                        os.getpid(), 'driver')
         factory = self.make_factory(packet, authority)
         with factory.open(self) as conn:
             names = [c['schema'] for c in packet['cases']]
@@ -1551,15 +1684,38 @@ class NativeBoundary:
         self.brokers = {}
         self.results = {}
         self.restarts = 0
+        self.failure_stream = None
+
+    def record_preflight_failure(self, error):
+        """권한 확인 뒤 연 독점 로그에 고정 값만 fsync하고 닫는다."""
+        stream = self.failure_stream
+        if stream is None or stream.closed:
+            return
+        reason = error.reason_code if isinstance(error, PreflightHold) else 'CHECK_FAILED'
+        stage = (error.stage if isinstance(error, PreflightHold)
+                 else getattr(self.provider, 'preflight_stage', 'unknown'))
+        pid = error.pid if isinstance(error, PreflightHold) else os.getpid()
+        ownership = error.ownership if isinstance(error, PreflightHold) else 'driver'
+        preflight_event(jsonl_recorder(stream), reason, stage, pid, ownership)
+        stream.close()
+        self.provider.failure_record = None
 
     def preflight(self, packet):
         self.packet = packet
         actual_argv = list(sys.orig_argv) if type(self.provider) is NativeProvider else packet['parent_argv']
         validated, _ = validate_authority(self.packet_path, self.decision_path, actual_argv)
         require(validated == packet, 'parent validated packet differs')
+        # 새 결정·전체 pin·argv 검증 후에만 소유 로그를 독점 생성한다.
+        self.failure_stream = canonical_path(packet['outputs']['failure_log']).open('x', encoding='utf-8')
+        self.provider.failure_record = jsonl_recorder(self.failure_stream)
+        self.provider.preflight_stage = 'cgroup'
+        preflight_event(self.provider.failure_record, 'BEGIN', 'cgroup', os.getpid(), 'driver')
         check_cgroup(packet)
         require(self.provider.parent_preflight(packet, factory_authority(packet, self.packet_path, self.decision_path)) is True,
                 'external preflight did not complete')
+        preflight_event(self.provider.failure_record, 'OK', 'complete', os.getpid(), 'driver')
+        self.failure_stream.close()
+        self.provider.failure_record = None
         identity = process_identity(os.getpid())
         self.authority = factory_authority(packet, self.packet_path, self.decision_path)
         exclusive_json(packet['outputs']['claim'], dict(parent=public_identity(identity),
@@ -1756,6 +1912,9 @@ def run_parent(packet, packet_path, decision_path, *, boundary=None):
             boundary.complete(outcome)
         return outcome
     except Exception as exc:
+        # root claim 전에도 소유한 새 로그가 있으면 고정 실패 사유를 먼저 남긴다.
+        if type(boundary) is NativeBoundary:
+            boundary.record_preflight_failure(exc)
         held = dict(status='HOLD',fixture_only=True, scope=SCOPE, native_executed=bool(getattr(boundary,'native_mode',False) and getattr(boundary,'workers',{})),
                     completed_cases=results,error_type=type(exc).__name__,reason='authority/observation/cleanup incomplete')
         if type(boundary) is NativeBoundary and boundary.record is not None:
