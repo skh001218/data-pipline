@@ -28,8 +28,17 @@ def load_helpers(p):
     if digest(p['guard_helper'])!=p['guard_helper_sha256']:raise legacy_hold('load_helpers', 'guard helper pin mismatch')
     for path,pin in [(p['binding'],p['binding_sha256']),(p['SQL_bundle'],p['SQL_bundle_sha256']),(p['input_definitions'],p['input_definitions_sha256']),(p['lake_baseline'],p['lake_baseline_sha256']),(p['memory_handoff'],p['memory_handoff_sha256']),(p['stream_handoff'],p['stream_handoff_sha256']),(p['Git_delivery'],p['Git_delivery_sha256']),(p['day_order_evidence'],p['day_order_evidence_sha256'])]:
         if digest(path)!=pin:raise legacy_hold('load_helpers', 'integration binding mismatch')
-    # 004의검증함수를 새명시binding으로만재사용한다. 원004파일과동결303은수정하지않는다.
-    helper=runpy.run_path(p['guard_helper']);helper['verify_source'].__globals__['BINDING']=Path(p['binding'])
+    runtime_path,_=guarded('helper_runtime',validate_helper_runtime_binding,p)
+    # 원004 함수는 그대로 호출하고 검증된 실행환경과 보호된 해시 경계만 연결한다.
+    helper=runpy.run_path(p['guard_helper'])
+    globals_=helper['verify_source'].__globals__
+    globals_['BINDING']=runtime_path
+    def helper_digest(path):
+        # 정확한 공개 template만 원 binding의 좁은 허용 경계에서 실해시를 구한다.
+        if Path(path)==Path(p['source_archive'])/'.env.example':
+            return template_hash_only(Path(p['source_archive']),'.env.example',TEMPLATE_SHA,p['binding'],p['binding_sha256'])['sha256']
+        return digest(path)
+    globals_['digest']=helper_digest
     root=guarded('verify_source',helper['verify_source'])
     binding=json.loads(Path(p['binding']).read_text())
     if root!=Path(p['source_archive']) or len(binding['file_sha256'])!=p['source_files']:raise legacy_hold('load_helpers', 'source inventory identity mismatch')
@@ -565,6 +574,43 @@ def worker_runtime_environment(p):
             'ELP_STAGE3_WORKER_SOURCE_ROOT':str(TEMPLATE_ROOT),
             'AIRFLOW__CORE__DAGS_FOLDER':str(overlay)}
 
+
+def validate_helper_runtime_binding(p):
+    """원 소스·메타데이터와 legacy 이력을 보존하고 실제 선택 실행파일 세 핀을 검사한다."""
+    path=p.get('helper_runtime_binding');pin=p.get('helper_runtime_binding_sha256')
+    if not isinstance(path,str) or not path or not isinstance(pin,str) or not pin:
+        raise Hold('HELPER_RUNTIME_METADATA_REQUIRED','binding')
+    runtime_path=Path(path)
+    if not runtime_path.is_absolute() or not runtime_path.is_file():
+        raise Hold('HELPER_RUNTIME_PATH_INVALID','binding')
+    raw=safe_bytes(runtime_path)
+    if hashlib.sha256(raw).hexdigest()!=pin:
+        raise Hold('HELPER_RUNTIME_BINDING_PIN_MISMATCH','binding')
+    original_raw=safe_bytes(p['binding'])
+    if hashlib.sha256(original_raw).hexdigest()!=p['binding_sha256']:
+        raise Hold('HELPER_RUNTIME_ORIGINAL_PIN_MISMATCH','binding')
+    original=json.loads(original_raw);binding=json.loads(raw)
+    # 실행파일 표 외 모든 기존 필드는 완전 일치해야 하며 새 수식/메타데이터는 받지 않는다.
+    if (not isinstance(binding,dict)
+            or set(binding)!=set(original)|{'legacy_environment_executables','runtime_roles'}
+            or any(binding.get(key)!=value for key,value in original.items() if key!='environment_executables')
+            or binding.get('legacy_environment_executables')!=original['environment_executables']):
+        raise Hold('HELPER_RUNTIME_PROVENANCE_MISMATCH','binding')
+    guarded('worker_runtime',worker_runtime_environment,p)
+    worker=Path(p['worker_python'])
+    roles={'interpreter':str(worker.resolve()),'worker_python':str(worker),'dbt':str(worker.parent/'dbt')}
+    executables=binding.get('environment_executables')
+    if (binding.get('runtime_roles')!=roles or not isinstance(executables,dict)
+            or set(executables)!=set(roles.values()) or len(executables)!=3):
+        raise Hold('HELPER_RUNTIME_SELECTION_MISMATCH','binding')
+    # JSON 자체 해시가 맞아도 부재·비실행파일·실바이트 변조는 모두 거부한다.
+    for executable,expected in executables.items():
+        selected=Path(executable)
+        if (not selected.is_file() or not selected.stat().st_mode & 0o111
+                or digest(selected)!=expected):
+            raise Hold('HELPER_RUNTIME_EXECUTABLE_MISMATCH','binding')
+    return runtime_path,binding
+
 TEMPLATE_SHA='28115cb411d3b8a4c24bf3ed7c1535678a54eae2d2f634323c4c8b61e7d74f21'
 TEMPLATE_BINDING=K/'S3-stream-scheduler-010-runtime-binding.json'
 TEMPLATE_BINDING_SHA='fea67e712473692bd37adc4f422d5fca3b92cde2a724e3fd254c0351ee54d186'
@@ -620,6 +666,7 @@ def inventory_digest(p, root, name, pin):
 
 def prepare_check(p):
     """파일 바이트·API·인자·목적지만 검사하고 PG/.env/runpy/native는 호출하지 않는다."""
+    guarded('helper_runtime',validate_helper_runtime_binding,p)
     guarded('binding',validate_bindings,p)
     root=Path(p['source_archive']);binding=json.loads(safe_bytes(p['binding']))
     if digest(p['binding'])!=p['binding_sha256'] or len(binding['file_sha256'])!=p['source_files']:
