@@ -392,6 +392,9 @@ def prepare_check(packet_path, *, launcher_owned=False, worker_owned=False):
     require(len(set(packet['cluster_ids'].values())) == 3 and
             all(re.fullmatch(r'[A-Za-z0-9_-]{22}', x) for x in packet['cluster_ids'].values()),
             'three new Kafka cluster ids required')
+    # 별도 -t 값이옵션으로해석되지않도록실행전거부한다. 기존토큰을수선하지않는다.
+    require(all(not x.startswith('-') for x in packet['cluster_ids'].values()),
+            'cluster id unsafe for bound CLI argument')
     for case in packet['cases']:
         text = broker_config(case)
         require(packet['broker_configs'][str(case['fault_point'])] ==
@@ -1571,8 +1574,9 @@ def real_worker(packet, case, phase, *, provider=None, record=None, handoff=None
                     return snapshot(), p.physical_checkpoint(case)
                 require(query.isActive is True and p.monotonic() < deadline, 'query wait timeout/inactive')
                 snap = snapshot()
-                physical = p.physical_checkpoint(case)
                 if target is not None and snap['progress'][0]['next_offset'] == target:
+                    # 필요없는live 관측을피하되오류후/목표도달후의기존검사는모두유지한다.
+                    physical = p.physical_checkpoint(case)
                     nonempty = [r for r in snap['batch_ledger'] if not r['empty'] and r['hi'] == target-1]
                     if nonempty and _checkpoint_has(physical, 'commits', nonempty[-1]['batch_id']):
                         return snap, physical
