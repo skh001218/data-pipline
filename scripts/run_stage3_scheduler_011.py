@@ -81,6 +81,42 @@ def assert_day_order(p):
             if pub['previous_identity_confirmed'] is not True or pub['previous_schema']!=saved['name'] or pub['previous_schema_oid']!=saved['oid']:raise legacy_hold('assert_day_order', 'ordered publication identity mismatch')
     return {'completed_days':[s['day'] for s in specs],'receipt_pins_validated':True,'current_registry_required':True,'event_table_scan':False}
 
+def prospective_admission(cursor, p, helper):
+    """004의 보호 조건은 유지하고 새 예산 숫자식만 정본 PR68 API로 대체한다."""
+    from ingest.stage3_resource_guard import check_execution_resources
+    if check_execution_resources()['status']!='ok': raise RuntimeError('resource guard HOLD')
+    if digest(p['planning_C1']['path'])!=p['planning_C1']['sha256']: raise RuntimeError('C1 pin mismatch')
+    cursor.execute('SELECT name,setting,unit FROM pg_settings WHERE name=ANY(%s) ORDER BY name',(['shared_buffers','work_mem','maintenance_work_mem','max_connections'],))
+    settings=cursor.fetchall()
+    if json.loads(json.dumps(settings))!=p['PG_memory_settings']: raise RuntimeError('PG memory settings changed')
+    values={name:(int(value),unit) for name,value,unit in settings}
+    if values['work_mem'][1]!='kB' or values['maintenance_work_mem'][1]!='kB': raise RuntimeError('unknown memory units')
+    memory={}
+    for line in Path('/proc/meminfo').read_text().splitlines():
+        if line.startswith(('MemAvailable:','MemTotal:')):
+            key,value,unit=line.split()
+            if unit!='kB':raise Hold('RESOURCE_MEMORY_UNIT','prospective_admission')
+            memory[key.rstrip(':')]=int(value)*1024
+    if memory['MemAvailable']<3*1024**3:
+        raise Hold('RESOURCE_AVAILABLE_BELOW_FLOOR','prospective_admission')
+    services={}
+    for unit in helper['SERVICES']:
+        observed=subprocess.run(['systemctl','--user','show',unit,'--property=ActiveState,MemoryMax,MemorySwapMax'],capture_output=True,text=True)
+        state=dict(l.split('=',1) for l in observed.stdout.splitlines() if '=' in l)
+        if observed.returncode or state!={'ActiveState':'active','MemoryMax':'1073741824','MemorySwapMax':'0'}: raise RuntimeError('retained service bounds changed')
+        services[unit]=state
+    # retained 서비스 사용량은 이미 MemAvailable에 반영되어 있어 다시 가산하지 않는다.
+    inputs=dict(mem_available_bytes=memory['MemAvailable'],mem_total_bytes=memory['MemTotal'],pg_connections=4,
+                work_mem_bytes=values['work_mem'][0]*1024,maintenance_work_mem_bytes=values['maintenance_work_mem'][0]*1024,
+                separate_service_caps=[],installation_only=False)
+    budget=resource_budget(p,inputs,fresh=True)
+    stat=os.statvfs(H)
+    if stat.f_bavail*stat.f_frsize<10737418240: raise RuntimeError('disk floor HOLD')
+    bound=bound_enforcement(p)
+    return {'services':services,'client_cap':bound['cap_bytes'],'N_connections':4,'PG_memory_settings':settings,
+            'R_pg':budget['pg_growth_bytes'],'bound_enforcement':bound,'actual_resource_budget':budget,
+            'resource_inputs':inputs,'MemAvailable':memory['MemAvailable'],'MemTotal':memory['MemTotal']}
+
 def pg_metadata(p,helper,*,after=False,receipt=None):
     """기존PG 식별자와 실패보존8schema를 확인하고 게시 후에는 새prev와 소유scratch 부재도 확인한다."""
     from ingest.stage2_day_run import _settings
@@ -88,12 +124,8 @@ def pg_metadata(p,helper,*,after=False,receipt=None):
     from psycopg import connect
     with connect(**_settings(),options='-c default_transaction_read_only=on -c statement_timeout=5000 -c lock_timeout=1000') as c:
         with c.cursor() as q:
-            # 004의2GiB 기본검사를 재사용한 후4GiB worker·4연결의 실제 계약으로 재계산한다.
-            a=guarded('helper_admission',helper['admission'],q,p);guarded('statistics_target',helper['check_statistics_target'],q,p)
-            values={n:(int(v),u) for n,v,u in a['PG_memory_settings']};reserve=max(1073741824,4*values['work_mem'][0]*1024*4+values['maintenance_work_mem'][0]*1024)
-            total=4294967296+3*1073741824+reserve
-            if total>a['MemAvailable']*.7:raise legacy_hold('pg_metadata', 'integratedday C1 budget HOLD')
-            a.update(client_cap=4294967296,N_connections=4,R_pg=reserve,sum_plus_reserve=total)
+            # 원004 helper를 수정하지 않고 보호 조건을 보존한 prospective 경로만 사용한다.
+            a=guarded('helper_admission',prospective_admission,q,p,helper);guarded('statistics_target',helper['check_statistics_target'],q,p)
             if read_registered_layout(q,expected_owner=c.info.user)!=p['expected_registered_layout']:raise legacy_hold('pg_metadata', 'registered layout changed')
             if guarded('relation_snapshot',helper['relation_snapshot'],q,p)!=json.loads(Path(p['input_definitions']).read_text()):raise legacy_hold('pg_metadata', 'preservedsource definitions changed')
             names=sorted(p['preserved_failed_namespaces'])
@@ -215,7 +247,8 @@ def taskrunner_child(p):
     enforce_budget(p)
     if not Path('/proc/self/cgroup').read_text().strip().endswith('/elp-stage3-stream-scheduler-011.scope'):raise legacy_hold('taskrunner_child', 'wrong scheduler cgroup')
     root=Path(p['source_archive']);binding=json.loads(safe_bytes(p['binding']))
-    if digest(p['binding'])!=p['binding_sha256'] or any(digest(root/n)!=v for n,v in binding['file_sha256'].items()):raise legacy_hold('taskrunner_child', 'scheduler source changed')
+    if (digest(p['binding'])!=p['binding_sha256'] or len(binding['file_sha256'])!=p['source_files']
+            or any(inventory_digest(p,root,n,v)!=v for n,v in binding['file_sha256'].items())):raise legacy_hold('taskrunner_child', 'scheduler source changed')
     import importlib.metadata as metadata
     if any(metadata.version(n)!=v for n,v in p['airflow_versions'].items()):raise legacy_hold('taskrunner_child', 'AFversion changed')
     from airflow.configuration import conf
@@ -402,7 +435,6 @@ LEGACY_REASONS = {('load_helpers', 'guard helper pin mismatch'): 'S3_011_LOAD_HE
 
 POLICY_SHA='782396c2fa13488d21167659dcc943ee668772161608889633fcf61cc9b743b6'
 POLICY_PATH=K/('policies/PR68-stage3_resource_guard-'+POLICY_SHA+'.py')
-FROZEN_ENFORCEMENT={'cap_bytes':4294967296,'swap_max_bytes':0,'oom_group':True}
 
 class Hold(RuntimeError):
     """외부 문자열을 공개하지 않는 고정 실패 식별자다."""
@@ -428,8 +460,20 @@ def guarded(stage, function, *args, **kwargs):
     except Hold:raise
     except Exception:raise Hold('UNEXPECTED_'+stage.upper(),stage) from None
 
-def resource_budget(p, inputs):
+def bound_enforcement(p):
+    """새 packet의 상한만 엄격히 받으며 과거 고정 상한을 대입하지 않는다."""
+    bound=p.get('enforcement')
+    if (not isinstance(bound,dict) or set(bound)!={'cap_bytes','swap_max_bytes','oom_group'}
+            or type(bound['cap_bytes']) is not int or not 0<bound['cap_bytes']<=8*1024**3
+            or bound['cap_bytes']%(1024**3)!=0
+            or type(bound['swap_max_bytes']) is not int or bound['swap_max_bytes']!=0
+            or bound['oom_group'] is not True):
+        raise Hold('RESOURCE_BOUND_INVALID','resource')
+    return dict(bound)
+
+def resource_budget(p, inputs, *, fresh=False):
     """PR68 정본 바이트만 compile/exec하며 공개 계산 API 부재를 거부한다."""
+    bound=bound_enforcement(p)
     if p.get('resource_policy_sha256')!=POLICY_SHA:raise Hold('RESOURCE_PIN_MISMATCH','resource')
     raw=safe_bytes(p['resource_policy'])
     if hashlib.sha256(raw).hexdigest()!=POLICY_SHA:raise Hold('RESOURCE_PIN_MISMATCH','resource')
@@ -441,8 +485,13 @@ def resource_budget(p, inputs):
     if not isinstance(inputs,dict) or set(inputs)!=required or inputs['pg_connections']!=4 or inputs['installation_only'] is not False or inputs['separate_service_caps']!=[]:
         raise Hold('RESOURCE_INPUT_CONTRACT','resource')
     budget=guarded('resource_api',api,**inputs)
-    if p.get('enforcement')!=FROZEN_ENFORCEMENT or any(budget.get(k)!=v for k,v in FROZEN_ENFORCEMENT.items()):
-        raise Hold('RESOURCE_FROZEN_ENFORCEMENT_MISMATCH','resource')
+    # 최초 계산은 완전 일치, 직전 계산은 하락만 거부한다. 실제 반환값은 보존한다.
+    actual=bound_enforcement({'enforcement':{k:budget.get(k) for k in bound}})
+    if fresh:
+        if actual['cap_bytes']<bound['cap_bytes']:
+            raise Hold('RESOURCE_FRESH_BELOW_BOUND','resource')
+    elif actual!=bound:
+        raise Hold('RESOURCE_BOUND_MISMATCH','resource')
     return budget
 
 def destinations(p):
@@ -460,7 +509,8 @@ def validate_bindings(p):
     row={'lake_root':p['lake_root'],'output_dir':str(RUN_OUTPUT),'run_id':DAY_RUN_ID,'range_end_date':'2019-10-31'}
     if p.get('daily_inputs')!={'2019-10-04':row}:raise Hold('DAILY_INPUT_BINDING_MISMATCH','binding')
     worker=['--lake-root',p['lake_root'],'--output-dir',str(RUN_OUTPUT),'--run-id',DAY_RUN_ID,'--processed-date','2019-10-04','--range-end-date','2019-10-31']
-    execution=['systemd-run','--user','--scope','--unit=elp-stage3-stream-scheduler-011','-p','MemoryMax=4294967296','-p','MemorySwapMax=0','-p','OOMPolicy=kill',p['worker_python'],'-I','-B',str(CONTROLLER)]
+    bound=bound_enforcement(p)
+    execution=['systemd-run','--user','--scope','--unit=elp-stage3-stream-scheduler-011','-p',f"MemoryMax={bound['cap_bytes']}",'-p','MemorySwapMax=0','-p','OOMPolicy=kill',p['worker_python'],'-I','-B',str(CONTROLLER)]
     airflow=[p['airflow_python'],'-I','-B',str(CONTROLLER),'--scheduler']
     backfill=['backfill','create','--dag-id','daily_batch','--from-date','2019-10-04T00:00:00+00:00','--to-date','2019-10-04T00:00:00+00:00','--max-active-runs','1','--reprocess-behavior','failed','--run-on-latest-version','--dag-run-conf',json.dumps({'daily_inputs':p['daily_inputs']},separators=(',',':'))]
     if p.get('worker_argv')!=worker or p.get('execution_argv')!=execution or p.get('airflow_argv')!=airflow or p.get('backfill_argv')!=backfill:
@@ -516,6 +566,12 @@ def template_hash_only(root,relative,pin,binding_path,binding_pin):
     if observed!=TEMPLATE_SHA:raise Hold('TEMPLATE_HASH_MISMATCH','template_hash')
     return {'sha256':observed,'match':True}
 
+def inventory_digest(p, root, name, pin):
+    """공개 template 한 항목만 기존 exact 해시 경계로 보내며 나머지는 일반 보호를 유지한다."""
+    if name=='.env.example':
+        return template_hash_only(root,name,pin,p['binding'],p['binding_sha256'])['sha256']
+    return digest(root/name)
+
 def prepare_check(p):
     """파일 바이트·API·인자·목적지만 검사하고 PG/.env/runpy/native는 호출하지 않는다."""
     guarded('binding',validate_bindings,p)
@@ -547,7 +603,7 @@ def exact_authority(p):
     if not DECISION.is_file() or not INTENT.is_file():raise Hold('FRESH_EXACT_AUTHORITY_REQUIRED','authority')
     d=guarded('decision',lambda:json.loads(DECISION.read_text()))
     i=guarded('intent',lambda:json.loads(INTENT.read_text()))
-    for field,value in {'destinations':destinations(p),'resource_policy_sha256':POLICY_SHA,'enforcement':FROZEN_ENFORCEMENT,'resource_inputs':p['resource_inputs'],'airflow_argv':p['airflow_argv'],'backfill_argv':p['backfill_argv'],'retry_enabled':False}.items():
+    for field,value in {'destinations':destinations(p),'resource_policy_sha256':POLICY_SHA,'enforcement':bound_enforcement(p),'resource_inputs':p['resource_inputs'],'airflow_argv':p['airflow_argv'],'backfill_argv':p['backfill_argv'],'retry_enabled':False}.items():
         if d.get(field)!=value or i.get(field)!=value:raise Hold('FRESH_AUTHORITY_BINDING_MISMATCH','authority')
     guarded('authority',legacy_exact_authority,p)
 
@@ -586,25 +642,28 @@ def decode_readonly(returncode,stdout):
     return value
 
 def fresh_admission(p,admission):
-    """backfill 바로 전 가용량/PG 설정으로 다시 계산하고 기존 강제 cap과 비교한다."""
+    """시작 직전 실제 예산은 bound 이상이어야 하며 강제 상한은 올리지 않는다."""
+    bound=bound_enforcement(p)
     memory={}
     for line in Path('/proc/meminfo').read_text().splitlines():
         if line.startswith(('MemAvailable:','MemTotal:')):
             key,value,unit=line.split()
             if unit!='kB':raise Hold('RESOURCE_MEMORY_UNIT','fresh_admission')
             memory[key.rstrip(':')]=int(value)*1024
+    if memory['MemAvailable']<3*1024**3:
+        raise Hold('RESOURCE_AVAILABLE_BELOW_FLOOR','fresh_admission')
     values={name:(int(value),unit) for name,value,unit in admission['PG_memory_settings']}
     if any(values[name][1]!='kB' for name in ('work_mem','maintenance_work_mem')):
         raise Hold('RESOURCE_PG_UNIT','fresh_admission')
     inputs=dict(mem_available_bytes=memory['MemAvailable'],mem_total_bytes=memory['MemTotal'],pg_connections=4,
                 work_mem_bytes=values['work_mem'][0]*1024,maintenance_work_mem_bytes=values['maintenance_work_mem'][0]*1024,
                 separate_service_caps=[],installation_only=False)
-    budget=guarded('fresh_resource',resource_budget,p,inputs)
-    verify_cgroup(budget)
+    budget=guarded('fresh_resource',resource_budget,p,inputs,fresh=True)
+    verify_cgroup(bound)
     return budget
 
 def verify_cgroup(budget):
-    """반환된 cap/swap/그룹 OOM을 커널 경계에서 읽어 강제 여부를 확인한다."""
+    """결속한 cap/swap/그룹 OOM을 정확한 커널 경계에서 확인한다."""
     rows=Path('/proc/self/cgroup').read_text().splitlines()
     unified=[line[3:] for line in rows if line.startswith('0::')]
     if len(unified)!=1 or not unified[0].endswith('/elp-stage3-stream-scheduler-011.scope'):
@@ -615,9 +674,10 @@ def verify_cgroup(budget):
         raise Hold('CGROUP_ENFORCEMENT_MISMATCH','enforcement')
 
 def enforce_budget(p):
-    budget=guarded('resource',resource_budget,p,p['resource_inputs'])
-    applied=runpy.run_path(p['cgroup_guard_controller'])['cgroup_limit'](budget['cap_bytes'])
-    verify_cgroup(budget)
+    guarded('resource',resource_budget,p,p['resource_inputs'])
+    bound=bound_enforcement(p)
+    applied=runpy.run_path(p['cgroup_guard_controller'])['cgroup_limit'](bound['cap_bytes'])
+    verify_cgroup(bound)
     return applied
 
 def main():
