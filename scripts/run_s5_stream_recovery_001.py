@@ -1733,6 +1733,7 @@ class NativeBoundary:
         self.results = {}
         self.restarts = 0
         self.failure_stream = None
+        self._broker_cleanup = {}
 
     def record_preflight_failure(self, error):
         """권한 확인 뒤 연 독점 로그에 고정 값만 fsync하고 닫는다."""
@@ -1805,6 +1806,8 @@ class NativeBoundary:
             read_to_worker, write_to_worker = os.pipe()
             read_from_worker, write_from_worker = os.pipe()
             parent = process_identity(os.getpid())
+            self._owner_identity = parent
+            self._runtime_identity = fd_identity(self.runtime.fileno())
             claim = dict(parent=public_identity(parent), phase_case=f'{index}:{phase}',
                 packet_sha256=self.authority['packet_sha256'], decision_sha256=self.authority['decision_sha256'],
                 runtime_fd=self.runtime.fileno(), runtime_identity=fd_identity(self.runtime.fileno()),
@@ -1845,7 +1848,24 @@ class NativeBoundary:
         remaining = int(owned['deadline']-self.provider.monotonic())
         require(remaining > 0 and wait_owned(owned['proc'], timeout=min(90, remaining), stage='worker', record=self.record),
                 'worker90 exhausted; preserve owned resources')
-        require(owned['proc'].returncode == 0, 'worker failed; no next phase')
+        # poll 추측 대신 실제 wait 성공과 당시 소유 identity를 남긴다.
+        owned['confirmed_wait'] = dict(identity=public_identity(owned['identity']),
+            exit=owned['proc'].returncode, reaped=True)
+        if owned['proc'].returncode != 0:
+            # child 오류는 진단 항목이며 부모의 기존 Hold를 대체하지 않는다.
+            try:
+                path = phase_paths(case, owned['phase'])['result']
+                digest = sha256(path)
+                failed = read_json(path)
+                require(sha256(path) == digest, 'worker failure metadata changed')
+                error_type = failed.get('error_type')
+                if (failed.get('status') == 'HOLD' and failed.get('fault_point') == index
+                        and type(error_type) is str
+                        and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,79}', error_type)):
+                    owned['worker_error_type'] = error_type
+            except Exception:
+                owned['failure_metadata_status'] = 'HOLD'
+            require(False, 'worker failed; no next phase')
         result_path = phase_paths(case,owned['phase'])['result']
         result_sha256 = sha256(result_path)
         result = read_json(result_path)
@@ -1896,10 +1916,109 @@ class NativeBoundary:
             config_sha256=sha256(case['work']+'/broker.properties'), first_query_id=marker['query_id']))
         return dict(restart_count=1, old_reaped=True, ready=True, query_alive=True, same_data=True)
 
+    def _cleanup_reap_evidence(self, owned):
+        """동일 소유 FD의 제한된 로그와 실제 worker wait를 함께 검증한다."""
+        saved = owned['identity']
+        worker = public_identity(saved)
+        confirmed = owned.get('confirmed_wait', {})
+        require(saved['ppid'] == os.getpid() and
+                saved['cgroup'] == self.packet['cgroup']['path'] and
+                owned['proc'].pid == saved['pid'] and
+                confirmed.get('identity') == worker and confirmed.get('reaped') is True and
+                type(confirmed.get('exit')) is int and
+                confirmed['exit'] == owned['proc'].returncode,
+                'confirmed owned worker wait missing')
+        self.runtime.flush()
+        path = canonical_path(self.packet['outputs']['runtime_log'])
+        require(str(path) == str(self.runtime.name), 'runtime log name mismatch')
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            before = os.fstat(descriptor)
+            fields = ('st_dev', 'st_ino', 'st_mode', 'st_uid', 'st_nlink',
+                      'st_size', 'st_mtime_ns', 'st_ctime_ns')
+            require(fd_identity(descriptor) == self._runtime_identity ==
+                    fd_identity(self.runtime.fileno()) and stat.S_ISREG(before.st_mode) and
+                    before.st_uid == os.getuid() and before.st_nlink == 1 and
+                    0 < before.st_size <= 2 * 1024 * 1024, 'owned runtime log unknown')
+            with os.fdopen(os.dup(descriptor), 'rb') as stream:
+                data = stream.read(before.st_size + 1)
+            after = os.fstat(descriptor)
+            named = os.stat(path, follow_symlinks=False)
+            writer = os.fstat(self.runtime.fileno())
+            require(len(data) == before.st_size and data.endswith(b'\n') and
+                    all(getattr(before, key) == getattr(after, key) ==
+                        getattr(named, key) == getattr(writer, key) for key in fields),
+                    'runtime log changed during evidence read')
+        finally:
+            os.close(descriptor)
+        lines = data.splitlines()
+        require(len(lines) <= 16384, 'runtime evidence line bound exceeded')
+        selected = []
+        for line in lines:
+            value = json.loads(line, object_pairs_hook=_pairs,
+                parse_constant=lambda _: require(False, 'nonfinite runtime evidence'))
+            require(type(value) is dict, 'runtime event object required')
+            if (value.get('stage') in ('worker:launched', 'worker:after_wait',
+                                     'gateway:spawned', 'gateway:after_wait') and
+                    (value.get('pid') == saved['pid'] or value.get('ppid') == saved['pid'])):
+                selected.append(value)
+        def event(stage):
+            matches = [value for value in selected if value.get('stage') == stage]
+            require(len(matches) == 1, 'runtime ownership event missing/ambiguous')
+            return matches[0]
+        def identity(value):
+            keys = ('pid', 'startticks', 'ppid', 'cgroup')
+            require(all(key in value for key in keys) and
+                    all(type(value[key]) is int and value[key] > 0
+                        for key in ('pid', 'startticks', 'ppid')) and
+                    type(value['cgroup']) is str, 'runtime public identity incomplete')
+            return {key: value[key] for key in keys}
+        launched, waited = event('worker:launched'), event('worker:after_wait')
+        spawned, reaped = event('gateway:spawned'), event('gateway:after_wait')
+        gateway = identity(spawned)
+        require(identity(launched) == identity(waited) == worker and
+                waited.get('reaped') is True and type(waited.get('exit')) is int and
+                waited['exit'] == confirmed['exit'] and
+                gateway['ppid'] == worker['pid'] and gateway['cgroup'] == worker['cgroup'] and
+                gateway['pid'] != worker['pid'] and identity(reaped) == gateway and
+                reaped.get('reaped') is True and type(reaped.get('exit')) is int and
+                reaped['exit'] == 0 and
+                selected.index(launched) < selected.index(waited) and
+                selected.index(spawned) < selected.index(reaped) < selected.index(waited),
+                'worker/gateway runtime reap evidence mismatch')
+        require(self.provider.confirm_reaped(gateway) is True, 'gateway disappearance unknown')
+        return True
+
+    def _cleanup_case_broker(self, index):
+        """원 owning parent의 증거가 모두 맞을 때 기존 종료 guard를 한 번 쓴다."""
+        broker, identity = self.brokers[index]
+        key = (index, identity['pid'], identity['startticks'])
+        if key in self._broker_cleanup:
+            return self._broker_cleanup[key]
+        try:
+            require(process_identity(os.getpid()) == self._owner_identity,
+                    'original owning parent identity changed')
+            require(self._cleanup_reap_evidence(self.workers[index]) is True,
+                    'owned worker/gateway reap unknown')
+            # 종료 시도가 불명으로 끝나도 재신호하지 않는다.
+            self._broker_cleanup[key] = False
+            clean = stop_owned_broker(broker, identity=identity, worker_reaped=True,
+                gateway_reaped=True, timeout=CAPS['broker_wait_seconds'], record=self.record)
+            self._broker_cleanup[key] = clean is True
+            return clean is True
+        except Exception:
+            return False
+
+    def cleanup_after_failure(self) -> dict:
+        """불명 소유 자원은 보존하고 고정 cleanup 항목만 반환한다."""
+        brokers = [dict(fault_point=index, cleaned=self._cleanup_case_broker(index))
+                   for index in sorted(self.brokers)]
+        clean = all(item['cleaned'] is True for item in brokers)
+        return dict(status=('CLEANED' if brokers else 'NOT_NEEDED') if clean else 'HOLD',
+                    cleaned=clean, brokers=brokers)
+
     def finish_case(self, case, result):
-        broker, identity = self.brokers[case['fault_point']]
-        require(stop_owned_broker(broker, identity=identity, worker_reaped=result['worker_reaped'],
-            gateway_reaped=result['gateway_reaped'], timeout=30, record=self.record), 'broker teardown incomplete')
+        require(self._cleanup_case_broker(case['fault_point']) is True, 'broker teardown incomplete')
         require(self.provider.foreign_generation_evidence(self.packet) is True,
                 'existing native foreign-generation refusal evidence missing; no scope expansion')
         flags = {key: True for key in ACCEPTANCE_FLAGS}
@@ -1961,13 +2080,28 @@ def run_parent(packet, packet_path, decision_path, *, boundary=None):
             boundary.complete(outcome)
         return outcome
     except Exception as exc:
-        # root claim 전에도 소유한 새 로그가 있으면 고정 실패 사유를 먼저 남긴다.
-        if type(boundary) is NativeBoundary:
-            boundary.record_preflight_failure(exc)
+        # root primary 오류는 cleanup/기록 실패나 child 오류로 덮지 않는다.
         held = dict(status='HOLD',fixture_only=True, scope=SCOPE, native_executed=bool(getattr(boundary,'native_mode',False) and getattr(boundary,'workers',{})),
                     completed_cases=results,error_type=type(exc).__name__,reason='authority/observation/cleanup incomplete')
-        if type(boundary) is NativeBoundary and boundary.record is not None:
-            boundary.complete(held)
+        if type(boundary) is NativeBoundary:
+            try:
+                boundary.record_preflight_failure(exc)
+            except Exception as failure:
+                held['failure_record_error_type'] = type(failure).__name__
+            try:
+                held['cleanup'] = boundary.cleanup_after_failure()
+            except Exception as failure:
+                held['cleanup'] = dict(status='HOLD', cleaned=False, brokers=[],
+                                       error_type=type(failure).__name__)
+            child_errors = [owned['worker_error_type'] for owned in boundary.workers.values()
+                            if 'worker_error_type' in owned]
+            if child_errors:
+                held['worker_error_type'] = child_errors[-1]
+            if boundary.record is not None:
+                try:
+                    boundary.complete(held)
+                except Exception as failure:
+                    held['completion_error_type'] = type(failure).__name__
         return held
 
 
