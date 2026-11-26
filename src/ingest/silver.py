@@ -158,7 +158,7 @@ def prepare_silver_rows_for_mode(
         rows = _consume_original_rows(rows)
 
     result = SilverResult()
-    seen_ids: dict[str, tuple] = {}
+    seen_ids: dict[str, tuple[dict, object]] = {}
     first_by_content: dict[tuple, dict] = {}
     for original in rows:
         # ID 재전송을 건너뛰기 전에 모드와 원본 출처가 일치하는지 확인한다.
@@ -167,14 +167,18 @@ def prepare_silver_rows_for_mode(
         result.input_count += 1
         event_id = original["source_event_id"]
         content = tuple(original.get(name) for name in _ORIGINAL_FIELDS)
-        source_values = tuple(original[name] for name in _SOURCE_FIELDS)
-        payload = content + source_values
         if event_id in seen_ids:
-            if seen_ids[event_id] != payload:
+            # 결과 행과 변환 전 가격만 공유한다. 나머지 원본 필드는 enrich가 변경하지 않는다.
+            prior, prior_price = seen_ids[event_id]
+            prior_payload = tuple(
+                prior_price if name == "price" else prior.get(name)
+                for name in _ORIGINAL_FIELDS
+            ) + tuple(prior[name] for name in _SOURCE_FIELDS)
+            payload = content + tuple(original[name] for name in _SOURCE_FIELDS)
+            if prior_payload != payload:
                 raise ValueError(f"같은 source_event_id에 서로 다른 원본 행: {event_id}")
             result.retransmission_count += 1
             continue
-        seen_ids[event_id] = payload
 
         row, reason = _enrich(original.copy(), day, allowed_event_types)
         if reason is None:
@@ -192,6 +196,8 @@ def prepare_silver_rows_for_mode(
             row["reason_code"] = reason
             result.quarantine_rows.append(row)
             result.quarantine_reason_counts[reason] += 1
+        # 이미 결과에 살아 있는 행을 재사용하고 12열 원본 튜플을 하루 내내 중복 보유하지 않는다.
+        seen_ids[event_id] = (row, original.get("price"))
     return result
 
 

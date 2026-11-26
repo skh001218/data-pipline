@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import runpy
 import selectors
+import signal
 import subprocess
 import sys
 from time import monotonic
@@ -499,12 +500,50 @@ def _dbt_results(stdout, stderr, command):
     }
 
 
+def _dbt_owned_sessions(environment, since=None, cancel=False):
+    # 새 run의 고유 application_name/역할/DB/시각에 해당하는 연결만 관측·취소한다.
+    from psycopg import connect
+    tag = environment["ELP_STAGE3_DBT_APPLICATION_NAME"]
+    if re.fullmatch(r"elp_s3_[0-9a-f]{16}_dbt", tag) is None:
+        raise ValueError("dbt 소유 연결 태그가 올바르지 않습니다")
+    parameters = {"host": environment["DBT_ENV_SECRET_STAGE2_HOST"],
+                  "port": environment["DBT_STAGE2_FIXTURE_PORT"],
+                  "dbname": environment["DBT_ENV_SECRET_STAGE2_DB"],
+                  "user": environment["DBT_ENV_SECRET_STAGE2_ROLE"],
+                  "password": environment["DBT_ENV_SECRET_STAGE2_PASSWORD"],
+                  "sslmode": environment["DBT_STAGE2_FIXTURE_SSLMODE"], "connect_timeout": 5}
+    with connect(**parameters, options="-c default_transaction_read_only=on -c statement_timeout=5000 -c lock_timeout=1000") as connection:
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT pid, backend_start FROM pg_stat_activity WHERE application_name=%s AND usename=current_user AND datname=current_database()", (tag,))
+            rows = cursor.fetchall()
+            if since is None:
+                if rows:
+                    raise ValueError("같은 run의 기존 dbt 연결이 있습니다")
+                cursor.execute("SELECT clock_timestamp()")
+                return cursor.fetchone()[0]
+            if any(start < since for _, start in rows):
+                raise ValueError("dbt 연결의 시작 시각이 새 실행보다 빠릅니다")
+            if cancel:
+                for pid, start in rows:
+                    cursor.execute("SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE pid=%s AND backend_start=%s AND application_name=%s AND usename=current_user AND datname=current_database()", (pid, start, tag))
+                    if cursor.fetchone() not in ((True,), None):
+                        raise RuntimeError("소유 dbt 연결의 취소 응답을 확인할 수 없습니다")
+            connection.rollback()
+            return rows
+
+
 def _capture_dbt(argv, profiles, env, captured, evidence=None):
     # 정상·수집 오류 모두에서 시작한 자식을 회수하며 강제 종료나 재시도는 하지 않는다.
     evidence = {} if evidence is None else evidence
+    bounded = "ELP_STAGE3_DBT_CLIENT_TIMEOUT_SECONDS" in env
+    if bounded and env["ELP_STAGE3_DBT_CLIENT_TIMEOUT_SECONDS"] != "1800":
+        raise ValueError("고정 dbt client 예산이 아닙니다")
+    since = _dbt_owned_sessions(env) if bounded else None
+    deadline = monotonic() + 1800 if bounded else None
     child = subprocess.Popen(
         argv, shell=False, cwd=profiles, env=env, stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        start_new_session=bounded,
     )
     capture_error = reap_error = None
     returncode = None
@@ -515,7 +554,9 @@ def _capture_dbt(argv, profiles, env, captured, evidence=None):
             for name, stream in (("stdout", child.stdout), ("stderr", child.stderr)):
                 selector.register(stream, selectors.EVENT_READ, name)
             while selector.get_map():
-                for key, _ in selector.select():
+                if bounded and monotonic() >= deadline:
+                    raise subprocess.TimeoutExpired(argv, 1800)
+                for key, _ in selector.select(timeout=0.2 if bounded else None):
                     data = os.read(key.fd, 65_536)
                     if data:
                         captured[key.data].extend(data)
@@ -525,12 +566,25 @@ def _capture_dbt(argv, profiles, env, captured, evidence=None):
         capture_error = error
         evidence["capture_error_type"] = type(error).__name__
     finally:
+        # 유한 경로의 실패는 새 자식 세션에만 정상 취소를 요청한다. 기존 경로는 불변이다.
+        if bounded and capture_error is not None:
+            try:
+                if child.poll() is None:
+                    os.killpg(child.pid, signal.SIGINT)
+                _dbt_owned_sessions(env, since, cancel=True)
+            except BaseException as error:
+                evidence["cancel_error_type"] = type(error).__name__
         try:
-            returncode = child.wait()
+            returncode = child.wait(timeout=180) if bounded else child.wait()
             evidence["observed_returncode"] = returncode
             if type(returncode) is not int or child.returncode != returncode:
                 raise RuntimeError("dbt 자식의 종료 상태를 확인할 수 없습니다")
             evidence["child_reaped"] = True
+            if bounded:
+                # 종료한 정확 run의 연결이 남으면 게시하지 않고 HOLD한다.
+                if _dbt_owned_sessions(env, since):
+                    raise _Hold("dbt_sessions", RuntimeError("소유 dbt 연결 부재 미확인"))
+                evidence["owned_pg_sessions_absent"] = True
         except BaseException as error:
             reap_error = error
             evidence["reap_error_type"] = type(error).__name__

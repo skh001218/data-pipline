@@ -7,6 +7,8 @@ import logging
 import os
 import subprocess
 import re
+import signal
+import hashlib
 
 import pendulum
 from airflow.providers.standard.operators.python import PythonOperator
@@ -71,15 +73,29 @@ def _call_runner(
     environment["PYTHONPATH"] = str(root / "src")
     environment["PYTHONDONTWRITEBYTECODE"] = "1"
     environment.pop("PYTHONHOME", None)
+    environment["PGAPPNAME"] = "elp_s3_" + hashlib.sha256(run_id.encode("ascii")).hexdigest()[:16] + "_worker"
     child = subprocess.Popen(argv, env=environment, stdin=subprocess.DEVNULL,
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             start_new_session=True)
     try:
-        child.communicate()
-    except BaseException:
-        # 실행 예외에서도 회수 확인 전 다음 날짜로 가지 않고 kill/retry하지 않는다.
-        child.wait()
+        # 7200초 태스크 예산 안에 취소와 회수 여유를 남긴다.
+        child.communicate(timeout=6900)
+    except BaseException as error:
+        # 새 worker 세션의 자손에게만 정상 취소를 요청한다. 공유 PG/기존 서비스는 건드리지 않는다.
+        try:
+            os.killpg(child.pid, signal.SIGINT)
+        except ProcessLookupError:
+            pass
+        try:
+            child.communicate(timeout=180)
+        except subprocess.TimeoutExpired:
+            logging.getLogger(__name__).info("025 worker pid=%s child_reaped=False cancellation=SIGINT HOLD", child.pid)
+            raise AirflowFailException("025 worker 취소 후 유한 시간 내 회수 미확인; HOLD") from None
+        logging.getLogger(__name__).info("025 worker pid=%s child_reaped=True cancellation=SIGINT returncode=%s", child.pid, child.returncode)
+        if isinstance(error, subprocess.TimeoutExpired):
+            raise AirflowFailException("025 worker 일별 client 예산 초과; 회수 완료, HOLD") from None
         raise
-    code = child.wait()
+    code = child.wait(timeout=1)
     logging.getLogger(__name__).info("Stage3 worker pid=%s reaped returncode=%s", child.pid, code)
     if code != 0:
         raise AirflowFailException("별도 Stage 3 worker 실패; 영수증 보존, 자동 재시도 없음")
@@ -190,5 +206,6 @@ with DAG(
         depends_on_past=True,
         ignore_first_depends_on_past=True,
         retries=0,
+        execution_timeout=timedelta(seconds=7200),
         show_return_value_in_logs=False,
     )
