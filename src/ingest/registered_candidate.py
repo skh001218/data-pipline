@@ -194,7 +194,11 @@ def _prepare_scope_tables(cursor, scope, source_schema, source_table, layout):
         old_index=old["session_index"],
     )
     nullable, status = _model_rules(scope.processed_date, scope.range_end_date)
-    _build_relations(cursor, names, scope.processed_date, nullable, status)
+    # 등록된 게시 경로에서만 문맥 CTAS의 한 문장 실행 예산을 명시적으로 선택한다.
+    _build_relations(
+        cursor, names, scope.processed_date, nullable, status,
+        registered_publish_context_execution=True,
+    )
 
 
 def prepare_registered_scope(
