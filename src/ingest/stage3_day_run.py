@@ -213,6 +213,7 @@ def _run_fixed_dbt(command, scope, schema, run_id, profiles_dir, dbt_env, receip
         variables["stage3_ordered_funnel_execution"] = True
         variables["stage3_fct_events_execution"] = True
         variables["stage3_dim_product_execution"] = True
+        variables["stage3_dim_category_execution"] = True  # 카테고리 CTAS에만 로컬 240초 예산을 요청한다.
     argv[-1] = json.dumps(variables)
     env = {**dbt_env, "DBT_STAGE2_FIXTURE_SCHEMA": schema}
     # 이 일별 자식에만 유한 예산과 충돌하지 않는 소유 연결 태그를 부여한다.
