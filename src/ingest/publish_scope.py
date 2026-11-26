@@ -266,18 +266,22 @@ def _build_relations(cursor, names, day, nullable, status):
     execute("""
         CREATE TABLE {context_sessions} AS
         WITH effective AS NOT MATERIALIZED ({effective})
+        -- 세 조건에서 재사용할 네 키만 한 번 구체화하고 원래 행과 정렬 규칙을 보존한다.
+        , effective_keys AS MATERIALIZED (
+            SELECT session_key, user_id, product_id, category_id FROM effective
+        )
         -- 각 IN 조건을 세미 조인 후보로 두고 UNION으로 중복 세션 키를 제거한다.
         SELECT session_key FROM {affected_sessions}
         UNION
         SELECT session_key FROM {date_sessions}
         UNION
-        SELECT e.session_key FROM effective AS e
+        SELECT e.session_key FROM effective_keys AS e
         WHERE e.user_id IN (SELECT key FROM {context_users})
         UNION
-        SELECT e.session_key FROM effective AS e
+        SELECT e.session_key FROM effective_keys AS e
         WHERE e.product_id IN (SELECT product_id FROM {affected_products})
         UNION
-        SELECT e.session_key FROM effective AS e
+        SELECT e.session_key FROM effective_keys AS e
         WHERE e.category_id IN (SELECT key FROM {replace_keys} WHERE table_name = 'dim_category')
     """, {"day": day})
     index_and_analyze("context_sessions")
