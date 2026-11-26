@@ -7,23 +7,31 @@ CLI와 API 실행에는 별도의 실데이터 실행 결정이 필요하다.
 
 import argparse
 from collections.abc import Callable, Mapping
-from contextlib import closing
+from contextlib import closing, contextmanager, ExitStack
+from dataclasses import asdict
 from datetime import date
+from decimal import Decimal
 from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import re
 from uuid import uuid4
+from types import SimpleNamespace
+
+import pyarrow as pa
+import pyarrow.parquet as pq
 
 from psycopg import ClientCursor, connect, sql
 from psycopg.rows import tuple_row
 
-from lake_io import DatasetPolicy, LocalBackend
+from lake_io import DatasetPolicy, LocalBackend, PartitionLock
 
 from . import registered_candidate as registered
+from . import silver
+from .identity import source_event_id
 from .pg_incremental_publish import read_registered_layout
-from .pg_load import load_silver_rows
+from .pg_load import _COLUMNS, load_silver_rows
 from .pg_publish import _creation_oids, _INSERT_ORDER, _MARKER, _schema_identities
 from .publish_scope import _KEY_HELPERS
 from .stage2_day_lake import SilverDayPublicationError
@@ -239,7 +247,7 @@ def _run_fixed_dbt(command, scope, schema, run_id, profiles_dir, dbt_env, receip
         raise _Hold("dbt_results", RuntimeError("고정 dbt 모델 검사 실패"))
 
 
-def _publish_day(connection, settings, output, silver, day, end, run_id, receipt):
+def _publish_day(connection, settings, output, silver, day, end, run_id, receipt, before_publish=None):
     owner = settings["user"]
     with _step(receipt, "registered_layout"), connection.transaction():
         with connection.cursor(row_factory=tuple_row) as cursor:
@@ -294,6 +302,8 @@ def _publish_day(connection, settings, output, silver, day, end, run_id, receipt
             previous = _previous_name(run_id)
             receipt["previous_schema"] = previous
             try:
+                if before_publish is not None:
+                    before_publish()
                 result = registered.publish_tested_candidate(
                     connection, tested, previous_schema=previous, created_schemas=created,
                     expected_owner=owner, run_id=run_id,
@@ -388,6 +398,168 @@ def _check_silver_prior(root, day, run_id, prior_run):
         raise _Hold(phase, ValueError("두 활성 silver 버전이 명시 입력과 일치하지 않습니다"))
 
 
+def _reuse_arguments(path, digest, prior, run_id):
+    """선택 인자의 쌍과 공개 영수증 경로를 별칭 없이 제한한다."""
+    if path is None and digest is None:
+        return False
+    try:
+        if (not isinstance(path, Path) or not isinstance(digest, str)
+                or re.fullmatch(r"[0-9a-f]{64}", digest) is None
+                or not isinstance(prior, str) or _RUN_ID.fullmatch(prior) is None
+                or prior == run_id):
+            raise ValueError("재사용에는 영수증 경로·SHA256·명시 이전 run이 모두 필요합니다")
+        if (not path.is_absolute() or path.name != "receipt.json" or path.parent.name != prior
+                or any(part.lower().startswith(".env") for part in path.parts)
+                or any(part in (".", "..") for part in path.parts)
+                or any(p.is_symlink() for p in (path, *path.parents))
+                or path.resolve(strict=True) != path or not path.is_file()):
+            raise ValueError("재사용 영수증은 링크 없는 절대 공개 경로여야 합니다")
+    except Exception as error:
+        raise _Hold("reuse_silver_input", error) from None
+    return True
+
+
+@contextmanager
+def _reuse_silver(root, settings, reader_id, day, prior, path, digest, receipt):
+    """원 게시본을 두 잠금과 검증 pin으로 보호하며 COPY까지 스트리밍한다."""
+    try:
+        raw = path.read_bytes()
+        if sha256(raw).hexdigest() != digest:
+            raise ValueError("재사용 공개 영수증 SHA256이 입력 pin과 다릅니다")
+        original = json.loads(raw)
+        original_silver = original["silver"]
+        inner = original_silver["receipt"]
+        counts = inner["counts"]
+        if (original["run_id"] != prior or original["processed_date"] != day.isoformat()
+                or original_silver["status"] != "published"
+                or inner["run_id"] != prior or inner["day"] != day.isoformat()
+                or inner["stage"] != "complete" or inner["quality_gate"]["status"] != "passed"
+                or inner["bronze_verified"] is not True
+                or inner["source_file_id"] != SOURCE_FILE_ID
+                or inner["expected_run_id"] != BRONZE_RUN
+                or inner["bronze_run_id"] != BRONZE_RUN or inner["bronze_version"] != BRONZE_RUN
+                or inner["equivalence"]["status"] != "passed"
+                or not isinstance(inner["equivalence"]["prior_run"], str)
+                or _RUN_ID.fullmatch(inner["equivalence"]["prior_run"]) is None
+                or inner["equivalence"]["prior_run"] == prior):
+            raise ValueError("원 silver 게시·출처·품질·동등성 증거가 다릅니다")
+        if (any(type(counts[key]) is not int or counts[key] < 0
+                for key in ("input", "silver", "quarantine", "retransmission"))
+                or counts["silver"] <= 0 or counts["quarantine"] != 0
+                or counts["input"] != counts["silver"] + counts["quarantine"] + counts["retransmission"]):
+            raise ValueError("재사용 집계가 다르거나 0행 격리 범위를 벗어났습니다")
+        expected_input = inner["expected_input_count"]
+        if expected_input is not None and (type(expected_input) is not int or expected_input != counts["input"]):
+            raise ValueError("원 기대 입력 행 수가 다릅니다")
+        partition = f"event_date={day.isoformat()}"
+        backend = LocalBackend(root, policy=DatasetPolicy("real"))
+        datasets = inner["datasets"]
+        names = sorted(("silver_events", "quarantine_silver"))
+        if set(datasets) != set(names):
+            raise ValueError("재사용 dataset 집합이 다릅니다")
+        with ExitStack() as stack:
+            lock_connection = stack.enter_context(connect(**settings, options=_PG_OPTIONS, autocommit=True))
+            locks = {name: stack.enter_context(PartitionLock(lock_connection, name, partition)) for name in names}
+            pinned = {}
+            for name in names:
+                output = datasets[name]
+                expected = counts["silver"] if name == "silver_events" else counts["quarantine"]
+                manifest, files = stack.enter_context(backend.reading(reader_id, name, partition, verify=True))
+                if (output["status"] != "published" or output["verified"] is not True
+                        or type(output["row_count"]) is not int or output["row_count"] != expected
+                        or (manifest.dataset, manifest.partition, manifest.version) != (name, partition, prior)
+                        or asdict(manifest) != output["manifest"]
+                        or backend.manifest(name, partition) != manifest):
+                    raise ValueError("현재 active와 원 게시 manifest가 다릅니다")
+                total = 0
+                if not files:
+                    raise ValueError("검증할 공개 Parquet가 없습니다")
+                for file in files:
+                    with pq.ParquetFile(file) as parquet:
+                        total += parquet.metadata.num_rows
+                        if name == "silver_events":
+                            _reuse_schema(parquet.schema_arrow)
+                if total != expected:
+                    raise ValueError("공개 Parquet footer 합계가 원 집계와 다릅니다")
+                pinned[name] = (manifest, files)
+
+            def assert_source():
+                for name in names:
+                    locks[name].assert_held()
+                    if (backend.manifest(name, partition) != pinned[name][0]
+                            or asdict(pinned[name][0]) != datasets[name]["manifest"]):
+                        raise ValueError("재사용 중 active manifest가 바뀌었습니다")
+
+            stream = {"count": 0, "eof": False}
+
+            def before_publish():
+                if not stream["eof"] or stream["count"] != counts["silver"]:
+                    raise ValueError("게시 전에 재사용 스트림 EOF와 행 수를 확인할 수 없습니다")
+                assert_source()
+
+            def rows():
+                actual = 0
+                columns = [name for name, _ in _COLUMNS]
+                for file in pinned["silver_events"][1]:
+                    with pq.ParquetFile(file) as parquet:
+                        _reuse_schema(parquet.schema_arrow)
+                        for batch in parquet.iter_batches(batch_size=65536, columns=columns, use_threads=False):
+                            for row in batch.to_pylist():
+                                _reuse_row(row, day)
+                                actual += 1
+                                stream["count"] = actual
+                                if actual > counts["silver"]:
+                                    raise ValueError("재사용 스트림이 원 행 수를 초과했습니다")
+                                yield row
+                if actual != counts["silver"]:
+                    raise ValueError("재사용 스트림 EOF 행 수가 다릅니다")
+                # COPY 트랜잭션을 나가기 전에 원본 보호 상태를 다시 확인한다.
+                assert_source()
+                stream["eof"] = True
+
+            assert_source()
+            receipt["silver"] = {
+                "status": "reused", "source_run_id": prior, "source_receipt": str(path),
+                "source_receipt_sha256": digest, "receipt": inner,
+            }
+            try:
+                yield SimpleNamespace(silver_rows=rows(), silver_count=counts["silver"], before_publish=before_publish)
+            finally:
+                assert_source()
+    except _Hold:
+        raise
+    except Exception as error:
+        raise _Hold("reuse_silver", error) from None
+
+
+def _reuse_schema(schema):
+    """COPY에 사용하는 공개 컬럼의 Arrow 타입을 변환 없이 확인한다."""
+    expected = {name: pa.string() for name, _ in _COLUMNS}
+    expected.update(source_record_no=pa.int64(), event_date=pa.date32(),
+                    event_ts_utc=pa.timestamp("us", tz="UTC"), quality_flags=pa.list_(pa.string()))
+    for name, wanted in expected.items():
+        actual = schema.field(name).type
+        if (name == "price" and not pa.types.is_decimal(actual)) or (name != "price" and actual != wanted):
+            raise ValueError("재사용 공개 컬럼 타입이 다릅니다")
+
+
+def _reuse_row(row, day):
+    """정제 없이 필수 출처·시간·키를 검사하고 원래 값은 그대로 둔다."""
+    if (row["data_origin"] != "real" or row["source_file_id"] != SOURCE_FILE_ID
+            or row["event_date"] != day
+            or row["source_event_id"] != source_event_id(SOURCE_FILE_ID, row["source_record_no"])
+            or any(silver._is_missing(row.get(name)) for name in silver._REQUIRED_FIELDS)):
+        raise ValueError("재사용 행의 출처·번호·필수값이 다릅니다")
+    timestamp = silver._event_timestamp(row["event_time"])
+    actual = row["event_ts_utc"]
+    if (timestamp.date() != day or actual != timestamp or actual.tzinfo is None
+            or actual.utcoffset().total_seconds() != 0
+            or row["session_key"] != f"{row['user_id']}|{row['user_session']}"
+            or row["event_type"] not in ("view", "cart", "purchase")
+            or (row["price"] is not None and not isinstance(row["price"], Decimal))):
+        raise ValueError("재사용 행의 UTC·세션·허용 이벤트·타입이 다릅니다")
+
+
 def run_day(
     *,
     lake_root: Path,
@@ -396,6 +568,8 @@ def run_day(
     processed_date: date,
     range_end_date: date | None = None,
     equivalence_prior_run: str | None = None,
+    reuse_silver_receipt: Path | None = None,
+    reuse_silver_receipt_sha256: str | None = None,
     settings_provider: Callable[[], Mapping[str, str]] | None = None,
 ) -> dict:
     """호출자가 지정한 날짜와 run ID를 한 번 처리해 JSON 영수증을 반환한다."""
@@ -422,6 +596,8 @@ def run_day(
         if range_end_date != _RANGE_END:
             receipt["input_error"] = "range_end_date_outside_stage3"
             raise ValueError("승인된 Stage 3 적재 종료일은 2019-10-31입니다")
+        reuse = _reuse_arguments(reuse_silver_receipt, reuse_silver_receipt_sha256,
+                                 equivalence_prior_run, run_id)
         root = _validate_lake_root(lake_root)
         output = output_dir.resolve()
         if output.is_relative_to(root):
@@ -439,17 +615,26 @@ def run_day(
                     _check_silver_prior(root, processed_date, run_id, equivalence_prior_run)
                 with _step(receipt, "settings"):
                     settings = (settings_provider if settings_provider is not None else _settings)()
-                with _step(receipt, "silver"):
-                    prepared = _publish_silver(
-                        root, settings=settings, reader_id=run_id, source_file_id=SOURCE_FILE_ID,
-                        expected_run_id=BRONZE_RUN, run_id=run_id, day=processed_date,
-                        expected_input_count=None, equivalence_prior_run=equivalence_prior_run,
-                        prepared_validator=_numeric_quality_report,
-                    )
-                    receipt["silver"].update(status="published", receipt=prepared["receipt"])
-                with closing(connect(**settings, options=_PG_OPTIONS)) as connection:
-                    _publish_day(connection, settings, output, prepared["silver"], processed_date,
-                                 range_end_date, run_id, receipt)
+                if reuse:
+                    with _step(receipt, "silver_reuse"), _reuse_silver(
+                        root, settings, run_id, processed_date, equivalence_prior_run,
+                        reuse_silver_receipt, reuse_silver_receipt_sha256, receipt,
+                    ) as prepared:
+                        with closing(connect(**settings, options=_PG_OPTIONS)) as connection:
+                            _publish_day(connection, settings, output, prepared, processed_date,
+                                         range_end_date, run_id, receipt, before_publish=prepared.before_publish)
+                else:
+                    with _step(receipt, "silver"):
+                        prepared = _publish_silver(
+                            root, settings=settings, reader_id=run_id, source_file_id=SOURCE_FILE_ID,
+                            expected_run_id=BRONZE_RUN, run_id=run_id, day=processed_date,
+                            expected_input_count=None, equivalence_prior_run=equivalence_prior_run,
+                            prepared_validator=_numeric_quality_report,
+                        )
+                        receipt["silver"].update(status="published", receipt=prepared["receipt"])
+                    with closing(connect(**settings, options=_PG_OPTIONS)) as connection:
+                        _publish_day(connection, settings, output, prepared["silver"], processed_date,
+                                     range_end_date, run_id, receipt)
             except SilverDayPublicationError as error:
                 receipt["silver"].update(status="failed", receipt=error.receipt)
                 if "quality_gate" in error.receipt or error.receipt["stage"] == "equivalence_baseline":
@@ -467,7 +652,7 @@ def run_day(
                 _write_receipt(stream, receipt)
     except BaseException as error:
         receipt.update(_error_details(error))
-        if receipt["status"] == "published":
+        if isinstance(error, _Hold) or receipt["status"] == "published":
             receipt["status"] = "hold"
     return receipt
 
@@ -478,6 +663,8 @@ def main(argv=None):
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--equivalence-prior-run")
+    parser.add_argument("--reuse-silver-receipt", type=Path)
+    parser.add_argument("--reuse-silver-receipt-sha256")
     parser.add_argument("--processed-date", type=date.fromisoformat, required=True)
     parser.add_argument(
         "--range-end-date", type=date.fromisoformat, required=True,
