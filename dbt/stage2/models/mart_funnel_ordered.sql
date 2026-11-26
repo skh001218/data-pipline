@@ -1,6 +1,7 @@
 {{ config(materialized='stage2_fixture_table') }}
 
-with events as (
+-- 소비자별 필터·열 선택을 허용하고 공통 events의 강제 materialization 경계를 피한다.
+with events as not materialized (
     select
         s.session_start_date,
         s.session_status,
