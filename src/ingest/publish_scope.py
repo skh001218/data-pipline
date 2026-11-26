@@ -108,8 +108,14 @@ def _model_rules(processed_date, range_end_date):
     return nullable, sql.SQL(rendered)
 
 
-def _build_relations(cursor, names, day, nullable, status):
+def _build_relations(
+    cursor, names, day, nullable, status, *, registered_publish_context_execution=False,
+):
     """영향 키를 먼저 만든 뒤 완전한 세션 단위로 dbt 문맥을 만든다."""
+    # 등록 경로의 명시적 bool 선택만 허용하고 잘못된 값은 SQL 실행 전에 거부한다.
+    if type(registered_publish_context_execution) is not bool:
+        raise ValueError("등록 게시 문맥 실행 선택은 bool이어야 합니다.")
+
     def execute(query, params=None):
         cursor.execute(sql.SQL(query).format(**names), params)
 
@@ -289,6 +295,17 @@ def _build_relations(cursor, names, day, nullable, status):
     # dbt에 넘기는 텍스트 열에는 staging의 기본 정렬 규칙을 보존한다.
     # 처리일은 staging의 원문을 쓰고, 이전 이벤트의 원문은 게시 세션의 고유 키로 붙인다.
     # 게시 세션이 없으면 NULL을 남겨 아래 검사가 거부하도록 한다.
+    if registered_publish_context_execution:
+        # 등록 게시 문맥 CTAS 한 문장에만 예산을 적용하고 실효 시간을 확인한다.
+        cursor.execute("SELECT pg_catalog.current_setting('statement_timeout')")
+        original_statement_timeout = cursor.fetchone()[0]
+        cursor.execute("SET LOCAL statement_timeout = '240000ms'")
+        cursor.execute(
+            "SELECT pg_catalog.current_setting('statement_timeout')::interval = interval '240 seconds'"
+        )
+        if cursor.fetchone() != (True,):
+            raise ValueError("등록 게시 문맥 CTAS의 실행 시간 한도를 확인할 수 없습니다.")
+
     execute("""
         CREATE TABLE {context} AS
         WITH effective AS NOT MATERIALIZED ({effective})
@@ -306,6 +323,16 @@ def _build_relations(cursor, names, day, nullable, status):
           ON e.event_date IS DISTINCT FROM %(day)s
          AND published_session.session_key COLLATE pg_catalog."C" = e.session_key
     """, {"day": day})
+    if registered_publish_context_execution:
+        # CTAS 성공 뒤 원래 한도를 복원·확인한 다음 기존 원문 세션 검사를 실행한다.
+        # 실패는 그대로 전파하여 기존 트랜잭션의 롤백에 맡긴다.
+        cursor.execute(sql.SQL("SET LOCAL statement_timeout = {}").format(
+            sql.Literal(original_statement_timeout),
+        ))
+        cursor.execute("SELECT pg_catalog.current_setting('statement_timeout')")
+        if cursor.fetchone() != (original_statement_timeout,):
+            raise ValueError("게시 문맥 CTAS 이후 원래 실행 시간 한도가 복원되지 않았습니다.")
+
     execute("""
         SELECT EXISTS (
             SELECT 1 FROM {context}
