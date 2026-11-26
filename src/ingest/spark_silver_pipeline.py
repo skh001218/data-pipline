@@ -43,7 +43,10 @@ def _batches(frame, schema, *, day, source_file_id, batch_size, accepted):
     from ingest.silver import _event_timestamp
 
     batch = []
-    for original in frame.toLocalIterator():
+    # Arrow 배치 전에 JVM으로 전달될 결과도 기존 shuffle 설정의 개수로 명시 분할한다.
+    # 숫자·heap 상향이나 선취 없이, 같은 스키마와 모든 행을 그대로 전송한다.
+    transferred = frame.repartition(int(frame.sparkSession.conf.get("spark.sql.shuffle.partitions")))
+    for original in transferred.toLocalIterator(prefetchPartitions=False):
         row = original.asDict().copy()
         if (row.get('data_origin') != 'real' or row.get('source_file_id') != source_file_id
                 or not isinstance(row.get('source_event_id'), str) or not row['source_event_id']
