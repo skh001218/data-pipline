@@ -3,12 +3,15 @@ import csv
 import importlib
 import io
 from collections import Counter
+from pathlib import Path
 from types import SimpleNamespace
 
 import pyarrow.parquet as pq
 import pytest
 
-from ingest.bronze_output import _ORIGINAL_FIELDS, write_bronze_staging
+import pyarrow as pa
+
+from ingest.bronze_output import _ORIGINAL_FIELDS, _SCHEMAS, write_bronze_staging
 from ingest.records import iter_csv_records
 from lake_io import DatasetPolicy, LocalBackend
 
@@ -26,6 +29,7 @@ class Spark:
     """기동 없이 DataFrame→RDD 변환·분할과 typed DataFrame 경계를 실행한다."""
     def __init__(self, fail_at=None, corrupt=False):
         self.sizes, self.fail_at, self.corrupt = [], fail_at, corrupt
+        self.destinations = []
 
     def createDataFrame(self, rows, schema):
         rows = rows.rows if isinstance(rows, RDD) else rows
@@ -36,7 +40,18 @@ class Spark:
         if self.corrupt and 'event_time' in schema.names and values:
             values[-1]['brand'] = 'fault_test'
         objects = [SimpleNamespace(asDict=lambda recursive=False, row=row: dict(row)) for row in values]
-        return SimpleNamespace(rdd=RDD(objects), toLocalIterator=lambda: iter(objects))
+        def mode(value):
+            assert value == 'errorifexists'
+            def parquet(destination):
+                path = Path(destination)
+                path.mkdir(exist_ok=False)
+                self.destinations.append(path)
+                arrow_schema = next(s for s in _SCHEMAS.values() if s.names == schema.names)
+                # 최종 writer의 오류 주입과 분리한 native Spark 쓰기 경계 double.
+                with pq.ParquetWriter(path / 'part-00000.parquet', arrow_schema) as writer:
+                    writer.write_table(pa.Table.from_pylist(values, schema=arrow_schema))
+            return SimpleNamespace(parquet=parquet)
+        return SimpleNamespace(rdd=RDD(objects), write=SimpleNamespace(mode=mode))
 
 
 def stream(rows):
@@ -65,7 +80,8 @@ def prepare(backend, rows, *, spark=None, count=None, **kwargs):
 def output(backend):
     # 합성 시험 저장소만 읽으며 전체 열과 중복도를 비교한다.
     return Counter((str(p.parent.relative_to(backend.data / '_staging' / RUN)), repr(row))
-                   for p in backend.data.rglob('*.parquet')
+                   for dataset in _SCHEMAS
+                   for p in (backend.data / '_staging' / RUN / dataset).rglob('*.parquet')
                    for row in pq.ParquetFile(p).read().to_pylist())
 
 
@@ -82,6 +98,13 @@ def test_spark_split_matches_python_all_columns_and_gate(tmp_path):
     assert output(backend) == output(reference)
     assert result['stats'] == expected
     assert max(engine.sizes) <= 2 and len(engine.sizes) > 3
+    assert len(engine.destinations) == len(engine.sizes) - 3
+    run_root = backend.data / '_staging' / RUN
+    assert len({p.parent for p in engine.destinations}) == 1
+    assert all(p.parent.parent == run_root and p.parent.name.startswith('spark-csv-transfer-')
+               and p.stat().st_dev == run_root.stat().st_dev for p in engine.destinations)
+    assert all(pq.ParquetFile(p / 'part-00000.parquet').metadata.num_rows <= 2
+               for p in engine.destinations)
     gate = validate_split_staging(backend, **result['split_gate_args'],
                                  memory_limit_bytes=32*1024*1024,
                                  spill_dir_name='check', max_spill_bytes=0)
@@ -165,8 +188,10 @@ def test_partial_parquet_write_is_preserved_and_stream_stays_owned(tmp_path, mon
             max_output_bytes=10**7, min_free_bytes=0)
     assert not raw.closed
     files = list(backend.data.rglob('*.parquet'))
-    assert len(files) == 2
-    assert any(p.read_bytes() == b'partial diagnostic' for p in files)
+    final_files = [p for p in files if p.parent.parent.name in _SCHEMAS]
+    assert len(final_files) == 2
+    assert len(files) == 4
+    assert any(p.read_bytes() == b'partial diagnostic' for p in final_files)
     assert not (backend.data / '_manifests').exists()
 
 
@@ -187,7 +212,8 @@ def test_streaming_decoder_failure_after_written_batch(tmp_path):
             backend, Spark(), raw, run_id=RUN, source_file_id=SOURCE,
             expected_month='2020-01', expected_input_count=3, batch_size=2,
             max_output_bytes=10**7, min_free_bytes=0)
-    assert len(list(backend.data.rglob('*.parquet'))) == 1
+    assert len(list(backend.data.rglob('*.parquet'))) == 2
+    assert len(list((backend.data / '_staging' / RUN / 'bronze_real').rglob('*.parquet'))) == 1
     assert not raw.closed
 
 
@@ -275,5 +301,6 @@ def test_budget_final_measure_includes_late_run_output(tmp_path, monkeypatch):
         # 배치를 정확히 채워 첫 쓰기 이후 다음 순회에서 EOF를 확인한다.
         prepare(backend, [normal(), normal()], max_output_bytes=100_000)
     assert late.stat().st_size == 100_001
-    assert len(list(backend.data.rglob('*.parquet'))) == 1
+    assert len(list(backend.data.rglob('*.parquet'))) == 2
+    assert len(list((backend.data / '_staging' / RUN / 'bronze_real').rglob('*.parquet'))) == 1
     assert not (backend.data / '_manifests').exists()

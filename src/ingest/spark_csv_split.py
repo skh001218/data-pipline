@@ -3,7 +3,10 @@ from collections import Counter
 from contextlib import closing
 from datetime import date
 from itertools import islice
+import os
+from pathlib import Path
 import re
+from tempfile import mkdtemp
 
 
 def _project(value, run_id):
@@ -93,6 +96,8 @@ def prepare_spark_csv_split_candidates(
         pa.field('fields', pa.list_(pa.field('element', pa.string(), nullable=False)), nullable=False),
     ])
     partitions, paths = {}, {}
+    intermediate = None
+    transfer_count = 0
     input_count = bronze_count = 0
     with closing(iter_csv_records(stream, source_file_id)) as records:
         while batch := list(islice(records, batch_size)):
@@ -114,14 +119,42 @@ def prepare_spark_csv_split_candidates(
                 schema = _SCHEMAS[key[0]]
                 selected = tagged.filter(lambda item, key=key: item[0] == key).map(lambda item: item[1])
                 split = spark.createDataFrame(selected, schema=_spark_schema(schema))
+                # 행 task-result를 JVM→Python으로 모으지 않고 소유 run 안에 직접 쓴다.
+                # dataset 밖의 배타 디렉터리도 기존 run 전체 예산에 포함하며 보존한다.
+                if intermediate is None:
+                    directory = backend.staging_dir(*key, run_id)
+                    run_root = directory.parents[1]
+                    if run_root.stat().st_dev != backend.data.stat().st_dev:
+                        raise ValueError('Spark 중간 출력은 lake와 같은 파일시스템이어야 합니다')
+                    intermediate = Path(mkdtemp(prefix='spark-csv-transfer-', dir=run_root))
+                    if intermediate.stat().st_dev != run_root.stat().st_dev:
+                        raise ValueError('Spark 중간 출력은 run과 같은 파일시스템이어야 합니다')
+                destination = intermediate / f'split-{transfer_count:06d}'
+                transfer_count += 1
+                check_budget()
+                split.write.mode('errorifexists').parquet(str(destination))
+                check_budget()
+                selected_paths = []
+                with os.scandir(destination) as entries:
+                    for entry in entries:
+                        if entry.name == '_SUCCESS' or entry.name.startswith('.'):
+                            continue
+                        if (not entry.name.startswith('part-') or not entry.name.endswith('.parquet')
+                                or not entry.is_file(follow_symlinks=False)):
+                            raise ValueError('Spark 중간 출력의 Parquet 파일 목록 불일치')
+                        selected_paths.append(Path(entry.path))
+                if not selected_paths:
+                    raise ValueError('Spark 중간 출력 Parquet 파일이 없습니다')
                 actual = []
-                for row in split.toLocalIterator():
-                    if len(actual) >= len(originals):
-                        raise ValueError('Spark 후보 행 수 불일치')
-                    value = row.asDict(recursive=True)
-                    if set(value) != set(schema.names):
-                        raise ValueError('Spark 후보 schema 불일치')
-                    actual.append(value)
+                for path in sorted(selected_paths):
+                    with pq.ParquetFile(path) as parquet:
+                        for block in parquet.iter_batches(batch_size=batch_size):
+                            if block.num_rows > batch_size or len(actual) + block.num_rows > len(originals):
+                                raise ValueError('Spark 후보 행 수 불일치')
+                            for value in block.to_pylist():
+                                if set(value) != set(schema.names):
+                                    raise ValueError('Spark 후보 schema 불일치')
+                                actual.append(value)
                 if _multiset(actual, schema) != _multiset(originals, schema):
                     raise ValueError('Spark 후보 원문·ID·행 수 불일치')
                 prepared[key] = pa.Table.from_pylist(actual, schema=schema)
