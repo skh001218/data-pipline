@@ -1,7 +1,7 @@
 """실 Arrow·저장소와 합성 Spark 경계로 필수 staging 연결을 검증한다."""
 import importlib
 from collections import Counter
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from types import SimpleNamespace
 
@@ -24,20 +24,34 @@ def test_required_entrypoint():
 
 
 class Frame:
-    """JVM 없이 타입 값과 반복 가능한 새 Row 사본만 제공하는 Spark 경계다."""
+    """JVM 결과 수집 대신 실제 임시 Parquet를 쓰는 Spark writer 경계다."""
     def __init__(self, rows, pinned, *, price_type=None, fail_on=None):
         self.rows, self.pinned = rows, pinned
         self.calls, self.fail_on = 0, fail_on
         self.schema = T.StructType([T.StructField('price', price_type or T.DecimalType(3, 1))])
+        self.written_path = None
 
-    def toLocalIterator(self):
-        self.calls += 1
+    @property
+    def write(self): return self
+
+    def mode(self, mode):
+        assert mode == 'errorifexists'
+        return self
+
+    def parquet(self, target):
         assert self.pinned()
-        for index, row in enumerate(self.rows):
-            if self.fail_on == (self.calls, index):
-                raise RuntimeError('합성 중간 스트리밍 장애')
-            # 실제 Spark Row처럼 asDict 호출마다 별도 dict를 돌려준다.
-            yield SimpleNamespace(asDict=lambda row=row: dict(row))
+        from pathlib import Path
+        folder = Path(target)
+        folder.mkdir(exist_ok=False)
+        self.written_path = folder / 'part-00000.parquet'
+        # 실제 Spark DateType처럼 저장하고 이후 기존 날짜 혼입 검증을 통과시킨다.
+        values = [dict(row, event_date=(date.fromisoformat(row['event_date'])
+                  if isinstance(row.get('event_date'), str) else row.get('event_date')))
+                  for row in self.rows]
+        pq.write_table(pa.Table.from_pylist(values, schema=self.parquet_schema), self.written_path)
+
+    def toLocalIterator(self, *args, **kwargs):
+        pytest.fail('JVM task-result 행 수집 금지')
 
     def collect(self):
         pytest.fail('전체 collect 금지')
@@ -61,6 +75,9 @@ def case(tmp_path, monkeypatch, local_lock_doubles, request):
     from ingest.spark_silver_pipeline import prepare_spark_silver_candidates
 
     backend = LocalBackend(tmp_path / 'synthetic', policy=DatasetPolicy('real'))
+    scratch = tmp_path / 'spark-scratch'
+    scratch.mkdir()
+    monkeypatch.setenv('TMPDIR', str(scratch))
     rows = [bronze_row(), bronze_row(2), bronze_row(3, price=''),
             bronze_row(4, event_type='purchase'), bronze_row()]
     empty = getattr(request, 'param', None)
@@ -114,6 +131,10 @@ def case(tmp_path, monkeypatch, local_lock_doubles, request):
         {} if empty == 'quarantine' else {'event_type_not_allowed': 1},
         dict.fromkeys(_ORIGINAL_FIELDS, 0) | {'price': 0 if empty else 1},
     )
+    from ingest.spark_silver_pipeline import _schemas
+    schemas = _schemas(result)
+    accepted.parquet_schema = schemas['silver_events']
+    rejected.parquet_schema = schemas['quarantine_silver']
     state = SimpleNamespace(result=result, input_count=len(rows), origin=0, source=0, day=0, running=False, verified=[])
     for name in ('count', 'max', 'col', 'lit'):
         monkeypatch.setattr(F, name, lambda *args: Expr())
@@ -144,7 +165,22 @@ def case(tmp_path, monkeypatch, local_lock_doubles, request):
         if state.running and '_staging/new/' in str(path):
             assert pinned()
             state.verified.append(path)
-        return real_parquet(path, *args, **kwargs)
+        reader = real_parquet(path, *args, **kwargs)
+        frame = next((f for f in (accepted, rejected) if f.written_path == path), None)
+        if state.running and frame is not None:
+            frame.calls += 1
+            assert pinned()
+            class Stream:
+                # 기존 fail_on=(읽기회차, 배치번호)를 실제 Arrow 파일 읽기 경계에 유지한다.
+                def __enter__(self): return self
+                def __exit__(self, *exc): reader.close()
+                def iter_batches(self, *a, **kw):
+                    for index, batch in enumerate(reader.iter_batches(*a, **kw)):
+                        if frame.fail_on == (frame.calls, index):
+                            raise RuntimeError('합성 중간 스트리밍 장애')
+                        yield batch
+            return Stream()
+        return reader
     monkeypatch.setattr(pq, 'ParquetFile', parquet)
     args = dict(run_id='new', reader_id='reader', source_file_id=SOURCE,
                 expected_run_id='input', day=DAY, allowed_event_types={'view'},

@@ -37,17 +37,23 @@ def _schemas(result):
     }
 
 
-def _batches(frame, schema, *, day, source_file_id, batch_size, accepted):
+def _batches(paths, schema, *, day, source_file_id, batch_size, accepted):
     """유한 배치만 보유하고 원본 UTC parser로 호스트 시간대의 영향을 없앤다."""
     import pyarrow as pa
     from ingest.silver import _event_timestamp
 
+    import pyarrow.parquet as pq
+
+    def rows():
+        # 한 파일의 유한 Arrow 배치만 Python으로 읽고, 다음 파일 전에 핸들을 닫는다.
+        for path in paths:
+            with pq.ParquetFile(path) as parquet:
+                for block in parquet.iter_batches(batch_size=batch_size):
+                    yield from block.to_pylist()
+
     batch = []
-    # Arrow 배치 전에 JVM으로 전달될 결과도 기존 shuffle 설정의 개수로 명시 분할한다.
-    # 숫자·heap 상향이나 선취 없이, 같은 스키마와 모든 행을 그대로 전송한다.
-    transferred = frame.repartition(int(frame.sparkSession.conf.get("spark.sql.shuffle.partitions")))
-    for original in transferred.toLocalIterator(prefetchPartitions=False):
-        row = original.asDict().copy()
+    for original in rows():
+        row = original.copy()
         if (row.get('data_origin') != 'real' or row.get('source_file_id') != source_file_id
                 or not isinstance(row.get('source_event_id'), str) or not row['source_event_id']
                 or type(row.get('source_record_no')) is not int or row['source_record_no'] < 1):
@@ -121,9 +127,36 @@ def prepare_spark_silver_candidates(
                 or any(type(n) is not int or not 0 <= n <= counts[0] for n in missing.values())):
             raise ValueError('원본 결측 숫자 집계 불일치')
 
+        # 결과 행을 JVM task-result로 수집하지 않는다. 같은 파일시스템의 배타 소유
+        # 임시 경로에 Spark가 직접 쓴 뒤, reader pin 안에서 검증·최종 후보 쓰기를 재사용한다.
+        # 실패한 중간 파일도 삭제하지 않으며 기존 게시 포인터에는 접근하지 않는다.
+        import os
+        from pathlib import Path
+        from tempfile import mkdtemp
+        scratch = Path(os.environ['TMPDIR'])
+        if scratch.stat().st_dev != backend.data.stat().st_dev:
+            raise ValueError('Spark 중간 출력은 lake와 같은 파일시스템이어야 합니다')
+        intermediate = Path(mkdtemp(prefix='spark-transfer-', dir=scratch))
+        parquets = {}
+        for dataset in datasets:
+            destination = intermediate / dataset
+            frames[dataset].write.mode('errorifexists').parquet(str(destination))
+            selected = []
+            with os.scandir(destination) as entries:
+                for entry in entries:
+                    if entry.name == '_SUCCESS' or entry.name.startswith('.'):
+                        continue
+                    if (not entry.name.startswith('part-') or not entry.name.endswith('.parquet')
+                            or not entry.is_file(follow_symlinks=False)):
+                        raise ValueError('Spark 중간 출력의 Parquet 파일 목록 불일치')
+                    selected.append(Path(entry.path))
+            if not selected:
+                raise ValueError('Spark 중간 출력 Parquet 파일이 없습니다')
+            parquets[dataset] = tuple(sorted(selected))
+
         def batches(dataset):
             return _batches(
-                frames[dataset], schemas[dataset], day=day, source_file_id=source_file_id,
+                parquets[dataset], schemas[dataset], day=day, source_file_id=source_file_id,
                 batch_size=batch_size, accepted=dataset == 'silver_events',
             )
 
@@ -164,7 +197,7 @@ def prepare_spark_silver_candidates(
                         or parquet.schema_arrow != schemas[dataset]):
                     raise ValueError(f'{dataset} 후보 Parquet 행 수 또는 스키마 불일치')
         return {
-            'paths': paths, 'bronze': bronze,
+            'paths': paths, 'bronze': bronze, 'intermediate_root': intermediate,
             'quality_counts': {
                 'input_count': counts[0], 'silver_count': counts[1],
                 'quarantine_count': counts[2], 'retransmission_count': counts[3],
