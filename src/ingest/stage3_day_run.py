@@ -208,10 +208,11 @@ def _run_fixed_dbt(command, scope, schema, run_id, profiles_dir, dbt_env, receip
         stage2_processed_date=scope.processed_date.isoformat(),
         stage2_range_end_date=scope.range_end_date.isoformat(),
     )
-    # 실행 명령에서만 팩트 CTAS와 순서형 퍼널의 트랜잭션 로컬 설정을 요청한다.
+    # 실행 명령에서만 상품·팩트 CTAS와 순서형 퍼널의 트랜잭션 로컬 설정을 요청한다.
     if command == "run":
         variables["stage3_ordered_funnel_execution"] = True
         variables["stage3_fct_events_execution"] = True
+        variables["stage3_dim_product_execution"] = True
     argv[-1] = json.dumps(variables)
     env = {**dbt_env, "DBT_STAGE2_FIXTURE_SCHEMA": schema}
     # 이 일별 자식에만 유한 예산과 충돌하지 않는 소유 연결 태그를 부여한다.

@@ -52,6 +52,24 @@
             {% do exceptions.raise_compiler_error('팩트 CTAS 로컬 타임아웃을 확인할 수 없습니다.') %}
         {% endif %}
     {% endif %}
+    {% set guarded_dim_product = model.name == 'dim_product'
+        and var('stage3_dim_product_execution', false) is sameas true %}
+    {% if guarded_dim_product %}
+        {# 트랜잭션 밖에서 기존 타임아웃을 보존하고 상품 CTAS에만 유한 예산을 적용한다. #}
+        {% call statement('stage3_dim_product_timeout_before', fetch_result=true, auto_begin=false) %}
+            select current_setting('statement_timeout')
+        {% endcall %}
+        {% set previous_dim_product_timeout = load_result('stage3_dim_product_timeout_before')['data'][0][0] %}
+        {% call statement('stage3_dim_product_timeout_local', auto_begin=true) %}
+            set local statement_timeout = '240000ms';
+        {% endcall %}
+        {% call statement('stage3_dim_product_timeout_effective', fetch_result=true) %}
+            select current_setting('statement_timeout')::interval = interval '240 seconds'
+        {% endcall %}
+        {% if load_result('stage3_dim_product_timeout_effective')['data'][0][0] is not sameas true %}
+            {% do exceptions.raise_compiler_error('상품 CTAS 로컬 타임아웃을 확인할 수 없습니다.') %}
+        {% endif %}
+    {% endif %}
     {% call statement('main') %}
         create table {{ target_relation }} as
         {{ sql }}
@@ -66,6 +84,18 @@
         {% endcall %}
         {% if load_result('stage3_fct_events_timeout_analyze')['data'][0][0] != previous_fct_events_timeout %}
             {% do exceptions.raise_compiler_error('팩트 ANALYZE 전 타임아웃 복원을 확인할 수 없습니다.') %}
+        {% endif %}
+    {% endif %}
+    {% if guarded_dim_product %}
+        {# ANALYZE 전에 이전 예산을 트랜잭션 로컬로 복원하고 확인한다. #}
+        {% call statement('stage3_dim_product_timeout_restore', auto_begin=false) %}
+            set local statement_timeout = '{{ previous_dim_product_timeout | replace("'", "''") }}';
+        {% endcall %}
+        {% call statement('stage3_dim_product_timeout_analyze', fetch_result=true, auto_begin=false) %}
+            select current_setting('statement_timeout')
+        {% endcall %}
+        {% if load_result('stage3_dim_product_timeout_analyze')['data'][0][0] != previous_dim_product_timeout %}
+            {% do exceptions.raise_compiler_error('상품 ANALYZE 전 타임아웃 복원을 확인할 수 없습니다.') %}
         {% endif %}
     {% endif %}
     {# 바로 위 CTAS가 성공한 동일 관계만 분석한다. 실패하면 커밋하지 않는다. #}
@@ -90,6 +120,15 @@
         {% endcall %}
         {% if load_result('stage3_fct_events_timeout_restored')['data'][0][0] != previous_fct_events_timeout %}
             {% do exceptions.raise_compiler_error('팩트 커밋 후 타임아웃 복원을 확인할 수 없습니다.') %}
+        {% endif %}
+    {% endif %}
+    {% if guarded_dim_product %}
+        {# 커밋 후 세션 타임아웃도 트랜잭션 시작 전 값인지 확인한다. #}
+        {% call statement('stage3_dim_product_timeout_restored', fetch_result=true, auto_begin=false) %}
+            select current_setting('statement_timeout')
+        {% endcall %}
+        {% if load_result('stage3_dim_product_timeout_restored')['data'][0][0] != previous_dim_product_timeout %}
+            {% do exceptions.raise_compiler_error('상품 커밋 후 타임아웃 복원을 확인할 수 없습니다.') %}
         {% endif %}
     {% endif %}
     {{ return({'relations': [target_relation]}) }}
