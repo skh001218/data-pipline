@@ -8,6 +8,32 @@
     {% endif %}
     {# 신규 팩트 테이블만 생성한다. 같은 이름의 객체가 있으면 생성이 실패한다. #}
     {% set target_relation = this.incorporate(type='table') %}
+    {% set guarded_funnel = model.name == 'mart_funnel_ordered'
+        and var('stage3_ordered_funnel_execution', false) is sameas true %}
+    {% if guarded_funnel %}
+        {# 트랜잭션 시작 전에 세션의 실제 값을 보존하며 기본 설정은 변경하지 않는다. #}
+        {% call statement('stage3_settings_before', fetch_result=true, auto_begin=false) %}
+            select current_setting('max_parallel_workers_per_gather'),
+                   current_setting('enable_nestloop'), current_setting('statement_timeout')
+        {% endcall %}
+        {% set previous_settings = load_result('stage3_settings_before')['data'][0] %}
+        {# dbt가 여는 CTAS 트랜잭션 안에서만 실행 설정을 적용한다. #}
+        {% call statement('stage3_settings_local', auto_begin=true) %}
+            set local max_parallel_workers_per_gather = 0;
+            set local enable_nestloop = off;
+            set local statement_timeout = '960000ms';
+        {% endcall %}
+        {% call statement('stage3_settings_effective', fetch_result=true) %}
+            select current_setting('max_parallel_workers_per_gather'),
+                   current_setting('enable_nestloop'),
+                   current_setting('statement_timeout')::interval = interval '960000 milliseconds'
+        {% endcall %}
+        {% set effective_settings = load_result('stage3_settings_effective')['data'][0] %}
+        {% if effective_settings[0] != '0' or effective_settings[1] != 'off'
+              or effective_settings[2] is not sameas true %}
+            {% do exceptions.raise_compiler_error('순서형 퍼널 CTAS 로컬 실행 설정을 확인할 수 없습니다.') %}
+        {% endif %}
+    {% endif %}
     {% call statement('main') %}
         create table {{ target_relation }} as
         {{ sql }}
@@ -17,5 +43,15 @@
         analyze {{ target_relation }}
     {% endcall %}
     {% do adapter.commit() %}
+    {% if guarded_funnel %}
+        {# 커밋 후 로컬 설정이 원래 값으로 복원됐는지만 확인한다. #}
+        {% call statement('stage3_settings_restored', fetch_result=true, auto_begin=false) %}
+            select current_setting('max_parallel_workers_per_gather'),
+                   current_setting('enable_nestloop'), current_setting('statement_timeout')
+        {% endcall %}
+        {% if load_result('stage3_settings_restored')['data'][0] != previous_settings %}
+            {% do exceptions.raise_compiler_error('순서형 퍼널 커밋 후 실행 설정 복원을 확인할 수 없습니다.') %}
+        {% endif %}
+    {% endif %}
     {{ return({'relations': [target_relation]}) }}
 {% endmaterialization %}

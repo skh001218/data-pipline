@@ -197,8 +197,16 @@ def _run_fixed_dbt(command, scope, schema, run_id, profiles_dir, dbt_env, receip
         stage2_processed_date=scope.processed_date.isoformat(),
         stage2_range_end_date=scope.range_end_date.isoformat(),
     )
+    # 실행 명령에서만 순서형 퍼널의 트랜잭션 로컬 설정을 요청한다.
+    if command == "run":
+        variables["stage3_ordered_funnel_execution"] = True
     argv[-1] = json.dumps(variables)
     env = {**dbt_env, "DBT_STAGE2_FIXTURE_SCHEMA": schema}
+    # 이 일별 자식에만 유한 예산과 충돌하지 않는 소유 연결 태그를 부여한다.
+    tag = "elp_s3_" + sha256(run_id.encode("ascii")).hexdigest()[:16] + "_dbt"
+    env.update(ELP_STAGE3_DBT_CLIENT_TIMEOUT_SECONDS="1800",
+               ELP_STAGE3_DBT_APPLICATION_NAME=tag,
+               PGOPTIONS=_PG_OPTIONS + " -c application_name=" + tag)
     log_name = f"dbt-{schema}-{command}.log"
     evidence = receipt["dbt"][command] = {"log": f"dbt/{log_name}", "argv": argv}
     captured = {"stdout": bytearray(), "stderr": bytearray()}
