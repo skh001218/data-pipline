@@ -6,6 +6,7 @@ CLI와 API 실행에는 별도의 실데이터 실행 결정이 필요하다.
 """
 
 import argparse
+from collections import Counter
 from collections.abc import Callable, Mapping
 from contextlib import closing, contextmanager, ExitStack
 from dataclasses import asdict
@@ -26,6 +27,8 @@ from psycopg import ClientCursor, connect, sql
 from psycopg.rows import tuple_row
 
 from lake_io import DatasetPolicy, LocalBackend, PartitionLock
+from lake_io.bronze_runs import active_bronze_run
+from lake_io.staging_reader import list_staging_parquets
 
 from . import registered_candidate as registered
 from . import silver
@@ -419,6 +422,57 @@ def _reuse_arguments(path, digest, prior, run_id):
     return True
 
 
+def _reuse_first_s4_input(inner, day):
+    """D11 첫 S4 공개본의 비동등성 입력 증거만 좁게 구별한다."""
+    if inner["equivalence"] != {"status": "not_requested"}:
+        return False
+    reuse = inner["input_reuse"]
+    if (day != date(2019, 10, 11) or type(reuse) is not dict
+            or set(reuse) != {"kind", "source_run_id", "reference_sha256"}
+            or reuse["kind"] != "completed_s4_candidates"
+            or reuse["source_run_id"] != f"s4-rest-oct-001-{day:%Y%m%d}"
+            or not isinstance(reuse["reference_sha256"], str)
+            or re.fullmatch(r"[0-9a-f]{64}", reuse["reference_sha256"]) is None):
+        raise ValueError("D11 첫 S4 공개본의 입력 종류·날짜·참조 SHA256이 다릅니다")
+    counts = inner["counts"]
+    quality = inner["quality_gate"]
+    summary = inner["quality_summary"]
+    if (any(type(counts[k]) is not int or counts[k] < 0
+            for k in ("input", "silver", "quarantine", "retransmission"))
+            or counts["input"] != counts["silver"] or counts["silver"] <= 0
+            or counts["quarantine"] != 0 or counts["retransmission"] != 0
+            or any(type(quality[q]) is not int or quality[q] != counts[c]
+                   for q, c in (("bronze_rows", "input"), ("silver_rows", "silver"),
+                                ("quarantine_rows", "quarantine")))
+            or type(quality["quarantine_rate"]) not in (int, float)
+            or quality["quarantine_rate"] != 0
+            or quality["quarantine_reason_counts"] != {}
+            or summary["quarantine_reason_counts"] != {}):
+        raise ValueError("D11 첫 S4 공개본의 집계·품질 gate가 다릅니다")
+    missing = summary["original_field_missing_counts"]
+    flags = summary["quality_flag_counts"]
+    if (type(missing) is not dict or set(missing) != set(silver._ORIGINAL_FIELDS)
+            or any(type(v) is not int or not 0 <= v <= counts["input"] for v in missing.values())
+            or any(missing[k] != 0 for k in silver._REQUIRED_FIELDS)
+            or type(flags) is not dict
+            or any(type(k) is not str or type(v) is not int or not 0 <= v <= counts["silver"]
+                   for k, v in flags.items())):
+        raise ValueError("D11 첫 S4 공개본의 원문 결측·품질 요약이 다릅니다")
+    field_missing = quality["field_missing"]
+    if (type(field_missing) is not dict or set(field_missing) != set(missing)
+            or any(type(field_missing[k]["count"]) is not int
+                   or type(field_missing[k]["denominator"]) is not int
+                   or field_missing[k]["count"] != missing[k]
+                   or field_missing[k]["denominator"] != counts["input"] for k in missing)):
+        raise ValueError("D11 첫 S4 공개본의 결측 분모·집계가 다릅니다")
+    # 이 생성 경로만 기대 행 수 키가 없다. 존재하는 값은 생략으로 취급하지 않는다.
+    if "expected_input_count" in inner and (
+            type(inner["expected_input_count"]) is not int
+            or inner["expected_input_count"] != counts["input"]):
+        raise ValueError("D11 첫 S4 공개본의 명시 기대 행 수가 다릅니다")
+    return True
+
+
 @contextmanager
 def _reuse_silver(root, settings, reader_id, day, prior, path, digest, receipt):
     """원 게시본을 두 잠금과 검증 pin으로 보호하며 COPY까지 스트리밍한다."""
@@ -430,6 +484,7 @@ def _reuse_silver(root, settings, reader_id, day, prior, path, digest, receipt):
         original_silver = original["silver"]
         inner = original_silver["receipt"]
         counts = inner["counts"]
+        first_s4 = _reuse_first_s4_input(inner, day)
         if (original["run_id"] != prior or original["processed_date"] != day.isoformat()
                 or original_silver["status"] != "published"
                 or inner["run_id"] != prior or inner["day"] != day.isoformat()
@@ -438,17 +493,22 @@ def _reuse_silver(root, settings, reader_id, day, prior, path, digest, receipt):
                 or inner["source_file_id"] != SOURCE_FILE_ID
                 or inner["expected_run_id"] != BRONZE_RUN
                 or inner["bronze_run_id"] != BRONZE_RUN or inner["bronze_version"] != BRONZE_RUN
-                or inner["equivalence"]["status"] != "passed"
-                or not isinstance(inner["equivalence"]["prior_run"], str)
-                or _RUN_ID.fullmatch(inner["equivalence"]["prior_run"]) is None
-                or inner["equivalence"]["prior_run"] == prior):
+                or (not first_s4 and (
+                    inner["equivalence"]["status"] != "passed"
+                    or not isinstance(inner["equivalence"]["prior_run"], str)
+                    or _RUN_ID.fullmatch(inner["equivalence"]["prior_run"]) is None
+                    or inner["equivalence"]["prior_run"] == prior))):
             raise ValueError("원 silver 게시·출처·품질·동등성 증거가 다릅니다")
         if (any(type(counts[key]) is not int or counts[key] < 0
                 for key in ("input", "silver", "quarantine", "retransmission"))
                 or counts["silver"] <= 0 or counts["quarantine"] != 0
                 or counts["input"] != counts["silver"] + counts["quarantine"] + counts["retransmission"]):
             raise ValueError("재사용 집계가 다르거나 0행 격리 범위를 벗어났습니다")
-        expected_input = inner["expected_input_count"]
+        # 첫 S4 공개본에서만 누락된 기대값을 이미 검증한 입력 집계로 확인한다.
+        if first_s4 and "expected_input_count" not in inner:
+            expected_input = counts["input"]
+        else:
+            expected_input = inner["expected_input_count"]
         if expected_input is not None and (type(expected_input) is not int or expected_input != counts["input"]):
             raise ValueError("원 기대 입력 행 수가 다릅니다")
         partition = f"event_date={day.isoformat()}"
@@ -560,6 +620,307 @@ def _reuse_row(row, day):
         raise ValueError("재사용 행의 UTC·세션·허용 이벤트·타입이 다릅니다")
 
 
+def _prepared_path(path, suffixes):
+    """공개 참조 파일만 허용하며 환경 파일과 링크 별칭을 배제한다."""
+    if (not isinstance(path, Path) or not path.is_absolute() or ".." in path.parts
+            or ".env" in str(path).lower() or path.suffix not in suffixes
+            or any(p.is_symlink() for p in (path, *path.parents))
+            or path.resolve(strict=True) != path or not path.is_file()):
+        raise ValueError("완료 후보 참조는 링크 없는 절대 공개 파일이어야 합니다")
+    return path
+
+
+def _prepared_arguments(path, digest, reuse_path, reuse_digest, prior):
+    """완료 S4 후보 모드와 기존 정제·재사용 모드를 쓰기 전에 구분한다."""
+    if path is None and digest is None:
+        return False
+    try:
+        if (reuse_path is not None or reuse_digest is not None or prior is not None
+                or not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None):
+            raise ValueError("완료 후보 경로·SHA 쌍과 독립 실행 모드가 필요합니다")
+        _prepared_path(path, {".json"})
+    except Exception as error:
+        raise _Hold("prepared_silver_input", error) from None
+    return True
+
+
+def _completed_reference(path, digest, day, run_id):
+    """부모가 고정한 공개 완료 행과 기존 Python 비교 증거를 대조한다."""
+    def pinned(file, pin, suffixes):
+        _prepared_path(file, suffixes)
+        if not isinstance(pin, str) or re.fullmatch(r"[0-9a-f]{64}", pin) is None:
+            raise ValueError("공개 증거 SHA256 누락")
+        raw = file.read_bytes()
+        if sha256(raw).hexdigest() != pin:
+            raise ValueError("공개 완료 증거 SHA256 불일치")
+        return raw
+
+    reference = json.loads(pinned(path, digest, {".json"}))
+    row = reference["candidate"]
+    source_run = row["run_id"]
+    counts = row["quality_counts"]
+    if (not date(2019, 10, 11) <= day <= _RANGE_END
+            or reference["kind"] != "completed_s4_silver_candidates"
+            or reference["day"] != day.isoformat() or row["day"] != day.isoformat()
+            or reference["source_file_id"] != SOURCE_FILE_ID or reference["bronze_run"] != BRONZE_RUN
+            or not isinstance(source_run, str) or _RUN_ID.fullmatch(source_run) is None
+            or source_run == run_id or row["reused"] is not False
+            or row["python_counts_match"] is not None):
+        raise ValueError("완료 S4 후보의 모드·날짜·출처가 다릅니다")
+    if (any(type(counts[k]) is not int or counts[k] < 0 for k in
+            ("input_count", "silver_count", "quarantine_count", "retransmission_count"))
+            or counts["retransmission_count"] != 0
+            or counts["input_count"] != counts["silver_count"] + counts["quarantine_count"]):
+        raise ValueError("완료 후보 집계 또는 확정 재전송 0 범위가 다릅니다")
+    # 완료 S4의 알려진 격리 범위만 잇는다. D11은 반드시 q=0이다.
+    if counts["quarantine_count"] != 0 and not (
+        day == date(2019, 10, 25) and counts["quarantine_count"] == 1
+    ):
+        raise ValueError("완료 후보 격리는 D25의 기존 1행 범위만 허용합니다")
+    for key in ("quality_flag_counts", "quarantine_reason_counts", "original_field_missing_counts"):
+        value = counts[key]
+        if (type(value) is not dict or any(type(k) is not str or type(v) is not int or v < 0
+                                          for k, v in value.items())):
+            raise ValueError("완료 후보 품질 집계 형식이 다릅니다")
+    if set(counts["original_field_missing_counts"]) != set(silver._ORIGINAL_FIELDS):
+        raise ValueError("원문 결측 집계 컬럼 집합이 다릅니다")
+    days = reference["s4_days"]
+    matches = []
+    for line in pinned(Path(days["path"]), days["sha256"], {".jsonl"}).splitlines():
+        item = json.loads(line)
+        if item.get("day") == day.isoformat():
+            matches.append(item)
+    if len(matches) != 1 or json.dumps(matches[0], sort_keys=True) != json.dumps(row, sort_keys=True):
+        raise ValueError("S4 공개 JSONL의 해당 날짜 완료 행이 정확히 일치하지 않습니다")
+    comparison = reference["python_comparison"]
+    compared = json.loads(pinned(Path(comparison["path"]), comparison["sha256"], {".json"}))
+    day_counts = compared["days"][day.isoformat()]
+    if (compared["status"] != "all31_python_spark_counts_match"
+            or any(json.dumps(day_counts[k], sort_keys=True) != json.dumps(counts[k], sort_keys=True)
+                   for k in ("input_count", "silver_count", "quarantine_count",
+                             "retransmission_count", "quarantine_reason_counts"))):
+        raise ValueError("기존 Python 비교 완료 상태·날짜 집계가 다릅니다")
+    return row, counts
+
+
+@contextmanager
+def _completed_open(candidate):
+    """검증 API가 돌려준 파일 실체만 열고 읽기 전후 교체·수정을 차단한다."""
+    path = candidate.path
+    if any(p.is_symlink() for p in (path, *path.parents)):
+        raise ValueError("후보 경로에 symlink가 있습니다")
+    expected = (candidate.device, candidate.inode, candidate.size,
+                candidate.modified_ns, candidate.changed_ns)
+
+    def check(metadata):
+        actual = (metadata.st_dev, metadata.st_ino, metadata.st_size,
+                  metadata.st_mtime_ns, metadata.st_ctime_ns)
+        if actual != expected:
+            raise ValueError("완료 후보 실체가 검증 이후 바뀌었습니다")
+
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as stream:
+        check(os.fstat(stream.fileno()))
+        yield stream
+        check(os.fstat(stream.fileno()))
+        check(path.lstat())
+
+
+@contextmanager
+def _completed_silver(root, settings, reader_id, day, path, digest, receipt):
+    """완료 S4 원본을 보존하고 새 버전을 검증 게시한 뒤 기존 DW에 연결한다."""
+    try:
+        _prepared_arguments(path, digest, None, None, None)
+        row, counts = _completed_reference(path, digest, day, reader_id)
+        source_run = row["run_id"]
+        partition = f"event_date={day.isoformat()}"
+        names = sorted(("silver_events", "quarantine_silver"))
+        backend = LocalBackend(root, policy=DatasetPolicy("real"))
+        with ExitStack() as stack:
+            connection = stack.enter_context(connect(**settings, options=_PG_OPTIONS, autocommit=True))
+            locks = {ds: stack.enter_context(PartitionLock(connection, ds, partition)) for ds in names}
+
+            def bronze_verified():
+                run = active_bronze_run(backend, SOURCE_FILE_ID)
+                if (run is None or run.run_id != BRONZE_RUN or run.source_file_id != SOURCE_FILE_ID
+                        or run.row_total_verified is not True):
+                    raise ValueError("공개 활성 bronze 완료 메타데이터가 다릅니다")
+                selected = [out for out in run.outputs
+                            if (out.dataset, out.partition) == ("bronze_real", partition)]
+                if (len(selected) != 1 or selected[0].version != BRONZE_RUN
+                        or type(selected[0].rows) is not int or selected[0].rows != counts["input_count"]):
+                    raise ValueError("공개 bronze D 행 수와 완료 S4 입력 집계가 다릅니다")
+
+            def empty_public():
+                bronze_verified()
+                for ds in names:
+                    locks[ds].assert_held()
+                    if backend.manifest(ds, partition) is not None or backend.list_versions(ds, partition):
+                        raise ValueError("완료 후보는 공개 포인터·버전 없는 날짜에만 게시합니다")
+
+            empty_public()
+            candidates = {}
+            for ds in names:
+                candidate, = list_staging_parquets(backend, source_run, ds, {partition: 1})[partition]
+                if str(candidate.path) != row["paths"][ds]:
+                    raise ValueError("공개 완료 행과 검증 API의 후보 경로가 다릅니다")
+                candidates[ds] = candidate
+                list_staging_parquets(backend, reader_id, ds, {})
+            if len({(c.device, c.inode) for c in candidates.values()}) != len(names):
+                raise ValueError("두 완료 후보가 같은 파일 실체를 가리킵니다")
+
+            def source_unchanged():
+                for ds in names:
+                    locks[ds].assert_held()
+                    if list_staging_parquets(backend, source_run, ds, {partition: 1})[partition] != (candidates[ds],):
+                        raise ValueError("원 S4 후보 파일이 바뀌었습니다")
+
+            # 정확한 ID 집합 하나만 보유하고 각 batch는 다음 batch 전에 해제한다.
+            seen = set()
+            flags, reasons = Counter(), Counter()
+            missing = dict.fromkeys(silver._ORIGINAL_FIELDS, 0)
+            actual_counts = {}
+            for ds in names:
+                total = 0
+                with _completed_open(candidates[ds]) as stream, pq.ParquetFile(stream) as parquet:
+                    if ds == "silver_events":
+                        _reuse_schema(parquet.schema_arrow)
+                        if parquet.schema_arrow.field("price_raw").type != pa.string():
+                            raise ValueError("완료 silver 원문 가격 타입이 다릅니다")
+                    else:
+                        expected = {name: pa.string() for name in
+                                    (*silver._ORIGINAL_FIELDS, "source_file_id", "source_event_id",
+                                     "data_origin", "reason_code")}
+                        expected.update(source_record_no=pa.int64(), event_date=pa.date32())
+                        if any(parquet.schema_arrow.field(name).type != wanted
+                               for name, wanted in expected.items()):
+                            raise ValueError("완료 격리 후보 원문·출처 타입이 다릅니다")
+                    for batch in parquet.iter_batches(batch_size=65536, use_threads=False):
+                        for item in batch.to_pylist():
+                            number = item["source_record_no"]
+                            event_id = item["source_event_id"]
+                            if (type(number) is not int or number < 1 or item["data_origin"] != "real"
+                                    or item["source_file_id"] != SOURCE_FILE_ID or item["event_date"] != day
+                                    or event_id != source_event_id(SOURCE_FILE_ID, number) or event_id in seen):
+                                raise ValueError("완료 후보의 출처·날짜·ID가 다르거나 중복입니다")
+                            seen.add(event_id)
+                            if ds == "silver_events":
+                                _reuse_row(item, day)
+                                if (item["quality_flags"] is None
+                                        or any(type(f) is not str for f in item["quality_flags"])
+                                        or (item["price"] is not None and not item["price"].is_finite())):
+                                    raise ValueError("완료 silver NULL·가격·플래그가 올바르지 않습니다")
+                                flags.update(item["quality_flags"])
+                            else:
+                                _, reason = silver._enrich(dict(item), day, ("view", "cart", "purchase"))
+                                if reason is None or item["reason_code"] != reason:
+                                    raise ValueError("완료 격리 행의 기존 사유 판정이 다릅니다")
+                                reasons[reason] += 1
+                            for field in missing:
+                                value = item["price_raw"] if ds == "silver_events" and field == "price" else item[field]
+                                missing[field] += silver._is_missing(value)
+                            total += 1
+                actual_counts[ds] = total
+            del seen
+            if (actual_counts != {"silver_events": counts["silver_count"],
+                                  "quarantine_silver": counts["quarantine_count"]}
+                    or dict(flags) != counts["quality_flag_counts"]
+                    or dict(reasons) != counts["quarantine_reason_counts"]
+                    or missing != counts["original_field_missing_counts"]):
+                raise ValueError("완료 후보 EOF·품질·원문 결측 집계가 다릅니다")
+            quality = _numeric_quality_report(backend, reader_id, day,
+                SimpleNamespace(input_count=counts["input_count"], original_field_missing_counts=missing),
+                SimpleNamespace(silver_count=counts["silver_count"], quarantine_count=counts["quarantine_count"],
+                                quarantine_reason_counts=reasons))
+            if quality["status"] != "passed":
+                raise ValueError("완료 후보 수치 품질 gate 차단")
+            source_unchanged()
+            empty_public()
+            # 원본에는 쓰지 않고 새 staging에 배타적으로 복사한다. 실패 partial은 남긴다.
+            for ds in names:
+                destination = backend.staging_dir(ds, partition, reader_id) / candidates[ds].path.name
+                with _completed_open(candidates[ds]) as source, destination.open("xb") as target:
+                    while block := source.read(1024 * 1024):
+                        target.write(block)
+                    target.flush()
+                    os.fsync(target.fileno())
+                copied, = list_staging_parquets(backend, reader_id, ds, {partition: 1})[partition]
+                if copied.size != candidates[ds].size:
+                    raise ValueError("새 staging 복사 크기 불일치")
+            source_unchanged()
+            empty_public()
+            inner = {
+                "stage": "publish_candidates", "run_id": reader_id, "day": day.isoformat(),
+                "source_file_id": SOURCE_FILE_ID, "expected_run_id": BRONZE_RUN,
+                "bronze_run_id": BRONZE_RUN, "bronze_version": BRONZE_RUN, "bronze_verified": True,
+                "counts": {"input": counts["input_count"], "silver": counts["silver_count"],
+                           "quarantine": counts["quarantine_count"], "retransmission": 0},
+                "quality_gate": quality, "quality_summary": {"quality_flag_counts": dict(flags),
+                    "quarantine_reason_counts": dict(reasons), "original_field_missing_counts": missing},
+                "equivalence": {"status": "not_requested"},
+                "input_reuse": {"kind": "completed_s4_candidates", "source_run_id": source_run,
+                                "reference_sha256": digest}, "datasets": {},
+            }
+            receipt["silver"] = {"status": "publishing", "receipt": inner}
+            pinned = {}
+            for ds in names:
+                output = inner["datasets"][ds] = {"status": "unknown", "verified": False,
+                                                   "row_count": actual_counts[ds], "manifest": None}
+                manifest = backend.publish(ds, partition, reader_id, lock=locks[ds])
+                output.update(status="published", manifest=asdict(manifest))
+                public, files = stack.enter_context(backend.reading(reader_id, ds, partition, verify=True))
+                if (public != manifest or (public.dataset, public.partition, public.version)
+                        != (ds, partition, reader_id) or len(files) != 1):
+                    raise ValueError("새 공개 manifest가 다릅니다")
+                with pq.ParquetFile(files[0]) as parquet:
+                    if parquet.metadata.num_rows != actual_counts[ds]:
+                        raise ValueError("새 공개 EOF 행 수가 다릅니다")
+                output["verified"] = True
+                pinned[ds] = (public, files)
+            inner["stage"] = "complete"
+            receipt["silver"]["status"] = "published"
+            state = {"eof": False, "rows": 0}
+
+            def assert_current():
+                bronze_verified()
+                source_unchanged()
+                for ds in names:
+                    if backend.manifest(ds, partition) != pinned[ds][0]:
+                        raise ValueError("DW 완료 전 새 공개 active가 바뀌었습니다")
+
+            def rows():
+                for file in pinned["silver_events"][1]:
+                    with pq.ParquetFile(file) as parquet:
+                        _reuse_schema(parquet.schema_arrow)
+                        for batch in parquet.iter_batches(batch_size=65536,
+                                columns=[name for name, _ in _COLUMNS], use_threads=False):
+                            for item in batch.to_pylist():
+                                _reuse_row(item, day)
+                                state["rows"] += 1
+                                if state["rows"] > counts["silver_count"]:
+                                    raise ValueError("DW 스트림 원 행 수 초과")
+                                yield item
+                if state["rows"] != counts["silver_count"]:
+                    raise ValueError("DW 스트림 EOF 행 수 불일치")
+                assert_current()
+                state["eof"] = True
+
+            def before_publish():
+                if not state["eof"] or state["rows"] != counts["silver_count"]:
+                    raise ValueError("DW 게시 전 스트림 EOF·행 수 미확인")
+                assert_current()
+
+            try:
+                assert_current()
+                yield SimpleNamespace(silver_rows=rows(), silver_count=counts["silver_count"],
+                                      before_publish=before_publish)
+            finally:
+                assert_current()
+    except _Hold:
+        raise
+    except Exception as error:
+        raise _Hold("completed_s4_candidates", error) from None
+
+
 def run_day(
     *,
     lake_root: Path,
@@ -570,6 +931,8 @@ def run_day(
     equivalence_prior_run: str | None = None,
     reuse_silver_receipt: Path | None = None,
     reuse_silver_receipt_sha256: str | None = None,
+    prepared_silver_reference: Path | None = None,
+    prepared_silver_reference_sha256: str | None = None,
     settings_provider: Callable[[], Mapping[str, str]] | None = None,
 ) -> dict:
     """호출자가 지정한 날짜와 run ID를 한 번 처리해 JSON 영수증을 반환한다."""
@@ -596,6 +959,8 @@ def run_day(
         if range_end_date != _RANGE_END:
             receipt["input_error"] = "range_end_date_outside_stage3"
             raise ValueError("승인된 Stage 3 적재 종료일은 2019-10-31입니다")
+        completed = _prepared_arguments(prepared_silver_reference, prepared_silver_reference_sha256,
+                                        reuse_silver_receipt, reuse_silver_receipt_sha256, equivalence_prior_run)
         reuse = _reuse_arguments(reuse_silver_receipt, reuse_silver_receipt_sha256,
                                  equivalence_prior_run, run_id)
         root = _validate_lake_root(lake_root)
@@ -615,7 +980,15 @@ def run_day(
                     _check_silver_prior(root, processed_date, run_id, equivalence_prior_run)
                 with _step(receipt, "settings"):
                     settings = (settings_provider if settings_provider is not None else _settings)()
-                if reuse:
+                if completed:
+                    with _step(receipt, "completed_s4_candidates"), _completed_silver(
+                        root, settings, run_id, processed_date, prepared_silver_reference,
+                        prepared_silver_reference_sha256, receipt,
+                    ) as prepared:
+                        with closing(connect(**settings, options=_PG_OPTIONS)) as connection:
+                            _publish_day(connection, settings, output, prepared, processed_date,
+                                         range_end_date, run_id, receipt, before_publish=prepared.before_publish)
+                elif reuse:
                     with _step(receipt, "silver_reuse"), _reuse_silver(
                         root, settings, run_id, processed_date, equivalence_prior_run,
                         reuse_silver_receipt, reuse_silver_receipt_sha256, receipt,
@@ -665,6 +1038,8 @@ def main(argv=None):
     parser.add_argument("--equivalence-prior-run")
     parser.add_argument("--reuse-silver-receipt", type=Path)
     parser.add_argument("--reuse-silver-receipt-sha256")
+    parser.add_argument("--prepared-silver-reference", type=Path)
+    parser.add_argument("--prepared-silver-reference-sha256")
     parser.add_argument("--processed-date", type=date.fromisoformat, required=True)
     parser.add_argument(
         "--range-end-date", type=date.fromisoformat, required=True,
