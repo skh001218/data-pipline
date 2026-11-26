@@ -110,11 +110,15 @@ def _model_rules(processed_date, range_end_date):
 
 def _build_relations(
     cursor, names, day, nullable, status, *, registered_publish_context_execution=False,
+    registered_context_sessions_execution=False,
 ):
     """영향 키를 먼저 만든 뒤 완전한 세션 단위로 dbt 문맥을 만든다."""
     # 등록 경로의 명시적 bool 선택만 허용하고 잘못된 값은 SQL 실행 전에 거부한다.
     if type(registered_publish_context_execution) is not bool:
         raise ValueError("등록 게시 문맥 실행 선택은 bool이어야 합니다.")
+
+    if type(registered_context_sessions_execution) is not bool:
+        raise ValueError("등록 문맥 세션 실행 선택은 bool이어야 합니다.")
 
     def execute(query, params=None):
         cursor.execute(sql.SQL(query).format(**names), params)
@@ -269,6 +273,17 @@ def _build_relations(
     """, {"day": day})
     index_and_analyze("context_users")
 
+    if registered_context_sessions_execution:
+        # 등록 경로의 context_sessions CTAS 한 문장에만 예산을 적용한다.
+        cursor.execute("SELECT pg_catalog.current_setting('statement_timeout')")
+        original_context_sessions_statement_timeout = cursor.fetchone()[0]
+        cursor.execute("SET LOCAL statement_timeout = '240000ms'")
+        cursor.execute(
+            "SELECT pg_catalog.current_setting('statement_timeout')::interval = interval '240 seconds'"
+        )
+        if cursor.fetchone() != (True,):
+            raise ValueError("등록 문맥 세션 CTAS의 실행 시간 한도를 확인할 수 없습니다.")
+
     execute("""
         CREATE TABLE {context_sessions} AS
         WITH effective AS NOT MATERIALIZED ({effective})
@@ -290,6 +305,14 @@ def _build_relations(
         SELECT e.session_key FROM effective_keys AS e
         WHERE e.category_id IN (SELECT key FROM {replace_keys} WHERE table_name = 'dim_category')
     """, {"day": day})
+    if registered_context_sessions_execution:
+        # 기존 인덱스/분석 전에 원래 한도를 복원·확인한다. 실패는 기존 롤백으로 전파한다.
+        cursor.execute(sql.SQL("SET LOCAL statement_timeout = {}").format(
+            sql.Literal(original_context_sessions_statement_timeout),
+        ))
+        cursor.execute("SELECT pg_catalog.current_setting('statement_timeout')")
+        if cursor.fetchone() != (original_context_sessions_statement_timeout,):
+            raise ValueError("문맥 세션 CTAS 이후 원래 실행 시간 한도가 복원되지 않았습니다.")
     index_and_analyze("context_sessions")
 
     # dbt에 넘기는 텍스트 열에는 staging의 기본 정렬 규칙을 보존한다.
