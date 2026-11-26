@@ -423,53 +423,57 @@ def _reuse_arguments(path, digest, prior, run_id):
 
 
 def _reuse_first_s4_input(inner, day):
-    """D11 첫 S4 공개본의 비동등성 입력 증거만 좁게 구별한다."""
+    """October D11~D31 첫 S4 공개본의 비동등성 입력 증거만 좁게 구별한다."""
     if inner["equivalence"] != {"status": "not_requested"}:
         return False
     reuse = inner["input_reuse"]
-    if (day != date(2019, 10, 11) or type(reuse) is not dict
+    if (not date(2019, 10, 11) <= day <= _RANGE_END or type(reuse) is not dict
             or set(reuse) != {"kind", "source_run_id", "reference_sha256"}
             or reuse["kind"] != "completed_s4_candidates"
             or reuse["source_run_id"] != f"s4-rest-oct-001-{day:%Y%m%d}"
             or not isinstance(reuse["reference_sha256"], str)
             or re.fullmatch(r"[0-9a-f]{64}", reuse["reference_sha256"]) is None):
-        raise ValueError("D11 첫 S4 공개본의 입력 종류·날짜·참조 SHA256이 다릅니다")
+        raise ValueError("October D11~D31 첫 S4 공개본의 입력 종류·날짜·참조 SHA256이 다릅니다")
     counts = inner["counts"]
     quality = inner["quality_gate"]
     summary = inner["quality_summary"]
+    # 확정된 D25만 격리 1행이며 원 품질 사유와 결측 분모를 보존한다.
+    quarantine = int(day == date(2019, 10, 25))
+    reasons = {"missing_required_value": 1} if quarantine else {}
     if (any(type(counts[k]) is not int or counts[k] < 0
             for k in ("input", "silver", "quarantine", "retransmission"))
-            or counts["input"] != counts["silver"] or counts["silver"] <= 0
-            or counts["quarantine"] != 0 or counts["retransmission"] != 0
+            or counts["input"] != counts["silver"] + counts["quarantine"] or counts["silver"] <= 0
+            or counts["quarantine"] != quarantine or counts["retransmission"] != 0
             or any(type(quality[q]) is not int or quality[q] != counts[c]
                    for q, c in (("bronze_rows", "input"), ("silver_rows", "silver"),
                                 ("quarantine_rows", "quarantine")))
             or type(quality["quarantine_rate"]) not in (int, float)
-            or quality["quarantine_rate"] != 0
-            or quality["quarantine_reason_counts"] != {}
-            or summary["quarantine_reason_counts"] != {}):
-        raise ValueError("D11 첫 S4 공개본의 집계·품질 gate가 다릅니다")
+            or quality["quarantine_rate"] != quarantine / counts["input"]
+            or quality["quarantine_reason_counts"] != reasons
+            or summary["quarantine_reason_counts"] != reasons):
+        raise ValueError("October D11~D31 첫 S4 공개본의 집계·품질 gate가 다릅니다")
     missing = summary["original_field_missing_counts"]
     flags = summary["quality_flag_counts"]
     if (type(missing) is not dict or set(missing) != set(silver._ORIGINAL_FIELDS)
             or any(type(v) is not int or not 0 <= v <= counts["input"] for v in missing.values())
-            or any(missing[k] != 0 for k in silver._REQUIRED_FIELDS)
+            or any(missing[k] > quarantine for k in silver._REQUIRED_FIELDS)
+            or (quarantine and not any(missing[k] == 1 for k in silver._REQUIRED_FIELDS))
             or type(flags) is not dict
             or any(type(k) is not str or type(v) is not int or not 0 <= v <= counts["silver"]
                    for k, v in flags.items())):
-        raise ValueError("D11 첫 S4 공개본의 원문 결측·품질 요약이 다릅니다")
+        raise ValueError("October D11~D31 첫 S4 공개본의 원문 결측·품질 요약이 다릅니다")
     field_missing = quality["field_missing"]
     if (type(field_missing) is not dict or set(field_missing) != set(missing)
             or any(type(field_missing[k]["count"]) is not int
                    or type(field_missing[k]["denominator"]) is not int
                    or field_missing[k]["count"] != missing[k]
                    or field_missing[k]["denominator"] != counts["input"] for k in missing)):
-        raise ValueError("D11 첫 S4 공개본의 결측 분모·집계가 다릅니다")
+        raise ValueError("October D11~D31 첫 S4 공개본의 결측 분모·집계가 다릅니다")
     # 이 생성 경로만 기대 행 수 키가 없다. 존재하는 값은 생략으로 취급하지 않는다.
     if "expected_input_count" in inner and (
             type(inner["expected_input_count"]) is not int
             or inner["expected_input_count"] != counts["input"]):
-        raise ValueError("D11 첫 S4 공개본의 명시 기대 행 수가 다릅니다")
+        raise ValueError("October D11~D31 첫 S4 공개본의 명시 기대 행 수가 다릅니다")
     return True
 
 
@@ -501,7 +505,7 @@ def _reuse_silver(root, settings, reader_id, day, prior, path, digest, receipt):
             raise ValueError("원 silver 게시·출처·품질·동등성 증거가 다릅니다")
         if (any(type(counts[key]) is not int or counts[key] < 0
                 for key in ("input", "silver", "quarantine", "retransmission"))
-                or counts["silver"] <= 0 or counts["quarantine"] != 0
+                or counts["silver"] <= 0 or (not first_s4 and counts["quarantine"] != 0)
                 or counts["input"] != counts["silver"] + counts["quarantine"] + counts["retransmission"]):
             raise ValueError("재사용 집계가 다르거나 0행 격리 범위를 벗어났습니다")
         # 첫 S4 공개본에서만 누락된 기대값을 이미 검증한 입력 집계로 확인한다.
@@ -630,8 +634,10 @@ def _prepared_path(path, suffixes):
     return path
 
 
-def _prepared_arguments(path, digest, reuse_path, reuse_digest, prior):
+def _prepared_arguments(path, digest, reuse_path, reuse_digest, prior, prepared_silver_catalog=False):
     """완료 S4 후보 모드와 기존 정제·재사용 모드를 쓰기 전에 구분한다."""
+    if type(prepared_silver_catalog) is not bool or (prepared_silver_catalog and path is None and digest is None):
+        raise _Hold("prepared_silver_input", ValueError("catalog에는 명시 bool과 완료 후보 참조가 필요합니다"))
     if path is None and digest is None:
         return False
     try:
@@ -644,7 +650,7 @@ def _prepared_arguments(path, digest, reuse_path, reuse_digest, prior):
     return True
 
 
-def _completed_reference(path, digest, day, run_id):
+def _completed_reference(path, digest, day, run_id, prepared_silver_catalog=False):
     """부모가 고정한 공개 완료 행과 기존 Python 비교 증거를 대조한다."""
     def pinned(file, pin, suffixes):
         _prepared_path(file, suffixes)
@@ -655,13 +661,28 @@ def _completed_reference(path, digest, day, run_id):
             raise ValueError("공개 완료 증거 SHA256 불일치")
         return raw
 
+    if type(prepared_silver_catalog) is not bool:
+        raise ValueError("catalog 선택은 명시 bool이어야 합니다")
     reference = json.loads(pinned(path, digest, {".json"}))
     row = reference["candidate"]
+    if prepared_silver_catalog:
+        # 원 D11 descriptor와 원 행은 기존 정확 대상 계약으로 먼저 검증한다.
+        if reference["day"] != "2019-10-11" or not date(2019, 10, 12) <= day <= _RANGE_END:
+            raise ValueError("D11 catalog의 D12~31 요청만 허용합니다")
+        _completed_reference(path, digest, date(2019, 10, 11), run_id)
+        days = reference["s4_days"]
+        selected = [json.loads(line) for line in
+                    pinned(Path(days["path"]), days["sha256"], {".jsonl"}).splitlines()]
+        selected = [item for item in selected if item.get("day") == day.isoformat()]
+        if len(selected) != 1:
+            raise ValueError("catalog 요청 날짜의 완료 행은 정확히 하나여야 합니다")
+        row = selected[0]
     source_run = row["run_id"]
     counts = row["quality_counts"]
     if (not date(2019, 10, 11) <= day <= _RANGE_END
             or reference["kind"] != "completed_s4_silver_candidates"
-            or reference["day"] != day.isoformat() or row["day"] != day.isoformat()
+            or (not prepared_silver_catalog and reference["day"] != day.isoformat())
+            or row["day"] != day.isoformat()
             or reference["source_file_id"] != SOURCE_FILE_ID or reference["bronze_run"] != BRONZE_RUN
             or not isinstance(source_run, str) or _RUN_ID.fullmatch(source_run) is None
             or source_run == run_id or row["reused"] is not False
@@ -726,11 +747,15 @@ def _completed_open(candidate):
 
 
 @contextmanager
-def _completed_silver(root, settings, reader_id, day, path, digest, receipt):
+def _completed_silver(root, settings, reader_id, day, path, digest, receipt, prepared_silver_catalog=False):
     """완료 S4 원본을 보존하고 새 버전을 검증 게시한 뒤 기존 DW에 연결한다."""
     try:
-        _prepared_arguments(path, digest, None, None, None)
-        row, counts = _completed_reference(path, digest, day, reader_id)
+        catalog_options = {"prepared_silver_catalog": True} if prepared_silver_catalog else {}
+        # False의 기존 호출 형태를 유지하면서 bool 형식은 먼저 검사한다.
+        if type(prepared_silver_catalog) is not bool:
+            raise ValueError("catalog 선택은 명시 bool이어야 합니다")
+        _prepared_arguments(path, digest, None, None, None, **catalog_options)
+        row, counts = _completed_reference(path, digest, day, reader_id, **catalog_options)
         source_run = row["run_id"]
         partition = f"event_date={day.isoformat()}"
         names = sorted(("silver_events", "quarantine_silver"))
@@ -933,6 +958,7 @@ def run_day(
     reuse_silver_receipt_sha256: str | None = None,
     prepared_silver_reference: Path | None = None,
     prepared_silver_reference_sha256: str | None = None,
+    prepared_silver_catalog: bool = False,
     settings_provider: Callable[[], Mapping[str, str]] | None = None,
 ) -> dict:
     """호출자가 지정한 날짜와 run ID를 한 번 처리해 JSON 영수증을 반환한다."""
@@ -960,7 +986,9 @@ def run_day(
             receipt["input_error"] = "range_end_date_outside_stage3"
             raise ValueError("승인된 Stage 3 적재 종료일은 2019-10-31입니다")
         completed = _prepared_arguments(prepared_silver_reference, prepared_silver_reference_sha256,
-                                        reuse_silver_receipt, reuse_silver_receipt_sha256, equivalence_prior_run)
+                                        reuse_silver_receipt, reuse_silver_receipt_sha256, equivalence_prior_run,
+                                        **({"prepared_silver_catalog": prepared_silver_catalog}
+                                           if prepared_silver_catalog is not False else {}))
         reuse = _reuse_arguments(reuse_silver_receipt, reuse_silver_receipt_sha256,
                                  equivalence_prior_run, run_id)
         root = _validate_lake_root(lake_root)
@@ -984,6 +1012,7 @@ def run_day(
                     with _step(receipt, "completed_s4_candidates"), _completed_silver(
                         root, settings, run_id, processed_date, prepared_silver_reference,
                         prepared_silver_reference_sha256, receipt,
+                        **({"prepared_silver_catalog": True} if prepared_silver_catalog else {}),
                     ) as prepared:
                         with closing(connect(**settings, options=_PG_OPTIONS)) as connection:
                             _publish_day(connection, settings, output, prepared, processed_date,
@@ -1040,6 +1069,7 @@ def main(argv=None):
     parser.add_argument("--reuse-silver-receipt-sha256")
     parser.add_argument("--prepared-silver-reference", type=Path)
     parser.add_argument("--prepared-silver-reference-sha256")
+    parser.add_argument("--prepared-silver-catalog", action="store_true")
     parser.add_argument("--processed-date", type=date.fromisoformat, required=True)
     parser.add_argument(
         "--range-end-date", type=date.fromisoformat, required=True,

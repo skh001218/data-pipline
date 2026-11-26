@@ -70,8 +70,11 @@ def _reuse_silver_options(receipt, digest, prior):
         raise AirflowFailException("reuse 영수증 경로의 symlink 여부를 확인할 수 없습니다; HOLD") from None
     return {"reuse_silver_receipt": path, "reuse_silver_receipt_sha256": digest}
 
-def _prepared_silver_options(reference, digest, reuse_receipt=None, reuse_digest=None, prior=None):
+def _prepared_silver_options(reference, digest, reuse_receipt=None, reuse_digest=None, prior=None,
+                             prepared_silver_catalog=False):
     """완료 후보 참조의 공개 경로·pin·배타 모드를 worker 실행 전에 확인한다."""
+    if type(prepared_silver_catalog) is not bool or (prepared_silver_catalog and reference is None and digest is None):
+        raise AirflowFailException("catalog에는 명시 bool과 완료 후보 참조가 필요합니다; HOLD")
     if reference is None and digest is None:
         return {}
     if (not isinstance(reference, (str, Path)) or not str(reference)
@@ -87,18 +90,22 @@ def _prepared_silver_options(reference, digest, reuse_receipt=None, reuse_digest
             raise AirflowFailException("완료 후보 참조에 symlink가 있습니다; HOLD")
     except OSError:
         raise AirflowFailException("완료 후보 참조 경로를 확인할 수 없습니다; HOLD") from None
-    return {"prepared_silver_reference": path, "prepared_silver_reference_sha256": digest}
+    options = {"prepared_silver_reference": path, "prepared_silver_reference_sha256": digest}
+    if prepared_silver_catalog:
+        options["prepared_silver_catalog"] = True
+    return options
 
 
 def _call_runner(
     *, lake_root, output_dir, run_id, processed_date, range_end_date, equivalence_prior_run=None,
     reuse_silver_receipt: Path | None = None, reuse_silver_receipt_sha256: str | None = None,
     prepared_silver_reference: Path | None = None, prepared_silver_reference_sha256: str | None = None,
+    prepared_silver_catalog: bool = False,
 ):
     """dbt는 기존 프로젝트 Python에서 실행해 Airflow 의존성과 섞지 않는다."""
     prepared_options = _prepared_silver_options(
         prepared_silver_reference, prepared_silver_reference_sha256,
-        reuse_silver_receipt, reuse_silver_receipt_sha256, equivalence_prior_run)
+        reuse_silver_receipt, reuse_silver_receipt_sha256, equivalence_prior_run, prepared_silver_catalog)
     reuse_options = _reuse_silver_options(
         reuse_silver_receipt, reuse_silver_receipt_sha256, equivalence_prior_run)
     # 검증된 controller 환경만 받으며 conf/태스크 인자로 런타임을 교체하지 않는다.
@@ -124,6 +131,8 @@ def _call_runner(
     if prepared_options:
         argv.extend(["--prepared-silver-reference", str(prepared_options["prepared_silver_reference"]),
                      "--prepared-silver-reference-sha256", prepared_options["prepared_silver_reference_sha256"]])
+    if prepared_options.get("prepared_silver_catalog", False):
+        argv.append("--prepared-silver-catalog")
     environment = os.environ.copy()
     environment["PYTHONPATH"] = str(root / "src")
     environment["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -215,12 +224,13 @@ def _run_daily_batch(*, dag_run, data_interval_start=None, data_interval_end=Non
         raise AirflowFailException("range_end_date는 2019-10-31이어야 합니다.")
 
     worker_options = {}
-    if "prepared_silver_reference" in conf or "prepared_silver_reference_sha256" in conf:
+    if any(key in conf for key in ("prepared_silver_reference", "prepared_silver_reference_sha256", "prepared_silver_catalog")):
         worker_options.update(_prepared_silver_options(
             _required_text(conf, "prepared_silver_reference"),
             _required_text(conf, "prepared_silver_reference_sha256"),
             conf.get("reuse_silver_receipt"), conf.get("reuse_silver_receipt_sha256"),
             conf.get("equivalence_prior_run"),
+            conf.get("prepared_silver_catalog", False),
         ))
     if conf.get("equivalence_prior_run") is not None:
         worker_options["equivalence_prior_run"] = _required_text(conf, "equivalence_prior_run")
