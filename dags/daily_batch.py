@@ -48,10 +48,35 @@ def _range_end_date(value: str) -> date:
     raise AirflowFailException("dag_run.conf의 range_end_date는 YYYY-MM-DD 형식이어야 합니다.")
 
 
+
+def _reuse_silver_options(receipt, digest, prior):
+    """공개 영수증의 참조 형식만 검사하고 내용 검증은 worker에 맡긴다."""
+    if receipt is None and digest is None:
+        return {}
+    if (not isinstance(receipt, (str, Path)) or not str(receipt)
+            or not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None
+            or not isinstance(prior, str) or not prior.strip()):
+        raise AirflowFailException("reuse 영수증·소문자 SHA256 쌍과 명시 prior가 필요합니다; HOLD")
+    path = Path(receipt)
+    if (not path.is_absolute() or ".." in path.parts or str(path) != str(receipt)
+            or ".env" in str(path).lower()
+            or path.name != "receipt.json" or path.parent.name != prior):
+        raise AirflowFailException("reuse 영수증 절대경로 또는 prior 결속이 올바르지 않습니다; HOLD")
+    # 내용을 읽거나 링크를 해석하지 않고 각 경로 구성요소의 링크 여부만 확인한다.
+    try:
+        if any(part.is_symlink() for part in (path, *path.parents)):
+            raise AirflowFailException("reuse 영수증 경로에 symlink가 있습니다; HOLD")
+    except OSError:
+        raise AirflowFailException("reuse 영수증 경로의 symlink 여부를 확인할 수 없습니다; HOLD") from None
+    return {"reuse_silver_receipt": path, "reuse_silver_receipt_sha256": digest}
+
 def _call_runner(
     *, lake_root, output_dir, run_id, processed_date, range_end_date, equivalence_prior_run=None,
+    reuse_silver_receipt: Path | None = None, reuse_silver_receipt_sha256: str | None = None,
 ):
     """dbt는 기존 프로젝트 Python에서 실행해 Airflow 의존성과 섞지 않는다."""
+    reuse_options = _reuse_silver_options(
+        reuse_silver_receipt, reuse_silver_receipt_sha256, equivalence_prior_run)
     # 검증된 controller 환경만 받으며 conf/태스크 인자로 런타임을 교체하지 않는다.
     worker_value = os.environ.get("ELP_STAGE3_WORKER_PYTHON")
     source_value = os.environ.get("ELP_STAGE3_WORKER_SOURCE_ROOT")
@@ -69,6 +94,9 @@ def _call_runner(
             "--processed-date", processed_date.isoformat(), "--range-end-date", range_end_date.isoformat()]
     if equivalence_prior_run is not None:
         argv.extend(["--equivalence-prior-run", equivalence_prior_run])
+    if reuse_options:
+        argv.extend(["--reuse-silver-receipt", str(reuse_options["reuse_silver_receipt"]),
+                     "--reuse-silver-receipt-sha256", reuse_options["reuse_silver_receipt_sha256"]])
     environment = os.environ.copy()
     environment["PYTHONPATH"] = str(root / "src")
     environment["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -162,6 +190,12 @@ def _run_daily_batch(*, dag_run, data_interval_start=None, data_interval_end=Non
     worker_options = {}
     if conf.get("equivalence_prior_run") is not None:
         worker_options["equivalence_prior_run"] = _required_text(conf, "equivalence_prior_run")
+    if "reuse_silver_receipt" in conf or "reuse_silver_receipt_sha256" in conf:
+        worker_options.update(_reuse_silver_options(
+            _required_text(conf, "reuse_silver_receipt"),
+            _required_text(conf, "reuse_silver_receipt_sha256"),
+            worker_options.get("equivalence_prior_run"),
+        ))
 
     # DAG import에 데이터 처리 라이브러리나 접속 설정을 로드하지 않는다.
     receipt = _call_runner(
