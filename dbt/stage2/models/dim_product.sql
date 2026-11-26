@@ -1,7 +1,7 @@
 {{ config(materialized='stage2_fixture_table') }}
 
 -- 결측을 파생한 후 브랜드와 카테고리의 최신 관측을 각각 고른다.
-with observations as (
+with observations as not materialized (
     select
         {{ stage2_nullable('s.product_id') }} as product_id,
         {{ stage2_nullable('s.brand') }} as brand,
