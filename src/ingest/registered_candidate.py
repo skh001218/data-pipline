@@ -198,6 +198,7 @@ def _prepare_scope_tables(cursor, scope, source_schema, source_table, layout):
     _build_relations(
         cursor, names, scope.processed_date, nullable, status,
         registered_publish_context_execution=True,
+        registered_context_sessions_execution=True,
     )
 
 
