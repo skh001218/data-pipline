@@ -1,0 +1,24 @@
+display_information:
+  name: Local Mart
+  description: 허용 채널에서 로컬 마트의 일별 지표를 조회합니다.
+features:
+  bot_user:
+    display_name: Local Mart
+    always_online: false
+  slash_commands:
+    - command: /mart
+      description: 로컬 마트 메뉴 또는 정확한 지표 명령
+      usage_hint: "[source metric dimension=value grain=day from=YYYY-MM-DD to=YYYY-MM-DD]"
+      should_escape: false
+oauth_config:
+  scopes:
+    bot:
+      - commands
+      - chat:write
+      - files:write
+settings:
+  interactivity:
+    is_enabled: true
+  socket_mode_enabled: true
+  org_deploy_enabled: false
+  token_rotation_enabled: false
