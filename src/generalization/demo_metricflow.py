@@ -4,12 +4,8 @@ No launcher, credentials, DB connector, dbt execution, SQL replacement or retry.
 The parent must independently verify snapshot provenance at G3_HEAD. Hashes
 below enforce local identity, not upstream provenance.
 
-Remaining upstream dependency: generate_metricflow_project declares semantic
-views named <source>_<mart>. Its compiler resolves those views, not the newly
-built marts. Such SQL is refused before opening read_connection. The caller
-needs an upstream-supported semantic binding to the exact existing marts,
-preserving source/data_origin/session filters, without creating more DB objects.
-Neither granting DDL nor accepting those view names is an admissible workaround.
+The parse-only semantic project binds to the existing physical marts. It
+never creates aliases in PostgreSQL or rewrites the resulting compiler SQL.
 """
 from contextlib import AbstractContextManager
 from copy import deepcopy
@@ -139,7 +135,7 @@ def verify(packet):
     from sqlglot.optimizer.scope import Scope, traverse_scope
     if set(packet) != {'sql', 'query', 'allowlist'} or len(packet['allowlist']) != 1:
         refuse()
-    schema, table = packet['allowlist'][0]
+    database, schema, table = packet['allowlist'][0]
     statements = sqlglot.parse(packet['sql'], read='postgres')
     if len(statements) != 1 or not isinstance(statements[0], exp.Select):
         refuse()
@@ -151,8 +147,10 @@ def verify(packet):
         refuse()
     functions = {'MAX', 'MIN', 'SUM', 'COUNT', 'AVG', 'CAST', 'COALESCE',
                  'DATE_TRUNC', 'TIMESTAMP_TRUNC'}
-    if any(isinstance(node, exp.Func) and (isinstance(node, exp.Anonymous)
-           or node.sql_name() not in functions) for node in tree.walk()):
+    # sqlglot models the compiler's boolean conjunction as Func, but it is not a callable.
+    if any(isinstance(node, exp.Func) and type(node) is not exp.And
+           and (isinstance(node, exp.Anonymous) or node.sql_name() not in functions)
+           for node in tree.walk()):
         refuse('function')
     physical = []
     for scope in traverse_scope(tree):
@@ -161,8 +159,8 @@ def verify(packet):
                 continue  # Resolved CTE/subquery, not an unqualified DB relation.
             if not isinstance(source, exp.Table) or not isinstance(node, exp.Table):
                 refuse()
-            # Three-part cross-database names are outside the two-part allowlist.
-            if source.catalog or source.db != schema or source.name != table:
+            # A two-part name resolves in the same DB verified by the read context.
+            if source.catalog not in ('', database) or source.db != schema or source.name != table:
                 refuse('binding')
             physical.append((source.db, source.name))
     if not physical or set(physical) != {(schema, table)}:
@@ -233,7 +231,7 @@ def _ast_exchange(packet):
         _hold('AST verification failed')
 
 
-def _check_compiled(compiled, query, *, schema, table):
+def _check_compiled(compiled, query, *, database, schema, table):
     """Check evidence locally and the unchanged AST in G3's sqlglot runtime.
 
     The storage runtime needs no sqlglot. The child receives only the compiler
@@ -254,7 +252,7 @@ def _check_compiled(compiled, query, *, schema, table):
                 or type(compiled['sql']) is not str):
             _hold('compile evidence invalid')
         packet = json.dumps({'sql': compiled['sql'], 'query': query,
-                             'allowlist': [[schema, table]]}, allow_nan=False).encode('utf-8')
+                             'allowlist': [[database, schema, table]]}, allow_nan=False).encode('utf-8')
         if len(packet) > AST_MAX_INPUT:
             _hold('AST input limit exceeded')
         response = json.loads(_ast_exchange(packet))
@@ -262,7 +260,7 @@ def _check_compiled(compiled, query, *, schema, table):
             _hold('AST verification failed')
         verdict = response['verdict']
         if verdict == 'binding':
-            _hold('compile target blocked: upstream semantic view binding requires exact mart targets')
+            _hold('compile target blocked: exact demo mart binding required')
         if verdict == 'function':
             _hold('compile function refused')
         if verdict == 'target':
@@ -335,7 +333,43 @@ class _PublicService:
             _hold()
 
 
-def query_factory(*, source_id, relations, read_connection, read_only_role, output):
+def _bind_semantic_project(project, catalog, specs, source_id):
+    """Alias parse-only nodes to physical marts and move view predicates into MF."""
+    import yaml
+
+    model_path = project / 'models/semantic.yml'
+    document = yaml.safe_load(model_path.read_text(encoding='utf-8'))
+    prefix = source_id + '_'
+    models = {model['name']: model for model in document['semantic_models']}
+    source_metrics = catalog['sources'][source_id]['metrics']
+    filters = {}
+    for metric in source_metrics:
+        table, day, *_ = specs[source_id][1][metric]
+        name = prefix + table
+        if name in filters:
+            continue
+        secondary = ('session_scope', 'final') if source_id == 'rees46' else ('source_id', source_id)
+        restrictions = (('data_origin', 'real'), secondary)
+        filters[name] = ' AND '.join(
+            "{{ Dimension('" + name + '__' + field + "') }} = '" + value + "'"
+            for field, value in restrictions)
+        model = models[name]
+        model['dimensions'][0]['expr'] = day
+        model['entities'][0]['expr'] = model['entities'][0]['expr'].replace('event_date', day)
+        model['dimensions'].extend(dict(name=field, type='categorical') for field, _ in restrictions)
+        # Never build these alias nodes: that could replace the physical mart.
+        # dbt parse uses execute=False; any attempt to compile/run this model fails.
+        (project / 'models' / (name + '.sql')).write_text(
+            "{{ config(materialized='view', alias='" + table + "') }}\n"
+            "{% if execute %}{{ exceptions.raise_compiler_error('G13 parse-only model') }}{% endif %}\n"
+            'select 1\n', encoding='utf-8')
+    for metric in document['metrics']:
+        table = specs[source_id][1][metric['name'].removeprefix(prefix)][0]
+        metric['filter'] = filters[prefix + table]
+    model_path.write_text(yaml.safe_dump(document, allow_unicode=True, sort_keys=False), encoding='utf-8')
+
+
+def query_factory(*, source_id, database, relations, read_connection, read_only_role, output):
     """Return a scoped real G3 service. No connection is opened at construction.
 
     relations is OpenMarts' exact {table: '"t2_<uuid>_mart"."table"'} map.
@@ -344,7 +378,8 @@ def query_factory(*, source_id, relations, read_connection, read_only_role, outp
     parent's privileged dbt profile. Actual execution uses only read_connection.
     """
     try:
-        if source_id not in _SOURCES or not callable(read_connection):
+        if (source_id not in _SOURCES or not callable(read_connection)
+                or not isinstance(database, str) or re.fullmatch('[a-z_][a-z0-9_]{0,62}', database) is None):
             _hold('invalid binding')
         if (not isinstance(read_only_role, str)
                 or re.fullmatch('[a-z_][a-z0-9_]{0,62}', read_only_role) is None
@@ -378,21 +413,22 @@ def query_factory(*, source_id, relations, read_connection, read_only_role, outp
         work = output / 'g3-metricflow'
         work.mkdir(mode=0o700, exist_ok=False)
         project, profiles = work / 'semantic', work / 'profiles'
-        mf.generate_metricflow_project(catalog, project)
+        mf.generate_metricflow_project(catalog, project, database=database)
+        _bind_semantic_project(project, catalog, cat.SPECS, source_id)
         profiles.mkdir(mode=0o700)
         # Only offline parse consumes this profile; it must never be connected.
         (profiles / 'profiles.yml').write_text(
             'g3_metrics:\n  target: offline\n  outputs:\n    offline:\n'
             '      type: postgres\n      host: 127.0.0.1\n      port: 1\n'
             '      user: ' + read_only_role + '\n      password: offline-unused\n'
-            '      dbname: elp\n      schema: ' + schema + '\n      threads: 1\n',
+            '      dbname: ' + database + '\n      schema: ' + schema + '\n      threads: 1\n',
             encoding='utf-8')
 
         def compiler(bound_catalog, query, **options):
             try:
                 compiled = mf.compile_metricflow_query(bound_catalog, query, **options)
                 table = cat.SPECS[source_id][1][query['metric']][0]
-                return _check_compiled(compiled, query, schema=schema, table=table)
+                return _check_compiled(compiled, query, database=database, schema=schema, table=table)
             except DemoMetricFlowHold:
                 raise
             except Exception:

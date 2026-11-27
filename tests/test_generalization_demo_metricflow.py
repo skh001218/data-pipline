@@ -17,6 +17,7 @@ from generalization import demo_metricflow as binding
 
 SCHEMA = 't2_' + 'a' * 32 + '_mart'
 ROLE = 'demo_reader'
+pinned_loader = binding._load_g3
 
 
 def relations(sid='nasa_http', schema=SCHEMA):
@@ -106,7 +107,7 @@ def harness(tmp_path, monkeypatch):
             conn.closed = True
 
     def factory(sid='nasa_http', **overrides):
-        args = dict(source_id=sid, relations=relations(sid), read_connection=read_connection,
+        args = dict(source_id=sid, database='elp', relations=relations(sid), read_connection=read_connection,
                     read_only_role=ROLE, output=tmp_path)
         args.update(overrides)
         return binding.query_factory(**args)
@@ -189,7 +190,7 @@ def test_no_missing_or_operator_role(harness, role):
     f'SELECT event_date, ratio FROM "{SCHEMA}"."nasa_http_action_ratio"',
     'SELECT event_date, ratio FROM published.action_ratio',
     'SELECT event_date, ratio FROM action_ratio',
-    f'SELECT event_date, ratio FROM elp."{SCHEMA}".action_ratio',
+    f'SELECT event_date, ratio FROM other_db."{SCHEMA}".action_ratio',
     f'SELECT event_date, ratio FROM "{SCHEMA}".daily_activity',
     f'SELECT event_date, ratio FROM "{SCHEMA}".action_ratio; SELECT 1',
     f'SELECT event_date, ratio INTO stolen FROM "{SCHEMA}".action_ratio',
@@ -211,7 +212,7 @@ def test_bad_compile_never_opens_connection_or_falls_back(harness, statement):
 def test_resolved_cte_uses_only_exact_target():
     sql = f'WITH safe AS (SELECT event_date, ratio FROM "{SCHEMA}".action_ratio) SELECT * FROM safe'
     evidence = compiled(query(), sql)
-    assert binding._check_compiled(evidence, query(), schema=SCHEMA, table='action_ratio') is evidence
+    assert binding._check_compiled(evidence, query(), database='elp', schema=SCHEMA, table='action_ratio') is evidence
 
 
 @pytest.mark.parametrize('change', [{'compiler': 'direct_query'}, {'network_attempts': 1},
@@ -271,12 +272,12 @@ def test_no_old_launcher_or_local_copied_query_modules():
     assert binding.G3_HEAD == '7ce5c86203e5ff77a4a46768a0ec69e890716680'
 
 
-def test_existing_builder_declares_unbuilt_views_and_they_are_refused(harness):
+def test_parse_only_alias_model_and_unbound_views_are_refused(harness):
     service = harness.factory()
     model = harness.output / 'g3-metricflow/semantic/models/nasa_http_action_ratio.sql'
-    assert "config(materialized='view')" in model.read_text()
+    assert "alias='action_ratio'" in model.read_text() and "raise_compiler_error" in model.read_text()
     harness.response.statement = f'SELECT event_date, ratio FROM "{SCHEMA}".nasa_http_action_ratio'
-    with pytest.raises(binding.DemoMetricFlowHold, match='upstream semantic view binding'):
+    with pytest.raises(binding.DemoMetricFlowHold, match='exact demo mart binding'):
         service.run(query())
     assert harness.lifecycle == []  # No view DDL, connection or direct-SQL substitute.
 
@@ -305,7 +306,7 @@ def test_ast_check_uses_real_g3_child_without_parent_sqlglot(monkeypatch):
     monkeypatch.setattr(binding.subprocess, 'Popen', tracked_popen)
     present_before = 'sqlglot' in sys.modules
     evidence = compiled(query())
-    assert binding._check_compiled(evidence, query(), schema=SCHEMA, table='action_ratio') is evidence
+    assert binding._check_compiled(evidence, query(), database='elp', schema=SCHEMA, table='action_ratio') is evidence
     assert ('sqlglot' in sys.modules) is present_before
     assert len(launches) == 1 and launches[0].returncode == 0
     assert all(stream.closed for stream in
@@ -323,9 +324,9 @@ def test_ast_packet_projects_only_sql_normalized_query_and_allowlist(monkeypatch
     monkeypatch.setattr(binding, '_ast_exchange', exchange)
     evidence = dict(compiled(query()), diagnostics_dir='private-path-sentinel',
                     unrelated_metadata={'password': 'unused-test-sentinel'})
-    binding._check_compiled(evidence, query(), schema=SCHEMA, table='action_ratio')
+    binding._check_compiled(evidence, query(), database='elp', schema=SCHEMA, table='action_ratio')
     assert packets == [{'sql': evidence['sql'], 'query': query(),
-                        'allowlist': [[SCHEMA, 'action_ratio']]}]
+                        'allowlist': [['elp', SCHEMA, 'action_ratio']]}]
     assert 'sentinel' not in json.dumps(packets)
 
 
@@ -385,7 +386,7 @@ def test_ast_input_bound_prevents_child_launch(monkeypatch):
     monkeypatch.setattr(binding, '_ast_exchange', forbidden_exchange)
     evidence = compiled(query(), 'SELECT ' + 'x' * binding.AST_MAX_INPUT)
     with pytest.raises(binding.DemoMetricFlowHold, match='input limit'):
-        binding._check_compiled(evidence, query(), schema=SCHEMA, table='action_ratio')
+        binding._check_compiled(evidence, query(), database='elp', schema=SCHEMA, table='action_ratio')
 
 
 def test_missing_g3_runtime_has_no_in_process_fallback(harness, monkeypatch):
@@ -399,3 +400,40 @@ def test_missing_g3_runtime_has_no_in_process_fallback(harness, monkeypatch):
         service.run(query())
     assert 'sentinel' not in str(error.value)
     assert harness.lifecycle == [] and len(harness.calls) == 1
+
+
+def test_compiler_owned_alias_is_accepted_but_only_in_current_database(harness):
+    # The real compiler emits a three-part PostgreSQL reference.
+    service = harness.factory()
+    harness.response.statement = f'SELECT event_date, ratio FROM "elp"."{SCHEMA}"."action_ratio"'
+    assert service.run(query())['rows']
+
+
+@pytest.mark.parametrize('sid,metric,table,day,scope', [
+    ('rees46', 'active_users', 'mart_daily_kpi', 'session_start_date', 'final'),
+    ('nasa_http', 'action_ratio', 'action_ratio', 'event_date', '404'),
+    ('online_retail_ii', 'net_amount', 'daily_revenue', 'event_date', 'online_retail_ii'),
+])
+def test_actual_offline_compiler_through_product_service(harness, monkeypatch, sid, metric, table, day, scope):
+    # Run pinned dbt parse + MetricFlow explain + the production AST gate, not a fake compile.
+    adapter = harness.modules['metricflow_adapter']
+    pinned_compile = pinned_loader()['metricflow_adapter'].compile_metricflow_query
+    seen = []
+
+    def capture(*args, **kwargs):
+        evidence = pinned_compile(*args, **kwargs)
+        seen.append(evidence)
+        return evidence
+
+    monkeypatch.setattr(adapter, 'compile_metricflow_query', capture)
+    selected = query(sid, metric)
+    harness.conn.rows = [(date.fromisoformat(selected['from']), Decimal('7'))]
+    service = harness.factory(sid, database='demo_isolated')
+    assert service.run(selected)['rows'][0]['event_date'] == selected['from']
+    evidence, = seen
+    assert evidence['network_attempts'] == 0 and evidence['compile_only'] is True
+    sql = evidence['sql']
+    assert sql in harness.conn.statements and f'"demo_isolated"."{SCHEMA}"."{table}"' in sql
+    assert f"DATE_TRUNC('day', {day})" in sql
+    assert all(repr(item) in sql for item in ('real', scope, selected['from'], selected['to']))
+    assert harness.lifecycle == ['enter-role-bound-read-transaction', 'rollback', 'close']

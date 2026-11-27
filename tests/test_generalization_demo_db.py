@@ -86,13 +86,25 @@ class Cursor:
         elif q == 'SELECT current_user':
             self.rows = [('owner',)]
         elif 'FROM pg_catalog.pg_roles' in q:
-            self.rows = [('reader', self.conn.server.get('superuser', False), False, False, False)]
+            self.rows = [('reader', self.conn.server.get('superuser', False), False, False, False, False)]
         elif q.startswith('SET LOCAL ROLE'):
             self.conn.role = 'reader'
         elif "current_setting('transaction_read_only')" in q:
-            self.rows = [(self.conn.role, 'on')]
-        elif q.startswith('SELECT has_table_privilege'):
-            self.rows = [self.conn.server.get('privileges', (True, False, False))]
+            self.rows = [(self.conn.role, 'on', self.conn.server.get('database', 'elp'),
+                          self.conn.server.get('database_oid', 42))]
+        elif q.startswith('SELECT datname, oid FROM pg_catalog.pg_database'):
+            self.rows = [(self.conn.server.get('database', 'elp'), self.conn.server.get('database_oid', 42))]
+        elif q.startswith('SELECT pg_has_role'):
+            self.rows = [(self.conn.server.get('broad', False),)]
+        elif q.startswith('SELECT n.oid, c.oid'):
+            schema, table = params
+            oid = self.conn.server['schemas'].get(schema)
+            for name, kind, relation_oid, _, persistence in self.conn.server.get('relations', {}).get(oid, []):
+                if name == table:
+                    self.rows = [(oid, relation_oid, kind, persistence, True, True,
+                                  *self.conn.server.get('privileges', (True, False, False)))]
+        elif q.startswith('SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_class'):
+            self.rows = [(self.conn.server.get('outside', False),)]
         elif q.startswith('CREATE SCHEMA'):
             name = q.split('"')[1]
             if name in self.conn.server['schemas']:
@@ -166,11 +178,12 @@ def harness(tmp_path, monkeypatch):
     monkeypatch.setattr(db.OpenMarts, '_staging', staticmethod(lambda *a: None))
     monkeypatch.setattr(db.OpenMarts, '_copy', staticmethod(lambda *a: None))
     monkeypatch.setattr(db.OpenMarts, '_export', lambda *a: None)
-    args = dict(settings={}, contracts={'nasa_http': CONTRACT}, baseline_dbt_dir=tmp_path,
+    args = dict(settings={'dbname': 'elp'}, contracts={'nasa_http': CONTRACT}, baseline_dbt_dir=tmp_path,
                 dbt_executable='/owned/dbt', query_factory=service_factory, read_only_role='reader',
                 metricflow_bound=True, connect=connect, capture_dbt=lambda *a: None, id_factory=lambda: TOKEN)
     adapter = db.OpenMarts(**args)
     def build(*args, on_built=None):
+        server.setdefault('relations', {})[102] = [('daily', 'r', 300, 'owner', 'p')]
         if on_built is not None:
             on_built()
         return [{'unique_id': 'test.exact', 'status': 'pass'}], ('test.exact',)
@@ -193,7 +206,7 @@ def test_context_exact_result_role_service_and_closure(harness):
         with pytest.raises(ValueError):
             marts.query_service.run({'source_id': 'rees46'})
         binding = h.services[0]
-        assert binding['read_only_role'] == 'reader'
+        assert binding['read_only_role'] == 'reader' and binding['database'] == 'elp'
         assert binding['relations'] == {'daily': '"' + CANDIDATE + '"."daily"'}
         with binding['read_connection']() as reader:
             assert reader.role == 'reader'
@@ -503,7 +516,8 @@ def test_cleanup_verifies_index_parent_and_only_locks_tables(harness, monkeypatc
             pass
         assert not h.server['schemas']
         locks = [q for c in h.connections for q, _ in c.trace if q.startswith('LOCK TABLE')]
-        assert len(locks) == 1 and '"events"' in locks[0]
+        assert any('"events"' in lock for lock in locks)
+        assert any('ACCESS SHARE' in lock and '"daily"' in lock for lock in locks)
         assert 'request_common_events' not in locks[0]
     assert all(c.closed for c in h.connections)
 
@@ -542,7 +556,7 @@ def test_creation_boundary_inventory_continuity(harness, monkeypatch, fault):
     def execute_with_replacement(cur, query, params=None, **kwargs):
         execute(cur, query, params, **kwargs)
         q = query if isinstance(query, str) else query.as_string()
-        if fault == 'after_lock' and q.startswith('LOCK TABLE') and CANDIDATE in q:
+        if fault == 'after_lock' and q.startswith('LOCK TABLE') and 'ACCESS SHARE' not in q and CANDIDATE in q:
             h.server['relations'][101][0] = ('events', 'r', 299, 'owner', 'p')
             h.server['index_parents'][0] = (201, 299)
     monkeypatch.setattr(Cursor, 'execute', execute_with_replacement)
@@ -567,3 +581,33 @@ def test_creation_boundary_inventory_continuity(harness, monkeypatch, fault):
             pass
         assert not h.server['schemas']
     assert all(c.closed for c in h.connections)
+
+
+@pytest.mark.parametrize('field,value,message', [
+    ('database', 'wrong', 'current database'), ('database_oid', 43, 'current database'),
+    ('outside', True, 'outside pinned'),
+    ('broad', True, 'broad read'), ('mart_oid', 399, 'pinned mart OIDs'),
+    ('schema_oid', 199, 'pinned mart OIDs'),
+])
+def test_query_open_rechecks_live_binding_before_yield(harness, field, value, message):
+    # Change only the server-double's observed identity after the bundle is built.
+    h = harness
+    with h.adapter(**h.call):
+        read = h.services[0]['read_connection']
+        if field == 'mart_oid':
+            h.server['relations'][102] = [('daily', 'r', value, 'owner', 'p')]
+        elif field == 'schema_oid':
+            h.server['schemas'][CANDIDATE] = value
+            h.server['relations'][value] = h.server['relations'][102]
+        else:
+            h.server[field] = value
+        try:
+            with pytest.raises(db.DemoDBHold, match=message):
+                with read():
+                    pytest.fail('invalid reader was yielded')
+            assert h.connections[-1].closed and ('ROLLBACK', None) in h.connections[-1].trace
+        finally:
+            # Restore the double for the independently verified cleanup path.
+            h.server['schemas'][CANDIDATE] = 102
+            h.server['relations'][102] = [('daily', 'r', 300, 'owner', 'p')]
+            h.server.pop(field, None)

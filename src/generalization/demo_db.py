@@ -52,7 +52,7 @@ class _Service:
 class OpenMarts:
     """Keyword-only callable for demo_sequence.run_local_demo(open_marts=...).
 
-    query_factory(*, source_id, relations, read_connection, read_only_role, output)
+    query_factory(*, source_id, database, relations, read_connection, read_only_role, output)
     must return
     the existing G3 QueryService using MetricFlow. read_connection() yields a
     bounded transaction after SET LOCAL ROLE; the factory must use this opener.
@@ -94,28 +94,52 @@ class OpenMarts:
                                      + (' -c default_transaction_read_only=on' if read else '')))
 
     @contextmanager
-    def _read(self, tag, *, role=False, relations=()):
+    def _read(self, tag, *, role=False, database=None, database_oid=None, mart_pins=()):
         conn = self._connection(tag, read=True)
         try:
             with conn.cursor() as cur:
                 cur.execute('SET TRANSACTION READ ONLY')
                 if role:
-                    cur.execute('SELECT rolname, rolsuper, rolbypassrls, rolcreaterole, rolcreatedb '
+                    cur.execute('SELECT rolname, rolsuper, rolbypassrls, rolcreaterole, rolcreatedb, rolreplication '
                                 'FROM pg_catalog.pg_roles WHERE rolname=%s AND rolname<>current_user',
                                 (self.role,))
-                    if cur.fetchone() != (self.role, False, False, False, False):
+                    if cur.fetchone() != (self.role, False, False, False, False, False):
                         _hold('read_only_role is not an eligible existing non-owner role')
                     cur.execute(sql.SQL('SET LOCAL ROLE {}').format(sql.Identifier(self.role)))
-                    cur.execute('SELECT current_user, current_setting(\'transaction_read_only\')')
-                    if cur.fetchone() != (self.role, 'on'):
-                        _hold('read_only_role activation unverified')
-                    for schema, table in relations:
-                        cur.execute("SELECT has_table_privilege(%s, 'SELECT'), "
-                                    "has_table_privilege(%s, 'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER'), "
-                                    "has_schema_privilege(%s, 'CREATE')",
-                                    (f'{schema}.{table}', f'{schema}.{table}', schema))
-                        if cur.fetchone() != (True, False, False):
-                            _hold('read_only_role lacks SELECT-only mart access')
+                    cur.execute("SELECT current_user, current_setting('transaction_read_only'), datname, oid "
+                                "FROM pg_catalog.pg_database WHERE datname=current_database()")
+                    identity = cur.fetchone()
+                    if (not identity or identity[:3] != (self.role, 'on', database)
+                            or (database_oid is not None and identity[3] != database_oid)):
+                        _hold('read_only_role or current database activation unverified')
+                    cur.execute('SET LOCAL search_path TO pg_catalog')
+                    # Do not inherit broad read access or consume unrelated user relations.
+                    cur.execute("SELECT pg_has_role(current_user, 'pg_read_all_data', 'USAGE') OR "
+                                "pg_has_role(current_user, 'pg_read_all_data', 'SET')")
+                    if cur.fetchone() != (False,):
+                        _hold('read_only_role has broad read membership')
+                    for schema, table, schema_oid, relation_oid in mart_pins:
+                        cur.execute(sql.SQL('LOCK TABLE ONLY {} IN ACCESS SHARE MODE').format(
+                            sql.Identifier(schema, table)))
+                        # Check OIDs while the tables are locked, before yielding a data cursor.
+                        cur.execute("SELECT n.oid, c.oid, c.relkind, c.relpersistence, "
+                                    "NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits WHERE inhparent=c.oid), "
+                                    "has_schema_privilege(n.oid, 'USAGE'), has_table_privilege(c.oid, 'SELECT'), "
+                                    "has_table_privilege(c.oid, 'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER'), "
+                                    "has_schema_privilege(n.oid, 'CREATE') "
+                                    "FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace "
+                                    "WHERE n.nspname=%s AND c.relname=%s", (schema, table))
+                        if cur.fetchone() != (schema_oid, relation_oid, 'r', 'p', True, True, True, False, False):
+                            _hold('read_only_role lacks SELECT-only access to pinned mart OIDs')
+                    cur.execute("SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_class c "
+                                "JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace "
+                                "WHERE n.nspname <> 'information_schema' AND left(n.nspname,3)<>'pg_' "
+                                "AND NOT (c.oid=ANY(%s::oid[])) AND has_schema_privilege(n.oid,'USAGE') "
+                                "AND CASE WHEN c.relkind='S' THEN has_sequence_privilege(c.oid,'SELECT,USAGE') "
+                                "WHEN c.relkind IN ('r','p','v','m','f') THEN has_any_column_privilege(c.oid,'SELECT') "
+                                "ELSE false END)", ([row[3] for row in mart_pins],))
+                    if cur.fetchone() != (False,):
+                        _hold('read_only_role can read outside pinned demo marts')
             yield conn
         finally:
             try:
@@ -148,6 +172,9 @@ class OpenMarts:
                 raise ValueError('G0 requires retained inputs only')
         else:
             self._staging(source_id, output, backend, staged)
+        database = self.settings.get('dbname')
+        if not isinstance(database, str) or re.fullmatch('[a-z_][a-z0-9_]{0,62}', database) is None:
+            _hold('explicit demo database required')
         token = self.new_id()
         if not isinstance(token, str) or not re.fullmatch('[0-9a-f]{32}', token):
             raise ValueError('new ID must be 32 lowercase hex digits')
@@ -164,11 +191,16 @@ class OpenMarts:
         conn = self._connection(tag + '_source')
         try:
             # Reject an ineligible role before any schema writes.
-            with self._read(tag + '_admission', role=True):
+            with self._read(tag + '_admission', role=True, database=database):
                 pass
             with _write_transaction(conn) as cur:
                 cur.execute('SELECT current_user')
                 owner, = cur.fetchone()
+                cur.execute('SELECT datname, oid FROM pg_catalog.pg_database WHERE datname=current_database()')
+                identity = cur.fetchone()
+                if not identity or identity[0] != database or type(identity[1]) is not int or identity[1] <= 0:
+                    _hold('source connection database identity unverified')
+                database_oid = identity[1]
                 for name in (source, candidate):
                     cur.execute(sql.SQL('CREATE SCHEMA {}').format(sql.Identifier(name)))
                     cur.execute(sql.SQL('COMMENT ON SCHEMA {} IS {}').format(
@@ -222,7 +254,12 @@ class OpenMarts:
             nodes, expected = self._dbt(work, project, source, candidate, tag, contract,
                                         on_built=on_built)
             relations = tuple((candidate, name) for name in generation['marts'])
-            with self._read(tag + '_role', role=True, relations=relations):
+            if not relations or any(owned[candidate][0].get(table, (None,))[0] != 'r' for _, table in relations):
+                _hold('built physical demo mart OIDs unavailable')
+            mart_pins = tuple((schema, table, created[schema], owned[schema][0][table][1])
+                             for schema, table in relations)
+            with self._read(tag + '_role', role=True, database=database,
+                            database_oid=database_oid, mart_pins=mart_pins):
                 pass
             if source_id == 'rees46':
                 if self.g0_compare(read_connection=lambda: self._read(tag + '_compare'),
@@ -236,7 +273,8 @@ class OpenMarts:
             def read_connection():
                 if not alive:
                     _hold('query context closed')
-                with self._read(tag + '_query', role=True, relations=relations) as reader:
+                with self._read(tag + '_query', role=True, database=database,
+                            database_oid=database_oid, mart_pins=mart_pins) as reader:
                     resources.append(reader)
                     yield reader
 
@@ -249,7 +287,7 @@ class OpenMarts:
                 resources.append(lock_conn)
                 return PartitionLock(lock_conn, DATASET, 'source_id=' + source_id, _owns_conn=True)
 
-            service = self.query_factory(source_id=source_id, relations=dict(relations_by_name(relations)),
+            service = self.query_factory(source_id=source_id, database=database, relations=dict(relations_by_name(relations)),
                                          read_connection=read_connection, read_only_role=self.role, output=work)
             if not isinstance(getattr(service, 'catalog', None), dict) or any(
                     not callable(getattr(service, name, None)) for name in ('validate', 'run')):
