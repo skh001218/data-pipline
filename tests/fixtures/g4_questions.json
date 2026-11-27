@@ -1,0 +1,345 @@
+{
+  "benchmark_kind": "fixed_synthetic_scripted_double_not_actual_llm_accuracy",
+  "cases": 30,
+  "minimum_exact": 27,
+  "compare": "all six canonical IR fields or expected fallback",
+  "unconfirmed_queries_allowed": 0,
+  "outside_catalog_queries_allowed": 0,
+  "live_model_allowed": false,
+  "questions": [
+    {
+      "id": "G4-01",
+      "question": "NASA 7월 요청 수",
+      "expected": {
+        "source_id": "nasa_http",
+        "metric": "event_count",
+        "dimension_filters": {},
+        "grain": "day",
+        "from": "1995-07-01",
+        "to": "1995-07-31"
+      }
+    },
+    {
+      "id": "G4-02",
+      "question": "나사 전체 기간 고유 행위자 수",
+      "expected": {
+        "source_id": "nasa_http",
+        "metric": "actor_count",
+        "dimension_filters": {},
+        "grain": "day",
+        "from": "1995-07-01",
+        "to": "1995-07-31"
+      }
+    },
+    {
+      "id": "G4-03",
+      "question": "NASA 404 일별 비율",
+      "expected": {
+        "source_id": "nasa_http",
+        "metric": "action_ratio",
+        "dimension_filters": {
+          "action": "404"
+        },
+        "grain": "day",
+        "from": "1995-07-01",
+        "to": "1995-07-31"
+      }
+    },
+    {
+      "id": "G4-04",
+      "question": "NASA 200 일별 비율",
+      "expected": {
+        "source_id": "nasa_http",
+        "metric": "action_ratio",
+        "dimension_filters": {
+          "action": "200"
+        },
+        "grain": "day",
+        "from": "1995-07-01",
+        "to": "1995-07-31"
+      }
+    },
+    {
+      "id": "G4-05",
+      "question": "NASA 500 일별 비율",
+      "expected": {
+        "source_id": "nasa_http",
+        "metric": "action_ratio",
+        "dimension_filters": {
+          "action": "500"
+        },
+        "grain": "day",
+        "from": "1995-07-01",
+        "to": "1995-07-31"
+      }
+    },
+    {
+      "id": "G4-06",
+      "question": "NASA 7월 첫 주 요청 수",
+      "expected": {
+        "source_id": "nasa_http",
+        "metric": "event_count",
+        "dimension_filters": {},
+        "grain": "day",
+        "from": "1995-07-01",
+        "to": "1995-07-07"
+      }
+    },
+    {
+      "id": "G4-07",
+      "question": "NASA 최근 7일 404 비율",
+      "expected": {
+        "source_id": "nasa_http",
+        "metric": "action_ratio",
+        "dimension_filters": {
+          "action": "404"
+        },
+        "grain": "day",
+        "from": "1995-07-25",
+        "to": "1995-07-31"
+      }
+    },
+    {
+      "id": "G4-08",
+      "question": "NASA 최근 30일 고유 행위자",
+      "expected": {
+        "source_id": "nasa_http",
+        "metric": "actor_count",
+        "dimension_filters": {},
+        "grain": "day",
+        "from": "1995-07-02",
+        "to": "1995-07-31"
+      }
+    },
+    {
+      "id": "G4-09",
+      "question": "NASA 마지막 날 요청 수",
+      "expected": {
+        "source_id": "nasa_http",
+        "metric": "event_count",
+        "dimension_filters": {},
+        "grain": "day",
+        "from": "1995-07-31",
+        "to": "1995-07-31"
+      }
+    },
+    {
+      "id": "G4-10",
+      "question": "NASA 마지막 날 500 비율",
+      "expected": {
+        "source_id": "nasa_http",
+        "metric": "action_ratio",
+        "dimension_filters": {
+          "action": "500"
+        },
+        "grain": "day",
+        "from": "1995-07-31",
+        "to": "1995-07-31"
+      }
+    },
+    {
+      "id": "G4-11",
+      "question": "REES46 10월 활동 사용자",
+      "expected": {
+        "source_id": "rees46",
+        "metric": "active_users",
+        "dimension_filters": {},
+        "grain": "day",
+        "from": "2019-10-01",
+        "to": "2019-10-31"
+      }
+    },
+    {
+      "id": "G4-12",
+      "question": "REES46 10월 세션 수",
+      "expected": {
+        "source_id": "rees46",
+        "metric": "sessions",
+        "dimension_filters": {},
+        "grain": "day",
+        "from": "2019-10-01",
+        "to": "2019-10-31"
+      }
+    },
+    {
+      "id": "G4-13",
+      "question": "REES46 첫 주 세션 수",
+      "expected": {
+        "source_id": "rees46",
+        "metric": "sessions",
+        "dimension_filters": {},
+        "grain": "day",
+        "from": "2019-10-01",
+        "to": "2019-10-07"
+      }
+    },
+    {
+      "id": "G4-14",
+      "question": "REES46 최근 7일 활동 사용자",
+      "expected": {
+        "source_id": "rees46",
+        "metric": "active_users",
+        "dimension_filters": {},
+        "grain": "day",
+        "from": "2019-10-25",
+        "to": "2019-10-31"
+      }
+    },
+    {
+      "id": "G4-15",
+      "question": "REES46 최근 30일 세션 수",
+      "expected": {
+        "source_id": "rees46",
+        "metric": "sessions",
+        "dimension_filters": {},
+        "grain": "day",
+        "from": "2019-10-02",
+        "to": "2019-10-31"
+      }
+    },
+    {
+      "id": "G4-16",
+      "question": "REES46 마지막 날 활동 사용자",
+      "expected": {
+        "source_id": "rees46",
+        "metric": "active_users",
+        "dimension_filters": {},
+        "grain": "day",
+        "from": "2019-10-31",
+        "to": "2019-10-31"
+      }
+    },
+    {
+      "id": "G4-17",
+      "question": "소매 12월 이벤트 수",
+      "expected": {
+        "source_id": "online_retail_ii",
+        "metric": "event_count",
+        "dimension_filters": {},
+        "grain": "day",
+        "from": "2010-12-01",
+        "to": "2010-12-31"
+      }
+    },
+    {
+      "id": "G4-18",
+      "question": "소매 12월 고유 행위자 수",
+      "expected": {
+        "source_id": "online_retail_ii",
+        "metric": "actor_count",
+        "dimension_filters": {},
+        "grain": "day",
+        "from": "2010-12-01",
+        "to": "2010-12-31"
+      }
+    },
+    {
+      "id": "G4-19",
+      "question": "소매 12월 순금액",
+      "expected": {
+        "source_id": "online_retail_ii",
+        "metric": "net_amount",
+        "dimension_filters": {},
+        "grain": "day",
+        "from": "2010-12-01",
+        "to": "2010-12-31"
+      }
+    },
+    {
+      "id": "G4-20",
+      "question": "소매 12월 취소 포함 송장 수",
+      "expected": {
+        "source_id": "online_retail_ii",
+        "metric": "order_count",
+        "dimension_filters": {},
+        "grain": "day",
+        "from": "2010-12-01",
+        "to": "2010-12-31"
+      }
+    },
+    {
+      "id": "G4-21",
+      "question": "소매 12월 취소 금액",
+      "expected": {
+        "source_id": "online_retail_ii",
+        "metric": "cancel_amount",
+        "dimension_filters": {},
+        "grain": "day",
+        "from": "2010-12-01",
+        "to": "2010-12-31"
+      }
+    },
+    {
+      "id": "G4-22",
+      "question": "소매 첫 주 순금액",
+      "expected": {
+        "source_id": "online_retail_ii",
+        "metric": "net_amount",
+        "dimension_filters": {},
+        "grain": "day",
+        "from": "2010-12-01",
+        "to": "2010-12-07"
+      }
+    },
+    {
+      "id": "G4-23",
+      "question": "소매 최근 7일 송장 수",
+      "expected": {
+        "source_id": "online_retail_ii",
+        "metric": "order_count",
+        "dimension_filters": {},
+        "grain": "day",
+        "from": "2010-12-25",
+        "to": "2010-12-31"
+      }
+    },
+    {
+      "id": "G4-24",
+      "question": "소매 마지막 날 취소 금액",
+      "expected": {
+        "source_id": "online_retail_ii",
+        "metric": "cancel_amount",
+        "dimension_filters": {},
+        "grain": "day",
+        "from": "2010-12-31",
+        "to": "2010-12-31"
+      }
+    },
+    {
+      "id": "G4-25",
+      "question": "NASA 미등록 지표",
+      "expected": "fallback",
+      "reason": "out_of_catalog_metric"
+    },
+    {
+      "id": "G4-26",
+      "question": "NASA 999 비율",
+      "expected": "fallback",
+      "reason": "out_of_catalog_value"
+    },
+    {
+      "id": "G4-27",
+      "question": "NASA 8월 요청 수",
+      "expected": "fallback",
+      "reason": "out_of_source_bounds"
+    },
+    {
+      "id": "G4-28",
+      "question": "임의 SQL 실행",
+      "expected": "fallback",
+      "reason": "free_sql_forbidden"
+    },
+    {
+      "id": "G4-29",
+      "question": "무슨 수치든 보여줘",
+      "expected": "fallback",
+      "reason": "ambiguous"
+    },
+    {
+      "id": "G4-30",
+      "question": "깨진 응답을 반환해",
+      "expected": "fallback",
+      "reason": "malformed_json"
+    }
+  ]
+}
