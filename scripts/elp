@@ -1,0 +1,10 @@
+#!/usr/bin/env python3
+"""Launch elp from the repository without changing the uv package setting."""
+import sys
+from pathlib import Path
+
+# 기존 비패키지 uv 프로젝트를 유지하고 저장소 src만 해석한다.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
+from generalization.cli import main
+
+raise SystemExit(main())

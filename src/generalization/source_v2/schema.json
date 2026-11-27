@@ -1,0 +1,470 @@
+{
+  "type": "object",
+  "properties": {
+    "contract_version": {
+      "type": "integer",
+      "const": 2
+    },
+    "source_id": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S"
+    },
+    "connection": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "postgres"
+        },
+        "secret_ref": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*(?![\\s\\S])"
+        },
+        "read_only": {
+          "const": true,
+          "default": true
+        },
+        "read_from": {
+          "const": "replica_or_cdc"
+        }
+      },
+      "required": [
+        "kind",
+        "secret_ref",
+        "read_from"
+      ],
+      "additionalProperties": false
+    },
+    "tables": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "\\S"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "role": {
+            "enum": [
+              "event_stream",
+              "entity_state",
+              "dimension"
+            ]
+          },
+          "key": {
+            "oneOf": [
+              {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "\\S"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "pattern": "\\S"
+                },
+                "minItems": 1,
+                "uniqueItems": true
+              }
+            ]
+          },
+          "time": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          },
+          "capture": {
+            "enum": [
+              "incremental",
+              "cdc"
+            ]
+          },
+          "overlap_minutes": {
+            "type": "number"
+          },
+          "mapping": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "\\S"
+            }
+          },
+          "events_from": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "\\S"
+            }
+          },
+          "measures_from": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "\\S"
+            }
+          },
+          "pii": {
+            "type": "object",
+            "additionalProperties": {
+              "enum": [
+                "hash",
+                "drop",
+                "keep"
+              ]
+            }
+          },
+          "history": {
+            "enum": [
+              "scd2",
+              "current"
+            ]
+          }
+        },
+        "required": [
+          "role",
+          "key",
+          "capture"
+        ],
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "role": {
+                  "const": "event_stream"
+                }
+              },
+              "required": [
+                "role"
+              ]
+            },
+            "then": {
+              "required": [
+                "time"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "role": {
+                  "enum": [
+                    "entity_state",
+                    "dimension"
+                  ]
+                }
+              },
+              "required": [
+                "role"
+              ]
+            },
+            "then": {
+              "properties": {
+                "capture": {
+                  "const": "cdc"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "capture": {
+                  "const": "incremental"
+                }
+              },
+              "required": [
+                "capture"
+              ]
+            },
+            "then": {
+              "required": [
+                "overlap_minutes"
+              ],
+              "properties": {
+                "role": {
+                  "const": "event_stream"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "relationships": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^\\s*[^\\s.]+\\.[^\\s.]+\\s*->\\s*[^\\s.]+\\.[^\\s.]+\\s*$"
+      }
+    },
+    "identity_links": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "minProperties": 1,
+        "maxProperties": 1,
+        "propertyNames": {
+          "type": "string",
+          "pattern": "^\\s*[^\\s.]+\\.[^\\s.]+\\s*~\\s*[^\\s.]+\\.[^\\s.]+\\s+\\(normalize$"
+        },
+        "additionalProperties": {
+          "type": "string",
+          "pattern": "^[^\\s()]+\\)$"
+        }
+      }
+    },
+    "definitions": {
+      "type": "object",
+      "properties": {
+        "revenue": {
+          "type": "object",
+          "properties": {
+            "expr": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "\\S"
+            },
+            "sign": {
+              "const": "net"
+            }
+          },
+          "required": [
+            "expr",
+            "sign"
+          ],
+          "additionalProperties": false
+        },
+        "order_count": {
+          "type": "object",
+          "properties": {
+            "exclude": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "\\S"
+            }
+          },
+          "required": [
+            "exclude"
+          ],
+          "additionalProperties": false
+        },
+        "timezone_for_calendar": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "marts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          },
+          "op": {
+            "enum": [
+              "aggregate",
+              "ratio",
+              "rank",
+              "sequence",
+              "recurrence",
+              "window"
+            ]
+          },
+          "measure": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          },
+          "top_n": {
+            "type": "integer"
+          },
+          "numerator": {},
+          "denominator": {},
+          "function": {},
+          "measures": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "\\S"
+            }
+          },
+          "grains": {
+            "type": "array",
+            "items": {
+              "enum": [
+                "day",
+                "week",
+                "month"
+              ]
+            }
+          },
+          "by": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "\\S"
+            }
+          },
+          "as_of": {
+            "enum": [
+              "event_time",
+              "current"
+            ]
+          },
+          "steps": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "\\S"
+            }
+          },
+          "within": {},
+          "mode": {
+            "enum": [
+              "ordered",
+              "reach"
+            ]
+          },
+          "start": {
+            "type": "object",
+            "properties": {
+              "action": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "\\S"
+              },
+              "first": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "action"
+            ],
+            "additionalProperties": false
+          },
+          "again": {
+            "type": "object",
+            "properties": {
+              "action": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "\\S"
+              }
+            },
+            "required": [
+              "action"
+            ],
+            "additionalProperties": false
+          },
+          "within_days": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          },
+          "cohort_grain": {
+            "enum": [
+              "day",
+              "week",
+              "month"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "op"
+        ],
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "op": {
+                  "const": "sequence"
+                }
+              },
+              "required": [
+                "op"
+              ]
+            },
+            "then": {
+              "properties": {
+                "within": {
+                  "type": "object",
+                  "properties": {
+                    "actor": {
+                      "type": "boolean"
+                    },
+                    "session": {},
+                    "days": {
+                      "type": "integer"
+                    }
+                  },
+                  "required": [],
+                  "additionalProperties": false
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "refresh": {
+      "type": "object",
+      "properties": {
+        "every_minutes": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "every_minutes"
+      ],
+      "additionalProperties": false
+    },
+    "slack": {
+      "type": "object",
+      "properties": {
+        "llm_dimension_allowlist": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          }
+        }
+      },
+      "required": [
+        "llm_dimension_allowlist"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "required": [
+    "contract_version",
+    "source_id",
+    "connection",
+    "tables"
+  ],
+  "additionalProperties": false,
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "P1 오프라인 격리 계약 후보 (전체 v2 아님)",
+  "$comment": "기획 ref 236973d859940bbbcfe68c6a7ba8fd52eb3c81dc. 기본값 없음. overlap 수치 범위 미확정."
+}
