@@ -72,17 +72,31 @@ class _Writer:
 
 
 def prepare_request_run(backend, source_path, contract, run_id, *, scratch,
-                        expected_sha256=None, utc_start=None, utc_end=None):
+                        expected_sha256=None, utc_start=None, utc_end=None,
+                        demo_window: tuple[date, date] | None = None):
     """모든 입력을 소비·CRC 확인한 뒤만 게시 가능한 신규 staging 결과를 반환한다.
 
     bronze는 정상 원문 한 줄을 그대로, 격리는 불변 raw의 물리 레코드 참조를
-    보존한다. 둘의 합은 원본 전 레코드다. SQLite는 private scratch에서만
+    보존한다. 기본 모드에서 둘의 합은 원본 전 레코드다. SQLite는 private scratch에서만
     쓰며 공통 이벤트의 해시 식별자만 정렬한다. lake 디렉터리 직접 탐색은 없다.
+
+    NASA demo_window는 UTC 날짜 [start, end)의 명시적 opt-in 선택이다.
+    정상 범위 밖 행만 제외하며 기존 utc_start/utc_end의 품질 판정은 유지한다.
+    demo의 source_records는 선택 분모이며 scanned_source_records는 전체 물리 행수다.
     """
     from .contracts import validate_contract
     checked = validate_contract(contract)
     if checked['log_type'] != 'request':
         raise ValueError('log_type: request가 필요합니다')
+    # Reject invalid opt-ins before reading input or creating any staging/scratch.
+    # datetime is a date subclass, but this API deliberately accepts date only.
+    if demo_window is not None:
+        if (type(demo_window) is not tuple or len(demo_window) != 2 or
+                any(type(bound) is not date for bound in demo_window) or
+                demo_window[0] >= demo_window[1]):
+            raise ValueError('demo_window: expected two dates with start < end')
+        if checked['source_id'] != 'nasa_http':
+            raise ValueError('demo_window: only nasa_http is supported')
     file_sha = source_sha256(source_path)
     if expected_sha256 is not None and file_sha != expected_sha256:
         raise ValueError('input: 원본 SHA256 불일치')
@@ -92,7 +106,7 @@ def prepare_request_run(backend, source_path, contract, run_id, *, scratch,
     database = scratch / 'request-sort.sqlite'
     writers = []
     connection = None
-    total = accepted = rejected = silver_count = 0
+    scanned = excluded = total = accepted = rejected = silver_count = 0
     reasons = Counter()
     date_counts = Counter()
     try:
@@ -105,26 +119,36 @@ def prepare_request_run(backend, source_path, contract, run_id, *, scratch,
         connection.execute('PRAGMA cache_size=-8192')
         connection.execute('CREATE TABLE events (actor TEXT NOT NULL, ts TEXT NOT NULL, id TEXT PRIMARY KEY, payload TEXT NOT NULL)')
         for record in iter_request_records(source_path, checked, utc_start=utc_start, utc_end=utc_end):
-            total += 1
-            if record['record_no'] != total:
+            scanned += 1
+            if record['record_no'] != scanned:
                 raise ValueError('input: 물리 레코드 순번 누락 또는 중복')
-            identity = dict(source_file_id=file_sha, source_record_no=total, event_id=record['event_id'])
+            if record['accepted']:
+                row = record['common']
+                if row['data_origin'] != 'real' or row['source_id'] != checked['source_id']:
+                    raise ValueError('input: 소스 또는 data_origin 불일치')
+                # Select only fully valid normals, after the reader's existing
+                # quality checks. Never reinterpret malformed/rejected records.
+                if demo_window is not None and not (demo_window[0] <= row['event_date'] < demo_window[1]):
+                    excluded += 1
+                    continue
+            # Selection changes the quality denominator, never the physical
+            # ordinal or SHA-derived identity. Continue scanning through EOF.
+            total += 1
+            identity = dict(source_file_id=file_sha, source_record_no=scanned, event_id=record['event_id'])
             if not record['accepted']:
                 rejected += 1
                 reasons[record['reason']] += 1
                 quarantine.add(dict(identity, reason=record['reason']))
                 continue
             accepted += 1
-            row = record['common']
-            if row['data_origin'] != 'real' or row['source_id'] != checked['source_id']:
-                raise ValueError('input: 소스 또는 data_origin 불일치')
             bronze.add(dict(identity, event_date=row['event_date'], raw_line=record['bronze']['raw_line']))
             connection.execute('INSERT INTO events VALUES (?, ?, ?, ?)',
                 (row['actor_id'] or '', row['event_ts_utc'].isoformat(), row['event_id'],
                  json.dumps(row, ensure_ascii=False, default=str, separators=(',', ':'))))
         connection.commit()
         # 정상 EOF 뒤 원본 해시까지 다시 결속한다. 손상/입력변경은 게시 전 거부다.
-        if source_sha256(source_path) != file_sha or total != accepted + rejected:
+        if (source_sha256(source_path) != file_sha or total != accepted + rejected or
+                scanned != total + excluded):
             raise ValueError('input: 원본 보존 또는 행수 정합 실패')
         if not total or rejected / total > checked['quality']['block_if_quarantine_ratio_over']:
             raise ValueError('quality: 격리 비율 게시 한도 초과 또는 빈 입력')
@@ -165,6 +189,11 @@ def prepare_request_run(backend, source_path, contract, run_id, *, scratch,
         raw_sha_preserved=True, source_count_equal_bronze_plus_quarantine=True,
         source_id=checked['source_id'], run_id=run_id,
         raw_host_only_in_private_raw_and_bronze=True, sqlite_connection_closed=True)
+    # Keep the default manifest shape unchanged; demo summaries explicitly
+    # distinguish full-source scanning from the selected quality denominator.
+    if demo_window is not None:
+        result.update(demo_window=[bound.isoformat() for bound in demo_window],
+                      scanned_source_records=scanned, excluded_rows=excluded)
     with (stage / 'input-summary.json').open('x', encoding='utf-8') as stream:
         json.dump(result, stream, ensure_ascii=False, indent=2)
     return result
