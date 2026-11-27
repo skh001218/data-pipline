@@ -1,0 +1,11 @@
+-- Python에서 계산된 고객 해시만 사용하며 NULL 고객은 이 마트에서만 제외한다.
+{{ config(materialized='table') }}
+select source_id, actor_id,
+       count(distinct {{ transaction_invoice('attributes') }}) as order_count,
+       sum({{ transaction_numeric('amount') }}) as net_amount,
+       min(event_date) as first_order_date, max(event_date) as last_order_date,
+       'real' as data_origin
+from {{ ref('transaction_common_events') }}
+where actor_id is not null
+group by source_id, actor_id
+order by actor_id

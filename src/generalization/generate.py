@@ -35,6 +35,12 @@ def generate_project(contract: dict, output_dir: Path, *, baseline_dbt_dir: Path
     지정한다. stage2_processed_date/range_end_date는 기존 날짜 문맥을 유지한다.
     실제 실행·비교·게시와 입력 기간의 검증은 호출자 책임이다.
     """
+    if contract.get("log_type") == "transaction":
+        # 거래형만 새 생성기로 위임하며 기존 baseline API를 유지한다.
+        from .transaction_patterns import generate_transaction_project
+
+        return generate_transaction_project(contract, output_dir,
+                                            source_schema=source_schema, source_table=source_table)
     if contract.get("log_type") == "request":
         from .request_patterns import generate_request_project
 
