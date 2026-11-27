@@ -1,0 +1,44 @@
+# G0: 기존 bronze 재사용 및 기존 silver 매핑 정의만 담는다.
+contract_version: 1
+source_id: rees46
+log_type: event
+description: REES46 2019년 10월 기존 silver와 마트 3종 호환 계약
+license:
+  name: REES46 dataset source terms
+  attribution: REES46
+  usage_note: 기존 승인 범위의 데이터 재사용만 허용
+input:
+  files: [2019-Oct.csv]
+  format: {type: csv}
+  encoding: utf-8
+  timezone: UTC
+fields:
+  event_time: {from: event_ts_utc}
+  actor_id: {from: user_id, pii: keep}
+  action: {from: event_type}
+  object_id: {from: product_id}
+  session_key: {from: session_key}
+  attributes: [category_id, price]
+identity:
+  # 기존 bronze/silver에서 file_record 규칙으로 계산한 ID를 그대로 사용한다.
+  event_id: file_record
+quality:
+  required: [event_time, event_type, product_id, user_id, user_session]
+  allowed: {action: '^(view|cart|purchase)$'}
+  quarantine_on: [missing_required_value, event_time_unparseable, outside_day, event_type_not_allowed]
+  flag_on:
+    - {name: price_missing, when: empty_price_raw}
+    - {name: price_unparseable, when: non_decimal_or_nonfinite_price_raw}
+    - {name: price_nonpositive, when: price_lte_zero}
+    - {name: price_extreme, when: above_existing_configured_threshold}
+    - {name: content_duplicate_suspect, when: duplicate_original_content}
+  block_if_quarantine_ratio_over: 0.01
+session: {mode: provided, key: [session_key]}
+execution:
+  batch: {enabled: true, partition: day}
+  stream: {enabled: false}
+# 새 범용 패턴이 아닌 기존 3종 호환 템플릿 선택자다.
+marts: [mart_daily_kpi, mart_funnel_reach, mart_funnel_ordered]
+funnel: {steps: [view, cart, purchase]}
+# 기존 사용자 식별자를 보존하므로 LLM 차원 값 전송은 허용하지 않는다.
+slack: {llm_dimension_allowlist: []}
