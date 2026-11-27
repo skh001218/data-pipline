@@ -90,6 +90,9 @@ def validate_contract(mapping: dict) -> dict:
     품질 정의는 기존 silver 동작의 선언이며 여기서 정제를 재실행하지 않는다.
     G1 형식 리더, 7개 범용 패턴 및 실시간 실행은 구현하지 않는다.
     """
+    if isinstance(mapping, dict) and mapping.get('log_type') == 'request':
+        from .request_contract import validate_request_contract
+        return validate_request_contract(mapping)
     _keys(mapping, {'contract_version', 'source_id', 'log_type', 'description', 'license',
                     'input', 'fields', 'identity', 'quality', 'session', 'execution',
                     'marts', 'slack'} | ({'funnel'} if isinstance(mapping, dict) and 'funnel' in mapping else set()), '$')

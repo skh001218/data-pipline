@@ -35,6 +35,11 @@ def generate_project(contract: dict, output_dir: Path, *, baseline_dbt_dir: Path
     지정한다. stage2_processed_date/range_end_date는 기존 날짜 문맥을 유지한다.
     실제 실행·비교·게시와 입력 기간의 검증은 호출자 책임이다.
     """
+    if contract.get("log_type") == "request":
+        from .request_patterns import generate_request_project
+
+        return generate_request_project(contract, output_dir,
+                                        source_schema=source_schema, source_table=source_table)
     output_dir = Path(output_dir)
     if output_dir.exists() or output_dir.is_symlink():
         raise FileExistsError(f"기존 출력은 덮어쓸 수 없습니다: {output_dir}")

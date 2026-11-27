@@ -1,0 +1,37 @@
+contract_version: 1
+source_id: nasa_http
+log_type: request
+description: NASA KSC 웹 서버 접속 로그 (1995-07)
+license:
+  name: freely redistributable
+  attribution: NASA KSC / ITA
+  usage_note: 일반 트래픽 패턴 분석만
+input:
+  files: [NASA_access_log_Jul95.gz]
+  format: {type: text_regex, pattern: common_log}
+  encoding: latin-1
+  timezone: "-04:00"
+fields:
+  event_time: {from: timestamp, format: "%d/%b/%Y:%H:%M:%S %z"}
+  actor_id: {from: host, pii: hash}
+  action: {from: status}
+  object_id: {from: request_path}
+  attributes: [method, protocol, bytes]
+identity:
+  event_id: file_record
+quality:
+  required: [event_time, object_id]
+  allowed: {action: "^[1-5][0-9]{2}$"}
+  quarantine_on: [missing_required, unparsable_time, out_of_range_time, disallowed_value]
+  flag_on: [{name: bytes_missing, when: "bytes == '-'"}]
+  block_if_quarantine_ratio_over: 0.01
+session:
+  mode: inactivity
+  key: [actor_id]
+  gap_minutes: 30
+execution:
+  batch: {enabled: true, partition: day}
+  stream: {enabled: false}
+marts: [daily_activity, top_objects, action_ratio]
+slack:
+  llm_dimension_allowlist: [action]
