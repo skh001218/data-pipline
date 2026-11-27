@@ -1,0 +1,44 @@
+contract_version: 1
+source_id: online_retail_ii
+log_type: transaction
+description: "UCI Online Retail II; naive InvoiceDate를 Europe/London으로 해석하는 구현 가정이며 원본 시간대 사실은 미명시"
+license:
+  name: CC BY 4.0
+  attribution: UCI Online Retail II / Daqing Chen
+  usage_note: 거래 패턴 기술 통계; 원문 식별자는 외부 전송하지 않음
+input:
+  files: [online_retail_II.xlsx]
+  format:
+    type: xlsx
+    sheets: [Year 2009-2010, Year 2010-2011]
+    header_row: 1
+  encoding: utf-8
+  timezone: Europe/London
+fields:
+  event_time: {from: InvoiceDate, format: excel_serial}
+  actor_id: {from: Customer ID, pii: hash}
+  object_id: {from: StockCode}
+  action: {from: Invoice, cancel_prefix: C}
+  quantity: {from: Quantity}
+  unit_price: {from: Price}
+  attributes: [Invoice, Price, Description, Country]
+# 제공 열에는 문서화된 고유 행키가 없다. Invoice는 여러 상품행이 공유하고
+# (Invoice, StockCode)의 유일성도 보장되지 않으며 원본 line_no 열은 없다.
+# 따라서 이 소스는 file_record를 유지한다. 다른 거래 소스가 원본 고유키를
+# 제공하면 identity: {event_id: natural_key, natural_key: [원본키열, ...]}를 선택한다.
+identity: {event_id: file_record}
+quality:
+  required: [event_time, object_id]
+  allowed: {action: '^(sale|cancel)$'}
+  quarantine_on: [missing_required, unparsable_time, invalid_numeric]
+  flag_on:
+    - {name: customer_missing, when: empty_customer}
+    - {name: quantity_nonpositive, when: 'quantity <= 0'}
+    - {name: price_nonpositive, when: 'unit_price <= 0'}
+  block_if_quarantine_ratio_over: 0.01
+session: {mode: none}
+execution:
+  batch: {enabled: true, partition: day}
+  stream: {enabled: false}
+marts: [daily_activity, daily_revenue, customer_summary]
+slack: {llm_dimension_allowlist: [action]}

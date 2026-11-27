@@ -1,0 +1,12 @@
+-- 전체 송장 수에는 취소를 포함한다. 금액은 원부호이며 고객 결측도 보존한다.
+{{ config(materialized='table') }}
+select source_id, event_date,
+       sum({{ transaction_numeric('amount') }}) as net_amount,
+       count(distinct {{ transaction_invoice('attributes') }}) as order_count,
+       sum(case when action = 'cancel' then {{ transaction_numeric('amount') }}
+                else {{ transaction_numeric('0') }} end) as cancel_amount,
+       'real' as data_origin
+from {{ ref('transaction_common_events') }}
+where event_date is not null
+group by source_id, event_date
+order by event_date

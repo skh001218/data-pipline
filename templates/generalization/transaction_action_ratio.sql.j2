@@ -1,0 +1,18 @@
+-- NULL 행위는 출력에서 제외하되 일자 전체 분모에는 포함한다.
+{{ config(materialized='table') }}
+with daily as (
+    select source_id, event_date, count(*) as daily_event_count
+    from {{ ref('transaction_common_events') }}
+    where event_date is not null
+    group by source_id, event_date
+), actions as (
+    select source_id, event_date, action, count(*) as event_count
+    from {{ ref('transaction_common_events') }}
+    where event_date is not null and action is not null
+    group by source_id, event_date, action
+)
+select a.source_id, a.event_date, a.action, a.event_count, d.daily_event_count,
+       {{ transaction_round(transaction_numeric('a.event_count') ~ ' / nullif(' ~ transaction_numeric('d.daily_event_count') ~ ', 0)', 6) }} as ratio,
+       'real' as data_origin
+from actions a join daily d on a.source_id = d.source_id and a.event_date = d.event_date
+order by a.event_date, a.action
