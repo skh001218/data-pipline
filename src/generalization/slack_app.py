@@ -4,7 +4,15 @@
 def _selection(view):
     selected = {}
     filters = {}
+    source_dates = {}
     for block_id, actions in view.get('state', {}).get('values', {}).items():
+        date_name, separator, source_id = block_id.partition('__')
+        if separator and date_name in ('from', 'to'):
+            # A date control belongs to the source that rendered it, not the current dropdown alone.
+            chosen = actions.get(date_name, {}).get('selected_date')
+            if chosen is not None:
+                source_dates.setdefault(source_id, {})[date_name] = chosen
+            continue
         value = actions.get(block_id, {})
         if block_id in ('from', 'to'):
             chosen = value.get('selected_date')
@@ -16,6 +24,7 @@ def _selection(view):
             filters[block_id[len('dimension__'):]] = chosen
         else:
             selected[block_id] = chosen
+    selected.update(source_dates.get(selected.get('source_id'), {}))
     selected['dimension_filters'] = filters
     return selected
 
@@ -77,7 +86,8 @@ def create_bolt_app(controller, *, token, client=None):
             if name == 'source_id':
                 selected = {'source_id': selected['source_id']}
             else:
-                selected = {'source_id': selected['source_id'], 'metric': selected['metric']}
+                # Keep user dates on metric changes within the current source.
+                selected = {key: selected[key] for key in ('source_id', 'metric', 'from', 'to') if key in selected}
             view = controller.menu_view(token, selected, channel_id=channel, user_id=user)
             client.views_update(view_id=body['view']['id'], hash=body['view']['hash'], view=view)
         except (ValueError, KeyError, TypeError, StopIteration):

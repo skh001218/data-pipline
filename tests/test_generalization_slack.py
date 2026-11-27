@@ -100,7 +100,7 @@ def test_modules_import_lazily_and_menu_choices_match_catalogue(tmp_path, monkey
     menu = controller.command('', channel_id='C1', user_id='U1')['view']
     selected = {'source_id': 'nasa_http', 'metric': 'daily_activity'}
     updated = controller.menu_view(menu['private_metadata'], selected, channel_id='C1', user_id='U1')
-    assert [block['block_id'] for block in updated['blocks']] == ['source_id', 'metric', 'grain', 'from', 'to']
+    assert [block['block_id'] for block in updated['blocks']] == ['source_id', 'metric', 'grain', 'from__nasa_http', 'to__nasa_http']
     metric_options = updated['blocks'][1]['element']['options']
     assert {option['value'] for option in metric_options} == set(source['metrics'])
     state = {'state': {'values': {

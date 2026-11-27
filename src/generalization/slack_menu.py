@@ -91,10 +91,18 @@ class SlackController:
                 raise ValueError('잘못된 메뉴 입력')
             self._context(query['_menu_token'], channel_id, user_id)
             selected = {key: deepcopy(query[key]) for key in _QUERY_KEYS}
-            self._guard(selected)
+            source, _ = self._guard(selected)
+            if not self._dates_in_source(source, selected['from'], selected['to']):
+                raise ValueError('메뉴 조회 기간이 선택한 소스의 데이터 범위를 벗어났습니다.')
             return self._execute(selected)
         except (ValueError, KeyError, TypeError):
             return self._error()
+
+    @staticmethod
+    def _dates_in_source(source, start, end):
+        # Keep modal dates within the chosen publication before running any query.
+        return (date.fromisoformat(source['date_from']) <= date.fromisoformat(start)
+                <= date.fromisoformat(end) <= date.fromisoformat(source['date_to']))
 
     def menu_view(self, token, selected, *, channel_id, user_id):
         self._context(token, channel_id, user_id)
@@ -127,10 +135,12 @@ class SlackController:
             initial = selected.get('dimension_filters', {}).get(dimension, values[0] if required and values else None)
             select('dimension__' + dimension, dimension, [_option(value) for value in values], initial, not required)
         select('grain', '단위', [_option('day', '일별')], 'day')
-        for name, label, initial in [('from', '시작일', source['date_from']), ('to', '종료일', source['date_to'])]:
-            chosen = selected.get(name, initial)
-            date.fromisoformat(chosen)
-            blocks.append({'type': 'input', 'block_id': name, 'label': {'type': 'plain_text', 'text': label},
+        start, end = selected.get('from', source['date_from']), selected.get('to', source['date_to'])
+        if not self._dates_in_source(source, start, end):
+            start, end = source['date_from'], source['date_to']
+        for name, label, chosen in [('from', '시작일', start), ('to', '종료일', end)]:
+            # Slack preserves input if BOTH IDs match; a new source changes the date block ID.
+            blocks.append({'type': 'input', 'block_id': f'{name}__{source_id}', 'label': {'type': 'plain_text', 'text': label},
                            'element': {'type': 'datepicker', 'action_id': name, 'initial_date': chosen}})
         return {'type': 'modal', 'callback_id': 'mart_menu', 'private_metadata': token,
                 'title': {'type': 'plain_text', 'text': '로컬 마트'},
