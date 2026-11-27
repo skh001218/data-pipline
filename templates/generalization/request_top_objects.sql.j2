@@ -1,0 +1,14 @@
+-- NULL 대상은 제외하며 동률은 object_id 오름차순으로 고정한다.
+{{ config(materialized='table') }}
+with counts as (
+    select source_id, event_date, object_id, count(*) as event_count
+    from {{ ref('request_common_events') }}
+    where event_date is not null and object_id is not null
+    group by source_id, event_date, object_id
+)
+select source_id, event_date, object_id, event_count,
+       row_number() over (partition by source_id, event_date
+                          order by event_count desc, object_id asc) as object_rank,
+       'real' as data_origin
+from counts
+order by event_date, object_rank

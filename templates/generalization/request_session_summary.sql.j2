@@ -1,0 +1,14 @@
+-- 이미 Python에서 계산한 세션 키만 사용한다. 날짜 경계에서 분리하지 않는다.
+{{ config(materialized='table') }}
+with sessions as (
+    select source_id, session_key, count(*) as event_count,
+           min(event_ts_utc) as session_start_utc, max(event_ts_utc) as session_end_utc
+    from {{ ref('request_common_events') }}
+    where session_key is not null and event_ts_utc is not null
+    group by source_id, session_key
+)
+select source_id, session_key, event_count, session_start_utc, session_end_utc,
+       {{ request_seconds('session_start_utc', 'session_end_utc') }} as session_duration_seconds,
+       'real' as data_origin
+from sessions
+order by session_key

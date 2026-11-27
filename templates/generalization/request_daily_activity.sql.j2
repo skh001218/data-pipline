@@ -1,0 +1,8 @@
+-- UTC 날짜 그레인. NULL 행위자는 distinct 집계에서 제외한다.
+{{ config(materialized='table') }}
+select source_id, event_date, count(*) as event_count,
+       count(distinct actor_id) as actor_count, 'real' as data_origin
+from {{ ref('request_common_events') }}
+where event_date is not null
+group by source_id, event_date
+order by event_date

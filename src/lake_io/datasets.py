@@ -6,6 +6,8 @@ REAL_DATASETS = frozenset({
     "silver_events",
     "quarantine_bronze_split",
     "quarantine_silver",
+    # 소스별 bronze·격리·공통 이벤트·선택 마트를 기존 단일 포인터로 함께 게시한다.
+    "generalization_run",
 })
 
 
