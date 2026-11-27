@@ -106,7 +106,7 @@ class Cursor:
         elif 'SELECT relname::text' in q:
             self.rows = list(self.conn.server.get('relations', {}).get(params[0], []))
         elif q.startswith('SELECT indexrelid, indrelid'):
-            self.rows = self.conn.server.get('index_parents', [])
+            self.rows = [row for row in self.conn.server.get('index_parents', []) if row[0] in params[0]]
         elif q.startswith('DROP SCHEMA'):
             del self.conn.server['schemas'][q.split('"')[1]]
         elif q.startswith('SELECT nspname FROM'):
@@ -170,7 +170,11 @@ def harness(tmp_path, monkeypatch):
                 dbt_executable='/owned/dbt', query_factory=service_factory, read_only_role='reader',
                 metricflow_bound=True, connect=connect, capture_dbt=lambda *a: None, id_factory=lambda: TOKEN)
     adapter = db.OpenMarts(**args)
-    monkeypatch.setattr(adapter, '_dbt', lambda *a: ([{'unique_id': 'test.exact', 'status': 'pass'}], ('test.exact',)))
+    def build(*args, on_built=None):
+        if on_built is not None:
+            on_built()
+        return [{'unique_id': 'test.exact', 'status': 'pass'}], ('test.exact',)
+    monkeypatch.setattr(adapter, '_dbt', build)
     call = dict(source_id='nasa_http', output=tmp_path, backend=object(), staged={})
     return SimpleNamespace(server=server, connections=connections, services=services,
                            args=args, adapter=adapter, call=call, root=tmp_path)
@@ -256,6 +260,10 @@ def test_unknown_commit_preserves_and_never_cleans_or_queries(harness, commit):
     assert all(c.closed for c in h.connections)
     assert not any(q.startswith('DROP') for c in h.connections for q, _ in c.trace)
     assert not h.services
+    evidence = [json.loads(line) for line in (h.root / ('db-' + TOKEN) / 'ownership.jsonl').read_text().splitlines()]
+    assert evidence[-1]['status'] == 'unknown' and evidence[-1]['phase'] == 'commit'
+    assert evidence[-1]['pending_schemas'] == {SOURCE: 101, CANDIDATE: 102}
+    assert not evidence[-1]['inventory'].get(SOURCE, [{}])[0]
 
 
 def test_collision_does_not_adopt_or_drop(harness):
@@ -285,14 +293,15 @@ def test_identity_and_role_fail_closed(harness, fault):
             pass
     assert all(c.closed for c in h.connections)
     if fault == 'foreign_relation':
-        assert h.server['schemas']
+        # Foreign objects at the uncommitted creation boundary cause rollback.
+        assert not h.server['schemas']
         assert not any(q.startswith('DROP') for c in h.connections for q, _ in c.trace)
 
 
 def test_dbt_exact_sets_and_capture_closure(harness):
     h = harness
     h.adapter.settings = dict(port=5432, sslmode='require', host='double', dbname='double', user='double', password='double')
-    calls = []
+    calls, boundaries = [], []
     model_nodes = {'model.x.daily': {'resource_type': 'model', 'name': 'daily'},
                    'model.x.common': {'resource_type': 'model', 'name': 'request_common_events'}}
     manifest = dict(model_nodes, **{'test.exact': {'resource_type': 'test'}})
@@ -303,6 +312,8 @@ def test_dbt_exact_sets_and_capture_closure(harness):
         assert env['ELP_STAGE3_DBT_APPLICATION_NAME'] == 'elp_s3_' + TOKEN[:16] + '_dbt'
         assert env['DBT_STAGE2_FIXTURE_SCHEMA'] == CANDIDATE
         command = argv[4]
+        if command == 'test':
+            assert boundaries == ['run']
         target = h.root / command
         target.mkdir(exist_ok=True)
         nodes = ([{'unique_id': k, 'status': 'success'} for k in model_nodes] if command == 'run'
@@ -315,11 +326,13 @@ def test_dbt_exact_sets_and_capture_closure(harness):
         (target / 'manifest.json').write_text(json.dumps({'nodes': manifest}))
         evidence['child_reaped'] = mode[0] != 'unreaped'
         evidence['owned_pg_sessions_absent'] = True
-        return 0
+        return 1 if mode[0] == command + '_failure' else 0
     h.adapter.capture = capture
     for test_mode, message in [('ok', None), ('extra', 'exact test set'), ('duplicate', 'exact test set'),
-                               ('unreaped', 'child closure')]:
+                               ('unreaped', 'child closure'), ('run_failure', 'dbt failure'),
+                               ('test_failure', 'dbt failure')]:
         mode[0] = test_mode
+        boundaries.clear()
         profiles = h.root / 'profiles'
         if profiles.exists():
             (profiles / 'profiles.yml').unlink()
@@ -327,10 +340,16 @@ def test_dbt_exact_sets_and_capture_closure(harness):
         if message:
             from ingest.stage2_day_run import _Hold
             with pytest.raises((_Hold, db.DemoDBHold)):
-                db.OpenMarts._dbt(h.adapter, h.root, h.root / 'project', SOURCE, CANDIDATE, 'elp_s3_' + TOKEN, CONTRACT)
+                db.OpenMarts._dbt(h.adapter, h.root, h.root / 'project', SOURCE, CANDIDATE, 'elp_s3_' + TOKEN, CONTRACT,
+                                  on_built=lambda: boundaries.append(calls[-1][4]))
         else:
-            nodes, expected = db.OpenMarts._dbt(h.adapter, h.root, h.root / 'project', SOURCE, CANDIDATE, 'elp_s3_' + TOKEN, CONTRACT)
+            nodes, expected = db.OpenMarts._dbt(h.adapter, h.root, h.root / 'project', SOURCE, CANDIDATE, 'elp_s3_' + TOKEN, CONTRACT,
+                                              on_built=lambda: boundaries.append(calls[-1][4]))
             assert expected == ('test.exact',) and nodes[0]['status'] == 'pass'
+        assert boundaries == ([] if test_mode in ('unreaped', 'run_failure') else ['run'])
+        evidence = [json.loads(line) for line in (h.root / 'ownership.jsonl').read_text().splitlines()]
+        assert evidence[-1]['status'] == 'dbt_returned'
+        assert evidence[-1]['child_reaped'] is (test_mode != 'unreaped')
 
 
 def test_unknown_cleanup_commit_cannot_report_closed(harness):
@@ -341,6 +360,8 @@ def test_unknown_cleanup_commit_cannot_report_closed(harness):
             pass
     assert all(c.closed for c in h.connections)
     assert not any('absence' in c.kwargs['application_name'] for c in h.connections)
+    evidence = [json.loads(line) for line in (h.root / ('db-' + TOKEN) / 'ownership.jsonl').read_text().splitlines()]
+    assert evidence[-1]['phase'] == 'cleanup_commit'
 
 
 def test_absence_check_is_required(harness, monkeypatch):
@@ -356,7 +377,7 @@ def test_absence_check_is_required(harness, monkeypatch):
 def test_dbt_unknown_reap_preserves_schemas(harness, monkeypatch):
     from ingest.stage2_day_run import _Hold
     h = harness
-    def fail(*a):
+    def fail(*a, **kw):
         raise _Hold('dbt_reap', RuntimeError())
     monkeypatch.setattr(h.adapter, '_dbt', fail)
     with pytest.raises(db.DemoDBHold, match='dbt_reap closure unverified'):
@@ -465,12 +486,13 @@ def test_g0_failed_comparison_never_yields(harness, monkeypatch):
 
 
 @pytest.mark.parametrize('foreign_parent', [False, True])
-def test_cleanup_verifies_index_parent_and_only_locks_tables(harness, foreign_parent):
+def test_cleanup_verifies_index_parent_and_only_locks_tables(harness, monkeypatch, foreign_parent):
     h = harness
-    h.server['relations'] = {101: [('events', 'r', 200, 'owner', 'p'),
-                                 ('events_pkey', 'i', 201, 'owner', 'p')],
-                             102: [('request_common_events', 'v', 300, 'owner', 'p')]}
-    h.server['index_parents'] = [(201, 999 if foreign_parent else 200)]
+    def copy(*args):
+        h.server['relations'] = {101: [('events', 'r', 200, 'owner', 'p'),
+                                     ('events_pkey', 'i', 201, 'owner', 'p')]}
+        h.server['index_parents'] = [(201, 999 if foreign_parent else 200)]
+    monkeypatch.setattr(h.adapter, '_copy', copy)
     if foreign_parent:
         with pytest.raises(db.DemoDBHold, match='index parent not owned'):
             with h.adapter(**h.call):
@@ -483,4 +505,65 @@ def test_cleanup_verifies_index_parent_and_only_locks_tables(harness, foreign_pa
         locks = [q for c in h.connections for q, _ in c.trace if q.startswith('LOCK TABLE')]
         assert len(locks) == 1 and '"events"' in locks[0]
         assert 'request_common_events' not in locks[0]
+    assert all(c.closed for c in h.connections)
+
+
+@pytest.mark.parametrize('fault', ['source_oid', 'candidate_oid', 'index_parent', 'unknown',
+                                 'partial', 'after_lock', 'test_failure', None])
+def test_creation_boundary_inventory_continuity(harness, monkeypatch, fault):
+    """External connection/dbt doubles replace objects after positive boundaries."""
+    h = harness
+
+    def copy(*args):
+        h.server['relations'] = {101: [('events', 'r', 200, 'owner', 'p'),
+                                     ('events_pkey', 'i', 201, 'owner', 'p')], 102: []}
+        h.server['index_parents'] = [(201, 200)]
+
+    def build(*args, **kwargs):
+        if fault == 'source_oid':
+            h.server['relations'][101][0] = ('events', 'r', 299, 'owner', 'p')
+            h.server['index_parents'] = [(201, 299)]
+        h.server['relations'][102] = [('daily', 'r', 300, 'owner', 'p')]
+        if fault == 'index_parent':
+            h.server['relations'][102] += [('request_common_events', 'r', 301, 'owner', 'p'),
+                                         ('daily_index', 'i', 302, 'owner', 'p')]
+            h.server['index_parents'].append((302, 300))
+        if fault == 'partial':
+            raise ValueError('failed build with unknown partial inventory')
+        if 'on_built' in kwargs:
+            kwargs['on_built']()
+        if fault == 'test_failure':
+            raise ValueError('test failure after confirmed build')
+        return [{'unique_id': 'test.exact', 'status': 'pass'}], ('test.exact',)
+
+    monkeypatch.setattr(h.adapter, '_copy', copy)
+    monkeypatch.setattr(h.adapter, '_dbt', build)
+    execute = Cursor.execute
+    def execute_with_replacement(cur, query, params=None, **kwargs):
+        execute(cur, query, params, **kwargs)
+        q = query if isinstance(query, str) else query.as_string()
+        if fault == 'after_lock' and q.startswith('LOCK TABLE') and CANDIDATE in q:
+            h.server['relations'][101][0] = ('events', 'r', 299, 'owner', 'p')
+            h.server['index_parents'][0] = (201, 299)
+    monkeypatch.setattr(Cursor, 'execute', execute_with_replacement)
+    if fault == 'test_failure':
+        with pytest.raises(ValueError, match='test failure'):
+            with h.adapter(**h.call):
+                pytest.fail('must not yield')
+        assert not h.server['schemas']
+    elif fault:
+        with pytest.raises(db.DemoDBHold, match='inventory|OIDs|parent'):
+            with h.adapter(**h.call):
+                if fault == 'candidate_oid':
+                    h.server['relations'][102][0] = ('daily', 'r', 399, 'owner', 'p')
+                elif fault == 'index_parent':
+                    h.server['index_parents'][-1] = (302, 301)
+                elif fault == 'unknown':
+                    h.server['relations'][102].append(('request_common_events', 'v', 400, 'owner', 'p'))
+        assert h.server['schemas']
+        assert not any(q.startswith('DROP') for c in h.connections for q, _ in c.trace)
+    else:
+        with h.adapter(**h.call):
+            pass
+        assert not h.server['schemas']
     assert all(c.closed for c in h.connections)

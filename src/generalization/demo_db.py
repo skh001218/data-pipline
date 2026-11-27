@@ -156,6 +156,7 @@ class OpenMarts:
         work = Path(output) / ('db-' + token)
         work.mkdir(mode=0o700, exist_ok=False)
         created, owner, uncertain, alive = {}, None, False, False
+        owned, pending, observed = {}, {}, {}
         resources = []
         with (work / 'ownership.jsonl').open('x', encoding='utf-8') as journal:
             journal.write(json.dumps({'source_id': source_id, 'schemas': [source, candidate],
@@ -165,7 +166,6 @@ class OpenMarts:
             # Reject an ineligible role before any schema writes.
             with self._read(tag + '_admission', role=True):
                 pass
-            pending = {}
             with _write_transaction(conn) as cur:
                 cur.execute('SELECT current_user')
                 owner, = cur.fetchone()
@@ -176,22 +176,51 @@ class OpenMarts:
                     cur.execute('SELECT oid FROM pg_catalog.pg_namespace WHERE nspname=%s', (name,))
                     pending[name], = cur.fetchone()
                 _schema_identities(cur, pending, owner, source)
+                initial = self._inventory(cur, pending, owner, source, contract)
+                observed = initial
+                if any(relations for relations, _ in initial.values()):
+                    _hold('creation inventory is not empty')
             created.update(pending)
+            owned.update(initial)
             with (work / 'ownership.jsonl').open('a', encoding='utf-8') as journal:
                 journal.write(json.dumps({'schemas': created, 'owner': owner, 'marker': _MARKER,
                                           'status': 'schema_commit_confirmed'}) + '\n')
-            with _write_transaction(conn):
+            with _write_transaction(conn) as cur:
                 if source_id == 'rees46':
                     copy_existing_silver(conn, self.existing_backend, schema=source, reader_id=tag)
                     if self.g0_prepare(connection=conn, source_schema=source, reader_id=tag) is not True:
                         _hold('G0 retained-input guard failed')
                 else:
                     self._copy(conn, source, source_id, staged)
+                loaded = self._inventory(cur, created, owner, source, contract)
+                observed = loaded
+                if loaded[candidate] != owned[candidate]:
+                    _hold('candidate inventory changed during source creation')
+            owned.update(loaded)
+
+            def retain_boundary(status):
+                with (work / 'ownership.jsonl').open('a', encoding='utf-8') as journal:
+                    journal.write(json.dumps({'status': status, 'inventory': owned}) + '\n')
+
+            retain_boundary('source_commit_confirmed')
+
+            def on_built():
+                with self._read(tag + '_built') as reader:
+                    with reader.cursor() as cur:
+                        built = self._inventory(cur, created, owner, source, contract)
+                if built[source] != owned[source] or any(
+                        built[candidate][0].get(name) != relation
+                        for name, relation in owned[candidate][0].items()):
+                    _hold('build inventory changed previously owned identities')
+                owned.update(built)
+                retain_boundary('dbt_build_confirmed')
+
             project = work / 'project'
             generation = generate_project(contract, project, baseline_dbt_dir=self.baseline,
                                           source_schema=source,
                                           source_table='silver_existing' if source_id == 'rees46' else 'events')
-            nodes, expected = self._dbt(work, project, source, candidate, tag, contract)
+            nodes, expected = self._dbt(work, project, source, candidate, tag, contract,
+                                        on_built=on_built)
             relations = tuple((candidate, name) for name in generation['marts'])
             with self._read(tag + '_role', role=True, relations=relations):
                 pass
@@ -228,6 +257,11 @@ class OpenMarts:
             yield DemoMarts(nodes, expected, partition_lock, _Service(service, source_id, lambda: alive))
         except _Hold as exc:
             uncertain = exc.phase in ('commit', 'rollback', 'dbt_reap', 'dbt_sessions')
+            if uncertain:
+                with (work / 'ownership.jsonl').open('a', encoding='utf-8') as journal:
+                    journal.write(json.dumps({'status': 'unknown', 'phase': exc.phase,
+                                              'schemas': created, 'pending_schemas': pending,
+                                              'inventory': owned, 'pending_inventory': observed}) + '\n')
             if exc.phase == 'commit':
                 _hold('unknown COMMIT outcome; preserve owned schemas for explicit recovery')
             if uncertain:
@@ -256,8 +290,11 @@ class OpenMarts:
                     conn.rollback()
                     if created:
                         try:
-                            self._cleanup(conn, created, owner, source, candidate, contract)
+                            self._cleanup(conn, created, owner, source, candidate, contract, owned)
                         except _Hold as exc:
+                            with (work / 'ownership.jsonl').open('a', encoding='utf-8') as journal:
+                                journal.write(json.dumps({'status': 'unknown', 'phase': 'cleanup_' + exc.phase,
+                                                          'schemas': created, 'inventory': owned}) + '\n')
                             _hold('cleanup ' + exc.phase + ' unverified; explicit recovery required')
                     with self._read(tag + '_absence') as reader:
                         with reader.cursor() as cur:
@@ -321,7 +358,7 @@ class OpenMarts:
                     if count != expected:
                         raise ValueError('COPY row count mismatch')
 
-    def _dbt(self, work, project, source, candidate, tag, contract):
+    def _dbt(self, work, project, source, candidate, tag, contract, *, on_built=None):
         from ingest.stage2_day_run import _PROFILE, _PG_OPTIONS
         profiles = work / 'profiles'
         profiles.mkdir(mode=0o700)
@@ -351,11 +388,19 @@ class OpenMarts:
             try:
                 code = self.capture(argv, profiles, env, {'stdout': bytearray(), 'stderr': bytearray()}, evidence)
             except BaseException as error:
+                with (work / 'ownership.jsonl').open('a', encoding='utf-8') as journal:
+                    journal.write(json.dumps({'status': 'dbt_exception', 'command': command,
+                                              'child_reaped': evidence.get('child_reaped') is True,
+                                              'owned_pg_sessions_absent': evidence.get('owned_pg_sessions_absent') is True}) + '\n')
                 if not (evidence.get('child_reaped') is True and
                         evidence.get('owned_pg_sessions_absent') is True):
                     from ingest.stage2_day_run import _Hold
                     raise _Hold('dbt_reap', error) from None
                 raise
+            with (work / 'ownership.jsonl').open('a', encoding='utf-8') as journal:
+                journal.write(json.dumps({'status': 'dbt_returned', 'command': command, 'code': code,
+                                          'child_reaped': evidence.get('child_reaped') is True,
+                                          'owned_pg_sessions_absent': evidence.get('owned_pg_sessions_absent') is True}) + '\n')
             if (evidence.get('child_reaped') is not True or
                     evidence.get('owned_pg_sessions_absent') is not True):
                 from ingest.stage2_day_run import _Hold
@@ -366,6 +411,16 @@ class OpenMarts:
             if not results[command] or any(n['status'] != ('success' if command == 'run' else 'pass')
                                            for n in results[command]):
                 _hold('dbt run/test did not all pass')
+            if command == 'run' and on_built is not None:
+                run_manifest = json.loads((target / 'manifest.json').read_text())['nodes']
+                models = {k: n['name'] for k, n in run_manifest.items() if n['resource_type'] == 'model'}
+                common = {'event': {'g0_common_events', 'g0_compat_events'},
+                          'request': {'request_common_events'}, 'transaction': {'transaction_common_events'}}
+                run_ids = [n['unique_id'] for n in results[command]]
+                if (set(models.values()) != set(contract['marts']) | common[contract['log_type']] or
+                        len(run_ids) != len(set(run_ids)) or set(run_ids) != set(models)):
+                    _hold('dbt exact run set mismatch')
+                on_built()
         manifest = json.loads((work / 'test' / 'manifest.json').read_text())['nodes']
         models = {n['name'] for n in manifest.values() if n['resource_type'] == 'model'}
         common = {'event': {'g0_common_events', 'g0_compat_events'},
@@ -432,45 +487,57 @@ class OpenMarts:
                 stream.write((project / name).read_text())
 
     @staticmethod
-    def _cleanup(conn, created, owner, source, candidate, contract):
-        from ingest.stage2_day_run import _write_transaction, _relations
+    def _inventory(cur, created, owner, source, contract):
+        from ingest.stage2_day_run import _relations
         from ingest.pg_publish import _schema_identities
         from .generate import OWNED_INPUTS
+        _schema_identities(cur, created, owner, '')
         allow_source = ({'silver_existing', 'silver_d20191001', 'silver_d20191002', 'silver_d20191003',
                          *OWNED_INPUTS} if contract['source_id'] == 'rees46' else {'events'})
         common = {'event': {'g0_common_events', 'g0_compat_events'},
                   'request': {'request_common_events'}, 'transaction': {'transaction_common_events'}}
         allow_candidate = set(contract['marts']) | common[contract['log_type']]
+        inventory = {}
+        for name, oid in created.items():
+            relations = _relations(cur, oid)
+            allow = allow_source if name == source else allow_candidate
+            objects = {t: r for t, r in relations.items() if r[0] != 'i'}
+            if not objects.keys() <= allow or any(kind not in ('r', 'v', 'i') or who != owner or persistence != 'p'
+                    for kind, _, who, persistence in relations.values()):
+                _hold('cleanup relation inventory not owned/allowlisted')
+            indexes = {r[1] for r in relations.values() if r[0] == 'i'}
+            tables = {r[1] for r in relations.values() if r[0] == 'r'}
+            parents = {}
+            if indexes:
+                cur.execute('SELECT indexrelid, indrelid FROM pg_catalog.pg_index '
+                            'WHERE indexrelid=ANY(%s::oid[])', (list(indexes),))
+                parents = dict(cur.fetchall())
+                if parents.keys() != indexes or not set(parents.values()) <= tables:
+                    _hold('cleanup index parent not owned')
+            inventory[name] = (relations, parents)
+        return inventory
+
+    @staticmethod
+    def _cleanup(conn, created, owner, source, candidate, contract, owned=None):
+        from ingest.stage2_day_run import _write_transaction
+        if owned is None or owned.keys() != created.keys():
+            _hold('cleanup creation inventory unknown')
         with _write_transaction(conn) as cur:
-            _schema_identities(cur, created, owner, '')
-            inventory = {}
-            for name, oid in created.items():
-                relations = _relations(cur, oid)
-                allow = allow_source if name == source else allow_candidate
-                objects = {t: r for t, r in relations.items() if r[0] != 'i'}
-                if not objects.keys() <= allow or any(kind not in ('r', 'v', 'i') or who != owner or persistence != 'p'
-                        for kind, _, who, persistence in relations.values()):
-                    _hold('cleanup relation inventory not owned/allowlisted')
-                indexes = {r[1] for r in relations.values() if r[0] == 'i'}
-                tables = {r[1] for r in relations.values() if r[0] == 'r'}
-                if indexes:
-                    cur.execute('SELECT indexrelid, indrelid FROM pg_catalog.pg_index '
-                                'WHERE indexrelid=ANY(%s::oid[])', (list(indexes),))
-                    parents = dict(cur.fetchall())
-                    if parents.keys() != indexes or not set(parents.values()) <= tables:
-                        _hold('cleanup index parent not owned')
-                inventory[name] = relations
+            if OpenMarts._inventory(cur, created, owner, source, contract) != owned:
+                _hold('cleanup relation OIDs/index parent inventory changed')
+            for name, (relations, _) in owned.items():
                 # Locking a G0 mapping view would also lock its public inputs.
-                owned_tables = sorted(t for t, r in relations.items() if r[0] == 'r')
-                if owned_tables:
+                tables = sorted(t for t, r in relations.items() if r[0] == 'r')
+                if tables:
                     cur.execute(sql.SQL('LOCK TABLE {} IN ACCESS EXCLUSIVE MODE').format(
-                        sql.SQL(',').join(sql.Identifier(name, table) for table in owned_tables)))
-            _schema_identities(cur, created, owner, '')
+                        sql.SQL(',').join(sql.Identifier(name, table) for table in tables)))
+            # Verify every schema and index attachment before the first DROP.
+            if OpenMarts._inventory(cur, created, owner, source, contract) != owned:
+                _hold('cleanup relation OIDs/index parent inventory changed')
             for name in (candidate, source):
-                if _relations(cur, created[name]) != inventory[name]:
-                    _hold('cleanup relation OIDs changed')
+                relations, _ = owned[name]
                 for kind, command in [('v', 'VIEW'), ('r', 'TABLE')]:
-                    names = [t for t, r in inventory[name].items() if r[0] == kind]
+                    names = [t for t, r in relations.items() if r[0] == kind]
                     if names:
                         cur.execute(sql.SQL('DROP ' + command + ' {} RESTRICT').format(
                             sql.SQL(',').join(sql.Identifier(name, t) for t in sorted(names))))
