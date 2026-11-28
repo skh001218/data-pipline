@@ -19,13 +19,18 @@ class MonthBoundary:
     previous_observed_value: int | None  # Evidence only, not a change or comparison result.
 
 
+def period_coverage(start: int, end: int, low: int, high: int) -> Literal['outside', 'partial', 'complete']:
+    """Classify half-open bounds by ordinal; this does not attest interior days."""
+    if end <= low or high <= start:
+        return 'outside'
+    return 'complete' if low <= start and end <= high else 'partial'
+
+
 def _coverage(month: date, low: int, high: int) -> Literal['outside', 'partial', 'complete']:
     # Ordinals keep the end exclusive without constructing a date past December 9999.
     start = month.toordinal()
     end = start + monthrange(month.year, month.month)[1]
-    if end <= low or high <= start:
-        return 'outside'
-    return 'complete' if low <= start and end <= high else 'partial'
+    return period_coverage(start, end, low, high)
 
 
 def inspect_month_windows(values: Mapping[date, int], *, observed_from: date,
