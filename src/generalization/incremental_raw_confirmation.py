@@ -127,8 +127,18 @@ def _checkpoint_bytes(position: int, version: str, binding: IncrementalStoreBind
     return json.dumps(record).encode("utf-8")
 
 
+class LocalIncrementalCheckpointStorageError(OSError):
+    """Report the last stored watermark in UTC epoch microseconds, if any."""
+
+    def __init__(self, last_confirmed_watermark_us: int | None):
+        self.reason = "incremental_checkpoint_storage_failed"
+        self.last_confirmed_watermark_us = last_confirmed_watermark_us
+        super().__init__(self.reason)
+
+
 def _write_checkpoint(root: Path, position: int, version: str, binding: IncrementalStoreBinding | None,
-                      *, before_replace: Callable[[], None] | None = None) -> None:
+                      *, before_replace: Callable[[], None] | None = None,
+                      last_confirmed_watermark_us: int | None = None) -> None:
     # Sync a private sibling before the single commit point. No fallible I/O
     # follows replacement; this is atomic for local reopen, not power-loss proof.
     temporary = None
@@ -144,11 +154,15 @@ def _write_checkpoint(root: Path, position: int, version: str, binding: Incremen
         os.replace(temporary, root / _CHECKPOINT)
         temporary = None
     except OSError:
-        raise OSError("incremental_checkpoint_storage_failed") from None
+        # Construct the safe error here but raise only after leaving the OS error handler.
+        failure = LocalIncrementalCheckpointStorageError(last_confirmed_watermark_us)
+    else:
+        return
     finally:
         if temporary is not None:
             with suppress(OSError):
                 temporary.unlink(missing_ok=True)
+    raise failure from None
 
 
 def _read_checkpoint(root: Path) -> tuple[int, str, IncrementalStoreBinding | None]:
@@ -397,7 +411,10 @@ class SyntheticIncrementalCapture:
             raise OSError("incremental_raw_readback_failed") from None
 
         # Only after reader exit verifies the full payload may its pointer become current.
-        _write_checkpoint(self.backend.root, position, version, binding, before_replace=before_replace)
+        # An initial watermark has no committed raw version and is not a saved position.
+        last_confirmed = self.watermark_us if self._confirmed_version is not None else None
+        _write_checkpoint(self.backend.root, position, version, binding, before_replace=before_replace,
+                          last_confirmed_watermark_us=last_confirmed)
         self._state = position, rows
         self._binding = binding
         self._confirmed_version = version

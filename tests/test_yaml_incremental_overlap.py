@@ -6,10 +6,28 @@ from unittest.mock import patch
 
 import pytest
 
+from generalization import incremental_raw_confirmation as storage
 from generalization.incremental_overlap import EventRow
 from generalization.incremental_raw_confirmation import LocalIncrementalRunReport, SyntheticIncrementalCapture
 from generalization.source_v2.confirmed_incremental import confirm_incremental_from_yaml
 from lake_io.raw_reader import RawIntegrityError, open_raw_container
+
+
+@contextmanager
+def refuse_checkpoint_replace(root):
+    # Leave lake_io replacements intact; inject failure only at this store's pointer.
+    replace = storage.os.replace
+    attempts = []
+    pointer = root / 'checkpoint.json'
+
+    def refuse(source, target):
+        if target == pointer:
+            attempts.append(target)
+            raise OSError('synthetic pointer write failure')
+        return replace(source, target)
+
+    with patch.object(storage.os, 'replace', side_effect=refuse):
+        yield attempts
 
 
 def test_yaml_overlap_changes_only_late_rows_and_rejects_before_consumption(tmp_path):
@@ -107,11 +125,43 @@ def test_yaml_overlap_changes_only_late_rows_and_rejects_before_consumption(tmp_
 
     failed_reports: list[LocalIncrementalRunReport] = []
     with patch('generalization.incremental_raw_confirmation.open_raw_container', side_effect=fail_at_read_exit):
-        with pytest.raises(OSError, match='^incremental_raw_batch_mismatch$'):
+        with pytest.raises(OSError, match='^incremental_raw_batch_mismatch$') as raw_failure:
             confirm_incremental_from_yaml(capture, canonical, table='app_events',
                                           visible=iter(visible), cut_us=cut, report=failed_reports.append)
-    assert failed_reports == []
+    assert vars(raw_failure.value) == {}
+    # Use a different candidate version: the failed readback can leave an unselected raw file.
+    # Fail just the checkpoint replacement after the real raw write and readback.
+    returns = []
+    with refuse_checkpoint_replace(root) as attempts:
+        with pytest.raises(OSError, match='^incremental_checkpoint_storage_failed$') as failure:
+            returns.append(confirm_incremental_from_yaml(
+                capture, canonical, table='app_events', visible=iter(visible), cut_us=cut + 2,
+                report=failed_reports.append,
+            ))
+        assert attempts == [root / 'checkpoint.json']
+    assert failed_reports == [] and returns == []
+    assert vars(failure.value) == {
+        'reason': 'incremental_checkpoint_storage_failed', 'last_confirmed_watermark_us': initial,
+    }
+    assert failure.value.__cause__ is None and failure.value.__context__ is None
     reopened = SyntheticIncrementalCapture.reopen(root)
     assert reopened.confirmed_rows() == (EventRow('seen', 25 * minute, data_origin='replay'),)
     assert reopened.watermark_us == initial and capture.watermark_us == initial
     assert ((root / 'checkpoint.json').read_bytes(), confirmed_bytes(reopened, start)) == before == starts[0]
+
+
+def test_incremental_checkpoint_failure_without_prior_confirmation(tmp_path):
+    root = tmp_path / 'first'
+    initial = 60_000_000
+    capture = SyntheticIncrementalCapture(root, watermark_us=initial)
+    reports: list[LocalIncrementalRunReport] = []
+    # A nonzero starting watermark is not evidence of an already saved checkpoint.
+    with refuse_checkpoint_replace(root) as attempts:
+        with pytest.raises(OSError, match='^incremental_checkpoint_storage_failed$') as failure:
+            capture.confirm([EventRow('first', initial)], cut_us=initial, overlap_minutes=1, report=reports.append)
+        assert attempts == [root / 'checkpoint.json']
+    assert vars(failure.value) == {
+        'reason': 'incremental_checkpoint_storage_failed', 'last_confirmed_watermark_us': None,
+    }
+    assert not reports and not (root / 'checkpoint.json').exists()
+    assert capture.watermark_us == initial and capture.confirmed_rows() == ()
