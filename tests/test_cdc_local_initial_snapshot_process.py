@@ -68,8 +68,10 @@ def test_initial_snapshot_reopens_in_child_before_any_changes(tmp_path, monkeypa
 
     with monkeypatch.context() as fault:
         fault.setattr(cdc_offline.os, 'replace', refuse_initial_pointer)
-        with pytest.raises(OSError, match='^cdc_local_checkpoint_storage_failed$'):
+        with pytest.raises(OSError, match='^cdc_local_checkpoint_storage_failed$') as initial_error:
             cdc_offline.OfflineCDC.start_local(failed, snapshot={'orders': rows}, checkpoint=10)
+        # An initial snapshot failure has no previous confirmed position to report.
+        assert type(initial_error.value) is OSError
     assert attempts == [10] and not (failed / 'checkpoint.json').exists()
 
     src = Path(__file__).resolve().parents[1] / 'src'

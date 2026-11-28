@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import pytest
 
+from generalization import cdc_offline
 from generalization import synthetic_source_replay as replay
 from generalization.cdc_offline import OfflineCDC
 from generalization.paid_event_extraction import TableEvent
@@ -61,12 +62,19 @@ def test_yaml_cdc_reopen_projects_order_correction_and_deletion(tmp_path):
     # A refused checkpoint replacement must not expose the staged DELETE, even after reopening.
     pointer = root / 'checkpoint.json'
     prior = pointer.read_bytes()
-    with patch('generalization.cdc_offline._write_position', side_effect=OSError('test-pointer-refusal')):
-        with pytest.raises(OSError, match='^test-pointer-refusal$'):
-            capture_replay_batch_from_yaml(session, raw, table='orders', plan=plan, checkpoint=token)
+    history = session.confirmed_changes('orders', 'cdc-target')
+    results = []
+    with patch.object(cdc_offline.os, 'replace', side_effect=OSError('test-pointer-refusal')) as replacement:
+        with pytest.raises(OSError, match='^cdc_local_checkpoint_storage_failed$') as failed:
+            results.append(capture_replay_batch_from_yaml(session, raw, table='orders', plan=plan, checkpoint=token))
+    # A failed commit must return neither the confirmation nor an advanced replay token.
+    assert results == [] and replacement.call_count == 1
+    assert vars(failed.value) == {'reason': 'cdc_local_checkpoint_storage_failed', 'last_confirmed_position': 3}
     assert pointer.read_bytes() == prior and session.checkpoint == 3 and events() == corrected
     session = OfflineCDC.reopen_local(root)
     assert session.checkpoint == 3 and events() == corrected
+    assert session.confirmed_replay_checkpoint() == token
+    assert session.confirmed_changes('orders', 'cdc-target') == history and history
     session, _ = confirm(session, 4, 1)
     assert events() == unaffected
     assert session.rows('orders') == [control_row]

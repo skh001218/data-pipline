@@ -73,8 +73,13 @@ def test_cdc_checkpoint_replace_failure_reopens_previous_confirmed_state(tmp_pat
 
     with monkeypatch.context() as fault:
         fault.setattr(cdc_offline.os, 'replace', refuse_replace)
-        with pytest.raises(OSError, match='^cdc_local_checkpoint_storage_failed$'):
-            session.capture_local(changes[1:])
+        results = []
+        with pytest.raises(OSError, match='^cdc_local_checkpoint_storage_failed$') as failed:
+            results.append(session.capture_local(changes[1:]))
+    # The exception exposes only a fixed reason and the previous confirmed position.
+    assert not results
+    assert vars(failed.value) == {'reason': 'cdc_local_checkpoint_storage_failed', 'last_confirmed_position': 30}
+    assert failed.value.__cause__ is None and failed.value.__context__ is None
     assert len(replacements) == 1 and position_file.read_bytes() == saved
     assert state(session) == previous
     reopened = assert_previous_confirmation()

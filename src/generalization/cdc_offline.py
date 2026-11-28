@@ -330,7 +330,16 @@ def _store_verified_raw(backend: LocalBackend, name: str, payload: bytes, *, ver
         raise OSError("cdc_local_confirmation_failed") from None
 
 
-def _write_position(root: Path, record: bytes) -> None:
+class LocalCDCCheckpointStorageError(OSError):
+    """A batch could not replace its checkpoint; only the previous position is confirmed."""
+
+    def __init__(self, last_confirmed_position: int):
+        self.reason = "cdc_local_checkpoint_storage_failed"
+        self.last_confirmed_position = last_confirmed_position
+        super().__init__(self.reason)
+
+
+def _write_position(root: Path, record: bytes, *, last_confirmed_position: int | None = None) -> None:
     # Sync the private sibling first. Replacement is the only commit point.
     temporary = None
     try:
@@ -344,7 +353,12 @@ def _write_position(root: Path, record: bytes) -> None:
         if temporary is not None:
             with suppress(OSError):
                 temporary.unlink(missing_ok=True)
-        raise OSError("cdc_local_checkpoint_storage_failed") from None
+        if last_confirmed_position is None:
+            raise OSError("cdc_local_checkpoint_storage_failed") from None
+    else:
+        return
+    # Raise outside the handler so the underlying OS error is not attached to the report.
+    raise LocalCDCCheckpointStorageError(last_confirmed_position) from None
 
 
 def _read_position(root: Path) -> bytes:
@@ -629,7 +643,7 @@ class LocalCDCSession:
         name, version, pointer = _prepare_local_history(self._backend, encoded, through, _binding)
         confirmed = _local_confirmation(name, version, prior, through, batch, len(confirmed_changes))
         new_state = trial_storage, trial, encoded, pointer, replay_plan_sha256
-        _write_position(root, pointer)
+        _write_position(root, pointer, last_confirmed_position=prior)
         self._state = new_state
         self._fresh_snapshot = False
         return confirmed
