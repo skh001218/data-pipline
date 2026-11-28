@@ -17,7 +17,11 @@ class EventRow:
         if (row.get("synthetic_only") is not True or row.get("op") != "INSERT"
                 or row.get("data_origin") != "replay"):
             raise ValueError("incremental_requires_replay_insert")
-        return cls(row["key"], row["due_us"], row["value"], "replay")
+        # A delivery deadline is never a fallback for missing source event time.
+        original_us = row.get("original_us")
+        if not _clock(original_us):
+            raise ValueError("invalid_incremental_replay_event_time")
+        return cls(row["key"], row["original_us"], row["value"], "replay")
 
 
 @dataclass(frozen=True)

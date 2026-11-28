@@ -61,8 +61,11 @@ def replay_after(plan: SyntheticReplay, checkpoint: dict[str, object] | None = N
             raise ValueError("replay_checkpoint_mismatch")
         position = seq
 
-    # Equal timestamps use the declared fixture order (sequence), including on resume.
+    # Keep the original fixture clock separate from the scheduled delivery clock.
+    # Equal planned timestamps use fixture order (sequence), including on resume.
     return tuple({"synthetic_only": True, "seq": index, "due_us": due[index - 1],
+                  "original_us": original_us,
                   "op": op, "key": key, "value": value, "data_origin": origin,
                   "checkpoint": {"schedule_sha256": digest, "seq": index}}
-                 for index, (_, op, key, value, origin) in enumerate(_ROWS, 1) if index > position)
+                 for index, (original_us, op, key, value, origin) in enumerate(_ROWS, 1)
+                 if index > position)

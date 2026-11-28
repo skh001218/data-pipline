@@ -138,6 +138,14 @@ class SyntheticIncrementalCapture:
     def watermark_us(self) -> int:
         return self._state[0]
 
+    def confirm_replay_inserts(self, visible: Iterable[dict], *, cut_us: int,
+                               overlap_minutes: int) -> tuple[str, str]:
+        """Confirm a caller-visible replay snapshot in the original event clock."""
+        # The simulated mutation stream (including its setup INSERT) belongs to CDC.
+        inserts = (EventRow.from_replay(row) for row in visible
+                   if row.get("op") == "INSERT" and row.get("data_origin") == "replay")
+        return self.confirm(inserts, cut_us=cut_us, overlap_minutes=overlap_minutes)
+
     def confirm(self, visible: Iterable[EventRow], *, cut_us: int,
                 overlap_minutes: int) -> tuple[str, str]:
         """Return raw name and content version only after verifying the saved bytes."""
