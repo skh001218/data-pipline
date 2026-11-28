@@ -7,6 +7,7 @@ that in-memory model; it does not write a restart checkpoint.
 The input field ``lsn`` is only a synthetic integer position, never a native LSN.
 Snapshot rows and changes must already belong to one consistent synthetic feed.
 """
+from collections.abc import Mapping
 from contextlib import suppress
 from copy import deepcopy
 from dataclasses import dataclass
@@ -21,6 +22,8 @@ from uuid import uuid4
 
 from lake_io import DatasetPolicy, LocalBackend, PathEscapeError
 from lake_io.raw_reader import RawIntegrityError, open_raw_container
+
+from .paid_event_extraction import PaidEvent, project_paid_events
 
 
 def _position(value):
@@ -396,6 +399,10 @@ class LocalCDCSession:
 
     def rows(self, table):
         return self._state[0].rows(table)
+
+    def paid_events(self, source_id: str, events_from: Mapping[str, str]) -> tuple[PaidEvent, ...]:
+        """Project only this session's confirmed synthetic orders, never trial rows."""
+        return project_paid_events(source_id, events_from, self.rows("orders"))
 
     def capture_local(self, changes) -> LocalCaptureConfirmation:
         """Verify the complete candidate, atomically replace the pointer, then adopt it."""
