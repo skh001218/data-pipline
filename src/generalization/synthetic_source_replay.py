@@ -27,6 +27,19 @@ _ORDER_ROWS = (
 )
 
 
+# This separate CDC plan explicitly stores the contract's business identifier beside the envelope key.
+_CONTRACT_ORDER_TABLE = "orders"
+_CONTRACT_ORDER_ROLE = "entity_state"
+_CONTRACT_ORDER_KEY = "order_id"
+_CONTRACT_ORDER_ID = "contract-order-1"
+_CONTRACT_ORDER_ROWS = (
+    (0, "INSERT", "cdc-fixture-order",
+     ((_CONTRACT_ORDER_KEY, _CONTRACT_ORDER_ID), ("status", "paid")), "replay"),
+    (4, "UPDATE", "cdc-fixture-order",
+     ((_CONTRACT_ORDER_KEY, _CONTRACT_ORDER_ID), ("status", "cancelled")), "simulated_change"),
+)
+
+
 # A separate schedule keeps the original order fixture and its saved tokens unchanged.
 _KEYED_ORDER_ROWS = (
     (0, "INSERT", "fixture-order-before",
@@ -67,10 +80,15 @@ class SyntheticReplay:
     table: str = "fixture_state"
     keyed_orders: bool = False
     include_mutations: bool = False
+    contract_orders: bool = False
 
 
 def _fixture(plan: SyntheticReplay) -> tuple[str, tuple]:
     # Keep the legacy namespace and rows unchanged so saved tokens remain valid.
+    if plan.contract_orders:
+        if plan.table == _CONTRACT_ORDER_TABLE and not plan.keyed_orders and not plan.include_mutations:
+            return "p2-synthetic-cdc-contract-orders-v1", _CONTRACT_ORDER_ROWS
+        raise ValueError("unsupported_synthetic_replay_table")
     if plan.include_mutations:
         if plan.keyed_orders and plan.table == "orders":
             return "p2-synthetic-keyed-order-mutations-replay-v1", _KEYED_ORDER_MUTATION_ROWS
@@ -114,6 +132,21 @@ def build_synthetic_order_replay(*, T0_us: int, num: int, den: int) -> Synthetic
     plan = SyntheticReplay(T0_us, num, den, table="orders")
     _schedule(plan, _ORDER_ROWS)
     return plan
+
+
+def build_synthetic_contract_order_replay(*, T0_us: int, num: int, den: int) -> SyntheticReplay:
+    """Select the CDC fixture with an explicit order_id and independent replay identity."""
+    plan = SyntheticReplay(T0_us, num, den, table=_CONTRACT_ORDER_TABLE, contract_orders=True)
+    _schedule(plan, _CONTRACT_ORDER_ROWS)
+    return plan
+
+
+def replay_cdc_declaration(plan: SyntheticReplay) -> tuple[str, str, str] | None:
+    """Expose only the selected fixture's declared table, CDC role, and source key."""
+    _, rows = _fixture(plan)
+    if rows is _CONTRACT_ORDER_ROWS:
+        return _CONTRACT_ORDER_TABLE, _CONTRACT_ORDER_ROLE, _CONTRACT_ORDER_KEY
+    return None
 
 
 def build_synthetic_keyed_order_replay(

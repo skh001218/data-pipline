@@ -448,6 +448,15 @@ class LocalCDCSession:
         """Extract declared events from the named table's confirmed synthetic rows."""
         return project_table_events(source_id, table, key=key, events_from=events_from, rows=self.rows(table))
 
+    def require_replay_target(self, table: str) -> None:
+        """Require a dedicated empty snapshot and verified history for this one table."""
+        history = json.loads(self._state[2])
+        # An undeclared or different empty table is not equivalent to the requested target.
+        if history["snapshot"] != {table: []} or any(
+            change["table"] != table for batch in history["batches"] for change in batch["changes"]
+        ):
+            raise ValueError("replay_cdc_storage_target_mismatch")
+
     def confirmed_replay_checkpoint(self) -> dict[str, object] | None:
         """Rebuild the producer token from the confirmed CDC state only."""
         _, consumer, encoded, _, stored_plan = self._state
