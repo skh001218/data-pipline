@@ -40,6 +40,27 @@ _CONTRACT_ORDER_ROWS = (
 )
 
 
+# The opt-in CDC scenario carries explicit UTC event fields, separate from replay offsets.
+_CONTRACT_EVENT_TARGET = (
+    (_CONTRACT_ORDER_KEY, "target-order"), ("created_at", "2026-01-01T00:00:01Z"),
+    ("paid_at", "2026-01-01T00:00:02Z"), ("cancelled_at", "2026-01-01T00:00:04Z"),
+)
+_CONTRACT_EVENT_CONTROL = (
+    (_CONTRACT_ORDER_KEY, "control-order"), ("created_at", "2026-01-02T00:00:01Z"),
+    ("paid_at", "2026-01-02T00:00:02Z"), ("cancelled_at", "2026-01-02T00:00:04Z"),
+)
+_CONTRACT_EVENT_CORRECTION = tuple(
+    (field, "2026-01-01T00:00:03Z" if field == "paid_at" else value)
+    for field, value in _CONTRACT_EVENT_TARGET
+)
+_CONTRACT_ORDER_EVENT_ROWS = (
+    (0, "INSERT", "cdc-target", _CONTRACT_EVENT_TARGET, "replay"),
+    (1, "INSERT", "cdc-control", _CONTRACT_EVENT_CONTROL, "replay"),
+    (2, "UPDATE", "cdc-target", _CONTRACT_EVENT_CORRECTION, "replay"),
+    (3, "DELETE", "cdc-target", None, "simulated_change"),
+)
+
+
 # A separate schedule keeps the original order fixture and its saved tokens unchanged.
 _KEYED_ORDER_ROWS = (
     (0, "INSERT", "fixture-order-before",
@@ -81,10 +102,16 @@ class SyntheticReplay:
     keyed_orders: bool = False
     include_mutations: bool = False
     contract_orders: bool = False
+    contract_order_events: bool = False
 
 
 def _fixture(plan: SyntheticReplay) -> tuple[str, tuple]:
     # Keep the legacy namespace and rows unchanged so saved tokens remain valid.
+    if plan.contract_order_events:
+        if (plan.contract_orders and plan.table == _CONTRACT_ORDER_TABLE
+                and not plan.keyed_orders and not plan.include_mutations):
+            return "p2-synthetic-cdc-contract-order-events-v1", _CONTRACT_ORDER_EVENT_ROWS
+        raise ValueError("unsupported_synthetic_replay_table")
     if plan.contract_orders:
         if plan.table == _CONTRACT_ORDER_TABLE and not plan.keyed_orders and not plan.include_mutations:
             return "p2-synthetic-cdc-contract-orders-v1", _CONTRACT_ORDER_ROWS
@@ -134,17 +161,21 @@ def build_synthetic_order_replay(*, T0_us: int, num: int, den: int) -> Synthetic
     return plan
 
 
-def build_synthetic_contract_order_replay(*, T0_us: int, num: int, den: int) -> SyntheticReplay:
-    """Select the CDC fixture with an explicit order_id and independent replay identity."""
-    plan = SyntheticReplay(T0_us, num, den, table=_CONTRACT_ORDER_TABLE, contract_orders=True)
-    _schedule(plan, _CONTRACT_ORDER_ROWS)
+def build_synthetic_contract_order_replay(
+    *, T0_us: int, num: int, den: int, include_events: bool = False,
+) -> SyntheticReplay:
+    """Keep the state-only CDC example by default; opt into the event mutation lifecycle."""
+    plan = SyntheticReplay(T0_us, num, den, table=_CONTRACT_ORDER_TABLE, contract_orders=True,
+                           contract_order_events=include_events)
+    _, rows = _fixture(plan)
+    _schedule(plan, rows)
     return plan
 
 
 def replay_cdc_declaration(plan: SyntheticReplay) -> tuple[str, str, str] | None:
     """Expose only the selected fixture's declared table, CDC role, and source key."""
     _, rows = _fixture(plan)
-    if rows is _CONTRACT_ORDER_ROWS:
+    if rows is _CONTRACT_ORDER_ROWS or rows is _CONTRACT_ORDER_EVENT_ROWS:
         return _CONTRACT_ORDER_TABLE, _CONTRACT_ORDER_ROLE, _CONTRACT_ORDER_KEY
     return None
 
