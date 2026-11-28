@@ -7,12 +7,17 @@ that in-memory model; it does not write a restart checkpoint.
 The input field ``lsn`` is only a synthetic integer position, never a native LSN.
 Snapshot rows and changes must already belong to one consistent synthetic feed.
 """
+from contextlib import suppress
 from copy import deepcopy
 from dataclasses import dataclass
 from hashlib import sha256
 import json
+import os
+import re
+import stat
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from uuid import uuid4
 
 from lake_io import DatasetPolicy, LocalBackend, PathEscapeError
 from lake_io.raw_reader import RawIntegrityError, open_raw_container
@@ -195,6 +200,16 @@ class OfflineCDC:
         self._pending, self._receipt = batch, None
         return batch
 
+    @classmethod
+    def start_local(cls, root: Path, *, snapshot, checkpoint: int) -> "LocalCDCSession":
+        """Initialize an isolated fixture; the first confirmed batch saves its position."""
+        return LocalCDCSession(root, snapshot=snapshot, checkpoint=checkpoint)
+
+    @classmethod
+    def reopen_local(cls, root: Path) -> "LocalCDCSession":
+        """Restore a previously confirmed local fixture through the verified raw reader."""
+        return LocalCDCSession.reopen(root)
+
     def capture_local(self, changes, *, root: Path) -> LocalCaptureConfirmation:
         """Confirm one batch in a fresh private local root before applying it.
 
@@ -209,26 +224,15 @@ class OfflineCDC:
         # Preserve the full staged after-images and bind them to both positions.
         payload = _serial({"from_position": prior, "through_position": batch._through,
                            "changes": json.loads(batch._events)}).encode("utf-8")
-        version = sha256(payload).hexdigest()
         name = "changes.json"
         try:
-            root = root.resolve()
-            if root.is_relative_to(Path("/mnt")):
-                raise ValueError("synthetic CDC root requires a local Linux filesystem")
+            root = _local_root(root)
             root.mkdir(mode=0o700, exist_ok=False)
-            backend = LocalBackend(root, policy=DatasetPolicy("fault_test", batch_id="c" * 64))
-            with NamedTemporaryFile(dir=root.parent) as source:
-                source.write(payload)
-                source.flush()
-                backend.ingest_raw(source.name, name, expected_sha256=version)
+            backend = _local_backend(root)
         except (OSError, PathEscapeError):
             raise OSError("cdc_local_storage_failed") from None
-        try:
-            with open_raw_container(backend, name, version) as raw:
-                if raw.read(len(payload) + 1) != payload:
-                    raise RawIntegrityError("synthetic CDC batch differs")
-        except (OSError, PathEscapeError):
-            raise OSError("cdc_local_confirmation_failed") from None
+        version = sha256(payload).hexdigest()
+        _store_verified_raw(backend, name, payload, version=version)
 
         # Reader exit verifies the file again. Only then mutate the retained sink.
         self.advance(self._storage.persist(batch))
@@ -245,3 +249,186 @@ class OfflineCDC:
         self._checkpoint = confirmation._batch._through
         self._storage._acknowledged = self._checkpoint
         self._pending, self._receipt = None, None
+
+
+_CHECKPOINT = "checkpoint.json"
+_LOCAL_BATCH_BYTES = 1 << 20  # This path is only for small synthetic fixtures.
+_POSITION_BYTES = 256
+_NAME = re.compile(r"cdc-[0-9a-f]{32}\.json")
+_VERSION = re.compile(r"[0-9a-f]{64}")
+
+
+def _local_root(root: Path) -> Path:
+    resolved = root.resolve()
+    if resolved.is_relative_to(Path("/mnt")):
+        raise ValueError("synthetic CDC root requires a local Linux filesystem")
+    return resolved
+
+
+def _local_backend(root: Path) -> LocalBackend:
+    return LocalBackend(root, policy=DatasetPolicy("fault_test", batch_id="c" * 64))
+
+
+def _store_verified_raw(backend: LocalBackend, name: str, payload: bytes, *, version: str) -> None:
+    # Share #204's immutable write, full-byte readback, and reader-exit verification.
+    try:
+        with NamedTemporaryFile(dir=backend.root.parent) as source:
+            source.write(payload)
+            source.flush()
+            backend.ingest_raw(source.name, name, expected_sha256=version)
+    except (OSError, PathEscapeError):
+        raise OSError("cdc_local_storage_failed") from None
+    try:
+        with open_raw_container(backend, name, version) as raw:
+            if raw.read(len(payload) + 1) != payload:
+                raise RawIntegrityError("synthetic CDC batch differs")
+    except (OSError, PathEscapeError):
+        raise OSError("cdc_local_confirmation_failed") from None
+
+
+def _write_position(root: Path, record: bytes) -> None:
+    # Sync the private sibling first. Replacement is the only commit point.
+    temporary = None
+    try:
+        with NamedTemporaryFile(dir=root, prefix=".checkpoint-", delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(record)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, root / _CHECKPOINT)
+    except OSError:
+        if temporary is not None:
+            with suppress(OSError):
+                temporary.unlink(missing_ok=True)
+        raise OSError("cdc_local_checkpoint_storage_failed") from None
+
+
+def _read_position(root: Path) -> bytes:
+    # Never follow a checkpoint symlink or block reading a special file.
+    fd = os.open(root / _CHECKPOINT, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError("invalid checkpoint file")
+        record = stream.read(_POSITION_BYTES + 1)
+    if len(record) > _POSITION_BYTES:
+        raise ValueError("invalid checkpoint file")
+    return record
+
+
+class LocalCDCSession:
+    """Single-writer synthetic CDC session backed by one verified history per position."""
+
+    def __init__(self, root: Path, *, snapshot, checkpoint: int):
+        initial = _serial({"snapshot": snapshot, "initial_position": checkpoint, "batches": []})
+        storage, consumer = self._replay(json.loads(initial))
+        root = _local_root(root)
+        root.mkdir(mode=0o700, exist_ok=False)
+        self._backend = _local_backend(root)
+        self._state = storage, consumer, initial, None
+
+    @staticmethod
+    def _replay(history):
+        # Rebuild a private sink through the normal CDC validation/receipt rules.
+        if type(history) is not dict or set(history) != {"snapshot", "initial_position", "batches"}:
+            raise ValueError("invalid CDC history")
+        if type(history["batches"]) is not list:
+            raise ValueError("invalid CDC history batches")
+        position = _position(history["initial_position"])
+        storage = CDCStorage(snapshot=history["snapshot"], checkpoint=position)
+        consumer = OfflineCDC(storage, checkpoint=position)
+        for envelope in history["batches"]:
+            if type(envelope) is not dict or set(envelope) != {"from_position", "through_position", "changes"}:
+                raise ValueError("invalid CDC batch envelope")
+            if (_position(envelope["from_position"]) != consumer.checkpoint
+                    or type(envelope["changes"]) is not list):
+                raise ValueError("CDC batch prefix mismatch")
+            batch = consumer.stage(envelope["changes"])
+            if batch._through != _position(envelope["through_position"]):
+                raise ValueError("CDC batch position mismatch")
+            consumer.advance(storage.persist(batch))
+        return storage, consumer
+
+    @classmethod
+    def reopen(cls, root: Path) -> "LocalCDCSession":
+        """Open only the selected raw version and expose no partial replay."""
+        try:
+            resolved = _local_root(root)
+            info = resolved.stat()
+            if (resolved != root.absolute() or not stat.S_ISDIR(info.st_mode)
+                    or info.st_uid != os.getuid() or info.st_mode & 0o077):
+                raise ValueError("private synthetic CDC root required")
+            pointer = _read_position(resolved)
+            record = json.loads(pointer)
+            if type(record) is not dict or set(record) != {"name", "version", "position"}:
+                raise ValueError("invalid checkpoint record")
+            name, version = record["name"], record["version"]
+            position = _position(record["position"])
+            if (type(name) is not str or not _NAME.fullmatch(name)
+                    or type(version) is not str or not _VERSION.fullmatch(version)
+                    or _serial(record).encode("utf-8") != pointer):
+                raise ValueError("invalid checkpoint identity")
+            backend = _local_backend(resolved)
+            with open_raw_container(backend, name, version) as raw:
+                payload = raw.read(_LOCAL_BATCH_BYTES + 1)
+                if len(payload) > _LOCAL_BATCH_BYTES:
+                    raise ValueError("synthetic CDC history too large")
+            history = json.loads(payload)
+            encoded = _serial(history)
+            if encoded.encode("utf-8") != payload:
+                raise ValueError("invalid CDC history encoding")
+            storage, consumer = cls._replay(history)
+            if not history["batches"] or consumer.checkpoint != position:
+                raise ValueError("checkpoint and raw positions differ")
+        except (OSError, PathEscapeError, ValueError, TypeError, RecursionError):
+            raise OSError("cdc_local_checkpoint_restore_failed") from None
+        session = cls.__new__(cls)
+        session._backend = backend
+        session._state = storage, consumer, encoded, pointer
+        return session
+
+    @property
+    def checkpoint(self) -> int:
+        return self._state[1].checkpoint
+
+    @property
+    def applied_count(self) -> int:
+        return self._state[0].applied_count
+
+    def rows(self, table):
+        return self._state[0].rows(table)
+
+    def capture_local(self, changes) -> LocalCaptureConfirmation:
+        """Verify the complete candidate, atomically replace the pointer, then adopt it."""
+        storage, consumer, encoded, previous = self._state
+        root = self._backend.root
+        try:
+            current = _read_position(root)
+        except FileNotFoundError:
+            current = None
+        if current != previous:
+            raise ValueError("stale local CDC session; reopen required")
+
+        # Apply only to an isolated copy; pointer failure cannot mutate confirmed rows.
+        trial_storage = deepcopy(storage)
+        trial = OfflineCDC(trial_storage, checkpoint=consumer.checkpoint)
+        batch = trial.stage(changes)
+        trial.advance(trial_storage.persist(batch))
+        history = json.loads(encoded)
+        history["batches"].append({"from_position": consumer.checkpoint,
+                                   "through_position": trial.checkpoint,
+                                   "changes": json.loads(batch._events)})
+        encoded = _serial(history)
+        payload = encoded.encode("utf-8")
+        if len(payload) > _LOCAL_BATCH_BYTES:
+            raise ValueError("synthetic CDC history too large")
+        name = f"cdc-{uuid4().hex}.json"
+        version = sha256(payload).hexdigest()
+        pointer = _serial({"name": name, "version": version, "position": trial.checkpoint}).encode("utf-8")
+        if len(pointer) > _POSITION_BYTES:
+            raise ValueError("synthetic CDC position record too large")
+        _store_verified_raw(self._backend, name, payload, version=version)
+        confirmed = LocalCaptureConfirmation(name, version, trial.checkpoint, batch.replay_duplicates)
+        new_state = trial_storage, trial, encoded, pointer
+        _write_position(root, pointer)
+        self._state = new_state
+        return confirmed
