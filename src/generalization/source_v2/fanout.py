@@ -44,6 +44,12 @@ _REF = r'[^\s.]+\.[^\s.]+'
 _RELATIONSHIP = re.compile(rf'\s*({_REF})\s*->\s*({_REF})\s*')
 
 
+def relationship_endpoints(declaration: str) -> tuple[str, str] | None:
+    """Parse declared endpoints without interpreting the arrow as data evidence."""
+    match = _RELATIONSHIP.fullmatch(declaration) if isinstance(declaration, str) else None
+    return (match[1], match[2]) if match is not None else None
+
+
 def decide_fanout(relationships, path, *, measure_table=None, target_table=None,
                   measure_side_proven=False, path_resolved_unique=False):
     """Inspect one measure and one explicitly resolved, ordered traversal.
@@ -76,10 +82,10 @@ def decide_fanout(relationships, path, *, measure_table=None, target_table=None,
         if index < 0 or index >= len(relationships):
             return unknown(f'path[{i}]:undeclared_edge')
         declaration = relationships[index]
-        match = _RELATIONSHIP.fullmatch(declaration) if isinstance(declaration, str) else None
-        if not match:
+        endpoints = relationship_endpoints(declaration)
+        if endpoints is None:
             return unknown(f'path[{i}]:unresolved_declaration')
-        left, right = match.groups()
+        left, right = endpoints
         if left == right:
             return unknown(f'path[{i}]:ambiguous_direction')
         if (step.from_endpoint, step.to_endpoint) == (left, right):

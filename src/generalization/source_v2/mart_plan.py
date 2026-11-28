@@ -1,8 +1,10 @@
 """Preview declared v19 marts and render supported synthetic SQL without execution."""
 
+from collections import deque
 from dataclasses import asdict
 
 from . import daily_aggregate, object_rank
+from .fanout import Step, decide_fanout, relationship_endpoints
 from .mart_identity import mart_definition_identities
 
 
@@ -16,6 +18,47 @@ def _measure(config, name, path):
     # In particular, neither actors nor orders implies a source or an alias.
     return ({'name': name, 'source_tables': [], 'binding': 'unconfirmed'},
             {'path': path, 'reason': 'measure_binding_unconfirmed'})
+
+
+def _declared_traversal(relationships, tables, source, target):
+    # Treat either direction as a competing traversal; arrows prove no multiplicity.
+    graph: dict[str, list[tuple[str, Step]]] = {table: [] for table in tables}
+    for index, declaration in enumerate(relationships):
+        endpoints = relationship_endpoints(declaration)
+        if endpoints is None:
+            return (), 'declared_join_endpoint_unconfirmed'
+        left, right = endpoints
+        origin, destination = left.split('.')[0], right.split('.')[0]
+        if origin not in graph or destination not in graph:
+            return (), 'declared_join_endpoint_unconfirmed'
+        if origin != destination:
+            graph[origin].append((destination, Step(index, left, right)))
+            graph[destination].append((origin, Step(index, right, left)))
+
+    def find_without(excluded=None):
+        # Breadth-first reachability records at most one predecessor per table.
+        parents: dict[str, tuple[str, Step] | None] = {source: None}
+        queue = deque([source])
+        while queue and target not in parents:
+            current = queue.popleft()
+            for neighbor, step in graph[current]:
+                if step.relationship_index != excluded and neighbor not in parents:
+                    parents[neighbor] = (current, step)
+                    queue.append(neighbor)
+        path = []
+        cursor = target
+        while (parent := parents.get(cursor)) is not None:
+            cursor, step = parent
+            path.append(step)
+        return tuple(reversed(path))
+
+    path = find_without()
+    if not path:
+        return (), 'declared_join_path_missing'
+    # Any different simple route omits an edge of this route. Check that before display.
+    if any(find_without(step.relationship_index) for step in path):
+        return (), 'declared_join_path_ambiguous'
+    return path, None
 
 
 def preview_marts(config, validation):
@@ -77,6 +120,25 @@ def preview_marts(config, validation):
                      unresolved=unresolved)
         if dims:
             entry['checks_required'].append('join_path_and_multiplicity')
+            # This output field represents one common traversal, not per-measure guesses.
+            anchors = {tuple(measure['source_tables']) for measure in measures}
+            if (identity is not None and len(dims) == 1 and len(dim_tables) == 1
+                    and len(anchors) == 1 and len(next(iter(anchors))) == 1):
+                (source,) = next(iter(anchors))
+                (target,) = dim_tables
+                if source != target:
+                    relationships = config.get('relationships', [])
+                    steps, hold = _declared_traversal(relationships, config['tables'], source, target)
+                    if hold is not None:
+                        unresolved.append({'path': f'{path}.by[0]', 'reason': hold})
+                    else:
+                        # Supply no data evidence, including for the declared event-time edge.
+                        decision = decide_fanout(relationships, steps, measure_table=source,
+                                                 target_table=target, measure_side_proven=True,
+                                                 path_resolved_unique=True)
+                        entry.update(join_path=[{'from': step.from_endpoint, 'to': step.to_endpoint}
+                                                for step in steps], join_path_scope='declared_only',
+                                     join_data_check=asdict(decision))
         # Only the existing daily generator determines its fixture's supported shape.
         # Rendering never invokes the candidate runner: data checks remain pending.
         if identity is None or dims or mart['grains'] != ['day']:

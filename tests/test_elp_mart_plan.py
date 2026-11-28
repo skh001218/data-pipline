@@ -63,3 +63,31 @@ def test_unspecified_ratio_payload_is_held_by_existing_validator(tmp_path):
     assert code == 2 and not report['execution_ready'] and report['marts'] == []
     assert {item['path'] for item in report['errors'] if item['reason'].startswith('unresolved:')} == {
         'marts[0].numerator', 'marts[0].denominator'}
+
+
+def test_declares_only_unique_bound_join_path(tmp_path):
+    # Keep the canonically declared revenue binding; do not infer actors or orders.
+    raw = _example().replace(b'measures: [actors, revenue, orders]', b'measures: [revenue]', 1)
+    code, report = _plan(tmp_path, raw)
+    entry = report['marts'][0]
+    assert code == 3 and report['configuration_valid'] is True
+    assert entry['join_path'] == [
+        {'from': 'order_items.order_id', 'to': 'orders.order_id'},
+        {'from': 'orders.customer_id', 'to': 'customers.customer_id'},
+    ]
+    assert entry['join_path_scope'] == 'declared_only'
+    assert entry['join_data_check']['status'] == 'unknown'
+    assert {'path[0]:missing_cardinality_proof', 'path[1]:missing_key_proof',
+            'path[1]:unresolved_scd2_match'} <= set(entry['join_data_check']['reasons'])
+    assert entry['generated_sql'] is None and entry['execution_ready'] is report['execution_ready'] is False
+
+    # An extra competing declared edge is not permission to pick a shorter route.
+    ambiguous = raw.replace(b'relationships:\n', b'relationships:\n  - order_items.order_id -> customers.customer_id\n', 1)
+    disconnected = raw.replace(b'  - orders.customer_id     -> customers.customer_id\n', b'', 1)
+    for candidate, reason in ((ambiguous, 'declared_join_path_ambiguous'),
+                              (disconnected, 'declared_join_path_missing')):
+        code, report = _plan(tmp_path, candidate)
+        entry = report['marts'][0]
+        assert code == 3 and report['configuration_valid'] is True
+        assert entry['join_path'] is entry['generated_sql'] is None and entry['execution_ready'] is False
+        assert {'path': 'marts[0].by[0]', 'reason': reason} in entry['unresolved']
