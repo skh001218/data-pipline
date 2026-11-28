@@ -79,14 +79,23 @@ def project_order_events(source_id: str, events_from: Mapping[str, str],
     return _project_events(source_id, 'orders', 'key', columns, rows, OrderEvent)
 
 
-def project_table_events(source_id: str, table: str, *, key: str, events_from: Mapping[str, str],
-                         rows: Iterable[Mapping[str, object]]) -> tuple[TableEvent, ...]:
-    """Validate the minimal parsed declaration and use only its literal field names."""
+def validate_table_event_declaration(source_id: str, table: str, *, key: str,
+                                     events_from: Mapping[str, str]) -> tuple[tuple[str, str], ...]:
+    """Check the offline extractor's supported subset without touching rows."""
     if not _segment(table) or not _segment(key) or not isinstance(events_from, Mapping):
         raise ValueError('table_event_declaration_unconfirmed')
     columns = tuple(events_from.items())
     if not columns or any(not _segment(action) or not _segment(column) for action, column in columns):
         raise ValueError('table_event_declaration_unconfirmed')
+    if not _segment(source_id):
+        raise ValueError('invalid_synthetic_event_source')
+    return columns
+
+
+def project_table_events(source_id: str, table: str, *, key: str, events_from: Mapping[str, str],
+                         rows: Iterable[Mapping[str, object]]) -> tuple[TableEvent, ...]:
+    """Use only the literal field names in the validated declaration."""
+    columns = validate_table_event_declaration(source_id, table, key=key, events_from=events_from)
     return _project_events(source_id, table, key, columns, rows, TableEvent)
 
 
