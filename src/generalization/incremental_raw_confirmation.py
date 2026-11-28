@@ -1,7 +1,7 @@
 """Verify a staged incremental batch in a fresh, synthetic-only local raw store."""
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import suppress
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from datetime import date
 from hashlib import sha256
 import json
@@ -14,11 +14,35 @@ from tempfile import NamedTemporaryFile
 from lake_io import DatasetPolicy, LocalBackend, PathEscapeError
 from lake_io.raw_reader import RawIntegrityError, open_raw_container
 
-from .incremental_overlap import EventRow, KeyComparison, _clock, recover_missing_dates, stage_overlap
+from .incremental_overlap import (
+    EventRow, KeyComparison, _clock, compare_keys, recover_missing_dates, stage_overlap,
+)
 
 
 _CHECKPOINT = "checkpoint.json"
 _VERSION = re.compile(r"[0-9a-f]{64}")
+_UTC_DAY_US = 86_400_000_000
+_EPOCH_DAY = date(1970, 1, 1)
+
+
+@dataclass(frozen=True)
+class LocalDayKeyAudit:
+    """Structured local key discrepancy for one explicitly selected UTC day."""
+
+    day: date
+    comparison: KeyComparison
+
+
+def _partition_utc_day(rows: tuple[EventRow, ...], day: date) -> tuple[list[EventRow], list[EventRow]]:
+    # Select the half-open UTC day without converting through a local clock.
+    if type(day) is not date:
+        raise ValueError("incremental_recovery_utc_date_required")
+    start = (day - _EPOCH_DAY).days * _UTC_DAY_US
+    end = start + _UTC_DAY_US
+    selected, retained = [], []
+    for row in rows:
+        (selected if start <= row.event_us < end else retained).append(row)
+    return selected, retained
 
 
 def _payload(prior: int, next_position: int, rows: tuple[EventRow, ...]) -> bytes:
@@ -146,6 +170,36 @@ class SyntheticIncrementalCapture:
         inserts = (EventRow.from_replay(row) for row in visible
                    if row.get("op") == "INSERT" and row.get("data_origin") == "replay")
         return self.confirm(inserts, cut_us=cut_us, overlap_minutes=overlap_minutes)
+
+    def audit_local_day(self, day: date, source_keys: Iterable[str] | None) -> LocalDayKeyAudit:
+        """Compare only the chosen UTC day's full inventory without rereading or writing."""
+        selected, _ = _partition_utc_day(self._state[1], day)
+        return LocalDayKeyAudit(day, compare_keys(selected, source_keys))
+
+    def recover_local_day(
+        self, day: date, source_keys: Iterable[str] | None, *,
+        reread_day: Callable[[date], Iterable[EventRow]],
+    ) -> tuple[KeyComparison, tuple[str, str] | None]:
+        """Attempt one repair of the selected day; keep the other days and the cut."""
+        state = self._state
+        saved, rows = state
+        selected, retained = _partition_utc_day(rows, day)
+        keys = None if source_keys is None else tuple(source_keys)
+        # Validate the inventory before mapping it to a day so duplicate keys are not lost.
+        comparison = compare_keys(selected, keys)
+        if keys is None or comparison.unexpected or not comparison.missing:
+            return comparison, None
+        repair = recover_missing_dates(
+            selected, dict.fromkeys(keys, day), saved_watermark_us=saved, reread_day=reread_day,
+        )
+        if self._state is not state:
+            raise ValueError("incremental_recovery_state_changed")
+        if repair.candidate_rows is None:
+            return repair.comparison, None
+        # Revalidate the joined snapshot to reject cross-day collisions; do not reread other days.
+        full = stage_overlap((*retained, *repair.candidate_rows), (), watermark_us=saved,
+                             cut_us=saved, overlap_minutes=1)
+        return repair.comparison, self._confirm_rows(saved, saved, full.rows)
 
     def recover_local(
         self, source_days: Mapping[str, date] | None, *,
