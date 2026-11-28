@@ -7,7 +7,7 @@ from unittest.mock import patch
 import pytest
 
 from generalization.cdc_offline import OfflineCDC
-from generalization.source_v2.confirmed_cdc import capture_replay_batch_from_yaml
+from generalization.source_v2.confirmed_cdc import LocalCDCNoChangesReport, capture_replay_batch_from_yaml
 from generalization.synthetic_source_replay import build_synthetic_contract_order_replay, build_synthetic_order_replay
 from lake_io import LocalBackend
 from lake_io.raw_reader import open_raw_container
@@ -109,3 +109,37 @@ def test_yaml_cdc_confirmation_reports_injected_slot_measurements(tmp_path, lag,
     with open_raw_container(session._backend, confirmation.name, confirmation.version) as stream:
         assert not {'slot_lag_bytes', 'retained_wal_bytes', 'retained_wal_warning'} & json.load(stream).keys()
     assert OfflineCDC.reopen_local(root).checkpoint == 1
+
+    # Exhaust the real replay, then verify reporting does not create another batch.
+    reports: list[LocalCDCNoChangesReport] = []
+    finished = capture_replay_batch_from_yaml(
+        session, raw, table='orders', plan=plan, report_no_changes=reports.append,
+    )
+    assert finished is not None and not reports
+    final, final_token = finished
+    assert final.position > 1 and final.position == final_token['seq']
+    pointer = root / 'checkpoint.json'
+    saved_pointer = pointer.read_bytes()
+    with open_raw_container(session._backend, final.name, final.version) as stream:
+        saved_raw = stream.read()
+    session = OfflineCDC.reopen_local(root)
+    saved_rows = session.rows('orders')
+    with (patch.object(LocalBackend, 'ingest_raw') as write,
+          patch('generalization.cdc_offline._write_position') as replace_pointer):
+        assert capture_replay_batch_from_yaml(session, raw, table='orders', plan=plan) is None
+        assert capture_replay_batch_from_yaml(
+            session, raw, table='orders', plan=plan, slot_lag_bytes=lag,
+            retained_wal_bytes=retained, retained_wal_threshold_bytes=threshold,
+            report_no_changes=reports.append,
+        ) is None
+        write.assert_not_called()
+        replace_pointer.assert_not_called()
+    assert [asdict(report) for report in reports] == [dict(
+        table='orders', position=final.position, slot_lag_bytes=lag,
+        retained_wal_bytes=retained, retained_wal_warning=warning,
+    )]
+    reopened = OfflineCDC.reopen_local(root)
+    assert reopened.checkpoint == final.position and reopened.rows('orders') == saved_rows
+    assert pointer.read_bytes() == saved_pointer
+    with open_raw_container(reopened._backend, final.name, final.version) as stream:
+        assert stream.read() == saved_raw
