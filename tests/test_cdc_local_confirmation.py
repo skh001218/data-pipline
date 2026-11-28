@@ -1,0 +1,71 @@
+"""Exercise the public local confirmation boundary with real synthetic files."""
+from contextlib import contextmanager
+import hashlib
+import json
+
+import pytest
+
+from generalization import cdc_offline
+from lake_io import DatasetPolicy, LocalBackend
+from lake_io.raw_reader import RawIntegrityError, open_raw_container
+from test_cdc_offline import capture, full_cdc, setup
+
+
+def test_cdc_local_confirmation_preserves_rows_and_position_on_io_failure(tmp_path, capture, monkeypatch):
+    storage, consumer = setup(capture)
+    changes = capture['changes']
+    root = tmp_path / 'confirmed'
+    receipt = consumer.capture_local(changes[:2], root=root)
+    assert (consumer.checkpoint, storage.applied_count, storage.rows('orders')) == (
+        30, 2, full_cdc(capture, 30),
+    )
+    assert receipt.position == 30
+
+    def read_confirmed():
+        # Verify independently that the receipt pins the complete input rows and both positions.
+        backend = LocalBackend(root, policy=DatasetPolicy("fault_test", batch_id="c" * 64))
+        with open_raw_container(backend, receipt.name, receipt.version) as raw:
+            payload = raw.read()
+        assert hashlib.sha256(payload).hexdigest() == receipt.version
+        assert json.loads(payload) == {'from_position': 10, 'through_position': 30,
+                                       'changes': changes[:2]}
+        return payload
+
+    confirmed = read_confirmed()
+    real_ingest = LocalBackend.ingest_raw
+
+    def wrong_bytes(backend, source, name, *, expected_sha256):
+        wrong = tmp_path / 'wrong.json'
+        wrong.write_bytes(b'{"changes":[]}')
+        return real_ingest(backend, wrong, name)
+
+    def fail_write(*args, **kwargs):
+        raise OSError('synthetic write failure')
+
+    @contextmanager
+    def fail_at_read_exit(backend, name, version):
+        # The real file is opened and consumed, but the final check refuses it.
+        with open_raw_container(backend, name, version) as raw:
+            yield raw
+        raise RawIntegrityError('synthetic exit verification failure')
+
+    for case, target, method, fault, reason in (
+        ('write', LocalBackend, 'ingest_raw', fail_write, 'cdc_local_storage_failed'),
+        ('wrong-version', LocalBackend, 'ingest_raw', wrong_bytes, 'cdc_local_confirmation_failed'),
+        ('late-read', cdc_offline, 'open_raw_container', fail_at_read_exit, 'cdc_local_confirmation_failed'),
+    ):
+        with monkeypatch.context() as faults:
+            faults.setattr(target, method, fault)
+            with pytest.raises(OSError, match=f'^{reason}$'):
+                consumer.capture_local(changes[1:], root=tmp_path / case)
+        assert (consumer.checkpoint, storage.applied_count, storage.rows('orders')) == (
+            30, 2, full_cdc(capture, 30),
+        )
+        assert read_confirmed() == confirmed
+
+    # A new explicit caller invocation (not an automatic retry) can advance.
+    second = consumer.capture_local(changes[1:], root=tmp_path / 'next-confirmed')
+    assert second.position == 60 and second.replay_duplicates == 1
+    assert (consumer.checkpoint, storage.applied_count, storage.rows('orders')) == (
+        60, 5, full_cdc(capture, 60),
+    )

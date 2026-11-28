@@ -2,12 +2,20 @@
 
 CDCStorage is an offline in-memory durability model: retain it across consumer
 restarts. It performs no IO and makes no claim about process or disk durability.
+The optional local capture method verifies a synthetic raw batch before updating
+that in-memory model; it does not write a restart checkpoint.
 The input field ``lsn`` is only a synthetic integer position, never a native LSN.
 Snapshot rows and changes must already belong to one consistent synthetic feed.
 """
 from copy import deepcopy
 from dataclasses import dataclass
+from hashlib import sha256
 import json
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+from lake_io import DatasetPolicy, LocalBackend, PathEscapeError
+from lake_io.raw_reader import RawIntegrityError, open_raw_container
 
 
 def _position(value):
@@ -53,6 +61,16 @@ class StorageConfirmation:
 
     _batch: StagedChanges
     _revision: int
+
+
+@dataclass(frozen=True)
+class LocalCaptureConfirmation:
+    """Verified immutable raw batch identity and resulting synthetic position."""
+
+    name: str
+    version: str
+    position: int
+    replay_duplicates: int
 
 
 class CDCStorage:
@@ -176,6 +194,45 @@ class OfflineCDC:
         batch = StagedChanges(duplicates, self, self._storage._revision, events, through)
         self._pending, self._receipt = batch, None
         return batch
+
+    def capture_local(self, changes, *, root: Path) -> LocalCaptureConfirmation:
+        """Confirm one batch in a fresh private local root before applying it.
+
+        Use one writer and one consumer at a time. The caller owns scratch
+        cleanup. Failed readback may leave an unconfirmed raw file, but does
+        not modify the confirmed in-memory rows, history, or position.
+        """
+        if self._storage._high != self._storage._acknowledged:
+            raise ValueError("unacknowledged CDC storage changes")
+        prior = self.checkpoint
+        batch = self.stage(changes)
+        # Preserve the full staged after-images and bind them to both positions.
+        payload = _serial({"from_position": prior, "through_position": batch._through,
+                           "changes": json.loads(batch._events)}).encode("utf-8")
+        version = sha256(payload).hexdigest()
+        name = "changes.json"
+        try:
+            root = root.resolve()
+            if root.is_relative_to(Path("/mnt")):
+                raise ValueError("synthetic CDC root requires a local Linux filesystem")
+            root.mkdir(mode=0o700, exist_ok=False)
+            backend = LocalBackend(root, policy=DatasetPolicy("fault_test", batch_id="c" * 64))
+            with NamedTemporaryFile(dir=root.parent) as source:
+                source.write(payload)
+                source.flush()
+                backend.ingest_raw(source.name, name, expected_sha256=version)
+        except (OSError, PathEscapeError):
+            raise OSError("cdc_local_storage_failed") from None
+        try:
+            with open_raw_container(backend, name, version) as raw:
+                if raw.read(len(payload) + 1) != payload:
+                    raise RawIntegrityError("synthetic CDC batch differs")
+        except (OSError, PathEscapeError):
+            raise OSError("cdc_local_confirmation_failed") from None
+
+        # Reader exit verifies the file again. Only then mutate the retained sink.
+        self.advance(self._storage.persist(batch))
+        return LocalCaptureConfirmation(name, version, self.checkpoint, batch.replay_duplicates)
 
     def advance(self, confirmation):
         """Acknowledge only this active batch's current storage confirmation."""
