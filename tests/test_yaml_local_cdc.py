@@ -1,4 +1,5 @@
 """Exercise validated CDC declarations before replaying into a local history."""
+from dataclasses import asdict
 import json
 from pathlib import Path
 from unittest.mock import patch
@@ -34,6 +35,7 @@ def test_yaml_cdc_binds_plan_key_and_storage_before_replay(tmp_path):
     # Confirm from canonical YAML, then reopen and check that payload and internal keys differ.
     first = capture(raw, session)
     assert first is not None and first[1]['seq'] == 1
+    assert first[0].slot_lag_bytes is first[0].retained_wal_bytes is first[0].retained_wal_warning is None
     session = OfflineCDC.reopen_local(root)
     rows = session.rows('orders')
     assert session.checkpoint == 1 and len(rows) == 1
@@ -69,3 +71,41 @@ def test_yaml_cdc_binds_plan_key_and_storage_before_replay(tmp_path):
     updated = OfflineCDC.reopen_local(root)
     assert updated.checkpoint == 2 and updated.rows('orders')[0]['order_id'] == 'contract-order-1'
     assert updated.rows('orders')[0]['status'] == 'cancelled'
+
+
+@pytest.mark.parametrize('lag, retained, threshold, warning', (
+    (7, 16, 15, dict(code='retained_wal_threshold_exceeded', retained_wal_bytes=16, threshold_bytes=15)),
+    (7, 15, 15, None),
+    (0, 0, 0, None),
+    (None, None, 15, None),
+    (None, 3 * (1 << 30), None, None),
+))
+def test_yaml_cdc_confirmation_reports_injected_slot_measurements(tmp_path, lag, retained, threshold, warning):
+    doc = (Path(__file__).resolve().parents[1] / 'docs/plan-detail/12-generic-db-mart.md').read_bytes()
+    raw = doc.split(b'### 18.5 ', 1)[1].split(b'```yaml\n', 1)[1].split(b'```', 1)[0]
+    plan = build_synthetic_contract_order_replay(T0_us=100, num=2, den=1)
+    root = tmp_path / 'orders'
+    session = OfflineCDC.start_local(root, snapshot={'orders': []}, checkpoint=0)
+
+    # Invalid observations cannot consume replay or advance the existing confirmation.
+    with patch('generalization.source_v2.confirmed_cdc.capture_replay_batch') as capture:
+        with pytest.raises(ValueError, match='^invalid_cdc_slot_measurement$'):
+            capture_replay_batch_from_yaml(session, raw, table='orders', plan=plan, slot_lag_bytes=-1)
+        capture.assert_not_called()
+    assert session.checkpoint == 0
+
+    result = capture_replay_batch_from_yaml(
+        session, raw, table='orders', plan=plan, limit=1, slot_lag_bytes=lag,
+        retained_wal_bytes=retained, retained_wal_threshold_bytes=threshold,
+    )
+    assert result is not None
+    confirmation, token = result
+    report = asdict(confirmation)
+    assert report['slot_lag_bytes'] == lag and report['retained_wal_bytes'] == retained
+    assert report['retained_wal_warning'] == warning
+    assert token['seq'] == confirmation.position == 1
+    # Telemetry belongs to the report, not the persisted checkpoint or replay contract.
+    assert set(json.loads((root / 'checkpoint.json').read_bytes())) == {'name', 'version', 'position', 'binding'}
+    with open_raw_container(session._backend, confirmation.name, confirmation.version) as stream:
+        assert not {'slot_lag_bytes', 'retained_wal_bytes', 'retained_wal_warning'} & json.load(stream).keys()
+    assert OfflineCDC.reopen_local(root).checkpoint == 1

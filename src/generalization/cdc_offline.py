@@ -18,6 +18,7 @@ import re
 import stat
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from typing import Literal
 from uuid import uuid4
 
 from lake_io import DatasetPolicy, LocalBackend, PathEscapeError
@@ -76,6 +77,15 @@ class StorageConfirmation:
 
 
 @dataclass(frozen=True)
+class LocalRetainedWALWarning:
+    """Local warning detail in bytes; never sends an external notification."""
+
+    retained_wal_bytes: int
+    threshold_bytes: int
+    code: Literal['retained_wal_threshold_exceeded'] = 'retained_wal_threshold_exceeded'
+
+
+@dataclass(frozen=True)
 class LocalCaptureConfirmation:
     """Verified immutable raw batch identity and resulting synthetic position."""
 
@@ -83,6 +93,10 @@ class LocalCaptureConfirmation:
     version: str
     position: int
     replay_duplicates: int
+    # Injected run observations are report-only; None is not a measured zero.
+    slot_lag_bytes: int | None = None
+    retained_wal_bytes: int | None = None
+    retained_wal_warning: LocalRetainedWALWarning | None = None
 
 
 class CDCStorage:

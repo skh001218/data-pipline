@@ -1,7 +1,8 @@
 """Gate synthetic local CDC replay with the existing validated source contract."""
 from collections.abc import Mapping
+from dataclasses import replace
 
-from ..cdc_offline import LocalCaptureConfirmation, LocalCDCSession
+from ..cdc_offline import LocalCaptureConfirmation, LocalCDCSession, LocalRetainedWALWarning
 from ..local_projection_binding import CDCProjectionBinding
 from ..synthetic_replay_cdc import capture_replay_batch
 from ..synthetic_source_replay import SyntheticReplay, _CUSTOMER_TABLE, replay_cdc_declaration
@@ -17,6 +18,8 @@ def capture_replay_batch_from_yaml(
     checkpoint: dict[str, object] | None = None, limit: int | None = None,
     customer_commit_us: Mapping[int, int] | None = None,
     column_check: SyntheticCDCColumnCheck | None = None,
+    slot_lag_bytes: int | None = None, retained_wal_bytes: int | None = None,
+    retained_wal_threshold_bytes: int | None = None,
 ) -> tuple[LocalCaptureConfirmation, dict[str, object]] | None:
     """Validate the declaration, sink, and supplied column evidence before replay.
 
@@ -35,7 +38,21 @@ def capture_replay_batch_from_yaml(
     session.require_replay_target(table)
     if column_check is not None:
         check_column_change(table, (declaration['key'],), column_check)
+    # Validate caller-supplied synthetic observations before any replay or write.
+    if any(value is not None and (type(value) is not int or value < 0)
+           for value in (slot_lag_bytes, retained_wal_bytes, retained_wal_threshold_bytes)):
+        raise ValueError('invalid_cdc_slot_measurement')
+    warning = None
+    if (retained_wal_bytes is not None and retained_wal_threshold_bytes is not None
+            and retained_wal_bytes > retained_wal_threshold_bytes):
+        warning = LocalRetainedWALWarning(retained_wal_bytes, retained_wal_threshold_bytes)
     # Pass only validated source/table policy into the existing atomic replay confirmation.
     binding = CDCProjectionBinding(config['source_id'], table, tuple(sorted(declaration.get('pii', {}).items())))
-    return capture_replay_batch(session, plan, checkpoint=checkpoint, limit=limit,
-                                customer_commit_us=customer_commit_us, _binding=binding)
+    result = capture_replay_batch(session, plan, checkpoint=checkpoint, limit=limit,
+                                  customer_commit_us=customer_commit_us, _binding=binding)
+    if result is None:
+        return None
+    confirmation, token = result
+    # Enrich the returned local confirmation without changing raw storage or the replay token.
+    return replace(confirmation, slot_lag_bytes=slot_lag_bytes, retained_wal_bytes=retained_wal_bytes,
+                   retained_wal_warning=warning), token
