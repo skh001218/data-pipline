@@ -1,8 +1,12 @@
 """Verify a staged incremental batch in a fresh, synthetic-only local raw store."""
 from collections.abc import Iterable
+from contextlib import suppress
 from dataclasses import asdict
 from hashlib import sha256
 import json
+import os
+import re
+import stat
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -12,19 +16,118 @@ from lake_io.raw_reader import RawIntegrityError, open_raw_container
 from .incremental_overlap import EventRow, _clock, stage_overlap
 
 
+_CHECKPOINT = "checkpoint.json"
+_VERSION = re.compile(r"[0-9a-f]{64}")
+
+
+def _payload(prior: int, next_position: int, rows: tuple[EventRow, ...]) -> bytes:
+    # The digest of these exact bytes binds both positions and all rows.
+    return json.dumps({"prior_watermark_us": prior, "next_watermark_us": next_position,
+                       "rows": [asdict(row) for row in rows]},
+                      sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+
+def _raw_name(version: str) -> str:
+    return f"incremental-{version}.json"
+
+
+def _root(path: Path) -> Path:
+    root = path.resolve()
+    if root.is_relative_to(Path("/mnt/c")):
+        raise ValueError("synthetic_raw_root_requires_linux_filesystem")
+    return root
+
+
+def _backend(root: Path) -> LocalBackend:
+    return LocalBackend(root, policy=DatasetPolicy("fault_test", batch_id="0" * 64))
+
+
+def _checkpoint_bytes(position: int, version: str) -> bytes:
+    """Encode the single checkpoint format used by this synthetic fixture."""
+    return json.dumps({"position": position, "version": version}).encode("utf-8")
+
+
+def _write_checkpoint(root: Path, position: int, version: str) -> None:
+    # Sync a private sibling before the single commit point. No fallible I/O
+    # follows replacement; this is atomic for local reopen, not power-loss proof.
+    temporary = None
+    try:
+        with NamedTemporaryFile(dir=root, prefix=".checkpoint-", delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(_checkpoint_bytes(position, version))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, root / _CHECKPOINT)
+    except OSError:
+        if temporary is not None:
+            with suppress(OSError):
+                temporary.unlink(missing_ok=True)
+        raise OSError("incremental_checkpoint_storage_failed") from None
+
+
+def _read_checkpoint(root: Path) -> tuple[int, str]:
+    # Do not follow links or block on special files in the private fixture root.
+    fd = os.open(root / _CHECKPOINT, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError("invalid checkpoint file")
+        data = stream.read(257)
+    if len(data) > 256:
+        raise ValueError("invalid checkpoint file")
+    record = json.loads(data)
+    if type(record) is not dict or set(record) != {"position", "version"}:
+        raise ValueError("invalid checkpoint record")
+    position, version = record["position"], record["version"]
+    if not _clock(position) or type(version) is not str or _VERSION.fullmatch(version) is None:
+        raise ValueError("invalid checkpoint record")
+    # Round-trip equality also rejects duplicate keys or accidental format changes.
+    if _checkpoint_bytes(position, version) != data:
+        raise ValueError("invalid checkpoint encoding")
+    return position, version
+
+
 class SyntheticIncrementalCapture:
-    """Single-writer offline fixture with an in-memory checkpoint, not a restart store."""
+    """Single-writer fixture for atomic local reopen; not a production restart store."""
 
     def __init__(self, root: Path, *, watermark_us: int):
         if not _clock(watermark_us):
             raise ValueError("invalid_incremental_window")
-        root = root.resolve()
-        if root.is_relative_to(Path("/mnt/c")):
-            raise ValueError("synthetic_raw_root_requires_linux_filesystem")
+        root = _root(root)
         # Never open an existing lake or reuse its raw namespace for synthetic writes.
         root.mkdir(mode=0o700, exist_ok=False)
-        self._backend = LocalBackend(root, policy=DatasetPolicy("fault_test", batch_id="0" * 64))
+        self._backend = _backend(root)
         self._state: tuple[int, tuple[EventRow, ...]] = (watermark_us, ())
+
+    @classmethod
+    def reopen(cls, root: Path) -> "SyntheticIncrementalCapture":
+        """Rebuild from a private fixture's checkpoint and its verified immutable raw batch."""
+        try:
+            resolved = _root(root)
+            info = resolved.stat()
+            if resolved != root.absolute() or not stat.S_ISDIR(info.st_mode) or (
+                info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077
+            ):
+                raise ValueError("private synthetic raw root required")
+            position, version = _read_checkpoint(resolved)
+            backend = _backend(resolved)
+            with open_raw_container(backend, _raw_name(version), version) as stream:
+                raw_bytes = stream.read()
+                batch = json.loads(raw_bytes)
+                prior = batch["prior_watermark_us"]
+                next_position = batch["next_watermark_us"]
+                if not _clock(prior) or not _clock(next_position) or not prior <= next_position == position:
+                    raise ValueError("raw checkpoint mismatch")
+                rows = tuple(EventRow(**row) for row in batch["rows"])
+                # Reuse overlap row validation without reading any new events.
+                checked = stage_overlap(rows, (), watermark_us=position, cut_us=position, overlap_minutes=1)
+                if _payload(prior, position, checked.rows) != raw_bytes:
+                    raise ValueError("raw batch shape mismatch")
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            raise OSError("incremental_checkpoint_restore_failed") from None
+        capture = cls.__new__(cls)
+        capture._backend = backend
+        capture._state = position, checked.rows
+        return capture
 
     @property
     def backend(self) -> LocalBackend:
@@ -42,11 +145,9 @@ class SyntheticIncrementalCapture:
         batch = stage_overlap(rows, visible, watermark_us=prior, cut_us=cut_us,
                               overlap_minutes=overlap_minutes)
         # Bind all rows and both checkpoint endpoints to the same immutable version.
-        payload = json.dumps({"prior_watermark_us": prior, "next_watermark_us": batch.next_watermark_us,
-                              "rows": [asdict(row) for row in batch.rows]},
-                             sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        payload = _payload(prior, batch.next_watermark_us, batch.rows)
         version = sha256(payload).hexdigest()
-        name = f"incremental-{version}.json"
+        name = _raw_name(version)
         try:
             # The input scratch file is outside the lake root; only lake_io writes raw storage.
             with NamedTemporaryFile(dir=self.backend.root.parent) as source:
@@ -66,5 +167,6 @@ class SyntheticIncrementalCapture:
 
         # open_raw_container also verifies on exit. Historical repair results are
         # not accepted here; only a newly staged batch can reach this assignment.
+        _write_checkpoint(self.backend.root, batch.next_watermark_us, version)
         self._state = batch.next_watermark_us, batch.rows
         return name, version
