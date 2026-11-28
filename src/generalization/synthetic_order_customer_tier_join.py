@@ -1,0 +1,58 @@
+"""Run the existing half-open SCD2 join on confirmed local customer history only."""
+from contextlib import closing
+from dataclasses import dataclass
+import sqlite3
+
+from ingest.scd2_lab import as_of_sql
+
+from .cdc_offline import LocalCDCSession
+from .source_v2.event_time_join import plan_synthetic_event_time_join
+from .synthetic_replay_customer_history import confirmed_customer_tier_versions
+
+
+@dataclass(frozen=True)
+class SyntheticOrder:
+    """Explicit fixture order ID, customer ID, and UTC Unix microsecond event time."""
+
+    order_id: str
+    customer_id: str
+    event_us: int
+
+
+def join_confirmed_customer_tiers(
+    session: LocalCDCSession, orders: tuple[SyntheticOrder, ...],
+) -> tuple[tuple[str, str], ...]:
+    """Return (order ID, tier) pairs in input order, or reject without partial output."""
+    if any(type(order) is not SyntheticOrder or type(order.order_id) is not str or not order.order_id
+           or type(order.customer_id) is not str or not order.customer_id
+           or type(order.event_us) is not int or not -(2**63) <= order.event_us < 2**63
+           for order in orders):
+        raise ValueError("explicit_synthetic_order_key_and_event_time_required")
+    ids = tuple(order.order_id for order in orders)
+    if not ids or len(ids) != len(set(ids)):
+        raise ValueError("unconfirmed_event_match_observation")
+
+    versions = confirmed_customer_tier_versions(session)
+    tiers = {(v.key, v.valid_from_us): v.value for v in versions}
+    # Alias customer keys to the lab query's fixed column names only inside SQLite.
+    # This reuses its predicate unchanged and does not assert a production key mapping.
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute("create temp table events (event_id text primary key, product_id text, event_ts integer)")
+        db.execute("create temp table dim_product_scd2_b (product_id text, price integer, brand text, "
+                   "category_id text, is_deleted integer, valid_from integer, valid_to integer, "
+                   "primary key (product_id, valid_from))")
+        db.executemany("insert into events values (?, ?, ?)",
+                       ((order.order_id, order.customer_id, order.event_us) for order in orders))
+        db.executemany("insert into dim_product_scd2_b values (?, 0, '', '', 0, ?, ?)",
+                       ((v.key, v.valid_from_us, v.valid_to_us) for v in versions))
+        db.execute("pragma query_only=on")
+        rows = db.execute(as_of_sql("temp", "temp", "b").as_string()).fetchall()
+
+    # Retain LEFT JOIN placeholders for explicit zero-match rejection, and never expose
+    # any row until the reused gate confirms exactly one version for every fixture order.
+    observed = tuple((row[0], row[3] is not None) for row in rows)
+    verdict = plan_synthetic_event_time_join(ids, observed, as_of="event_time", key_verified=True)
+    if verdict.status != "safe":
+        raise ValueError(",".join(verdict.reasons))
+    matched = {row[0]: tiers[row[1], row[3]] for row in rows}
+    return tuple((order_id, matched[order_id]) for order_id in ids)
