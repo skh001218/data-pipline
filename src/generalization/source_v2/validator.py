@@ -112,7 +112,7 @@ def assess_safety(config, evidence=None):
     """
     from .grain_decision import decide_grain
     from .fanout import decide_fanout
-    import hashlib
+    from .mart_identity import definition_config_sha256
 
     errors = validate(config)
     report = {'configuration_valid': not errors, 'execution_ready': False,
@@ -124,9 +124,7 @@ def assess_safety(config, evidence=None):
         evidence = {}
     if evidence:
         try:
-            raw = json.dumps(config, ensure_ascii=False, sort_keys=True,
-                             separators=(',', ':'), allow_nan=False).encode()
-            digest = hashlib.sha256(raw).hexdigest()
+            digest = definition_config_sha256(config)
         except (TypeError, ValueError, RecursionError):
             digest = None
         if digest is None or evidence.get('config_sha256') != digest:

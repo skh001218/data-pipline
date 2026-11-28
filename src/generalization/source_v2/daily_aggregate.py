@@ -1,6 +1,7 @@
 """Generate a read-only daily COUNT/SUM model for one SQLite fixture, never execute it."""
 from dataclasses import dataclass
 
+from .mart_identity import MartDefinitionIdentity, mart_definition_identities
 from .validator import assess_safety
 
 
@@ -10,6 +11,7 @@ class SyntheticDailyAggregate:
     sql: str
     dialect: str = 'sqlite'
     execution_ready: bool = False  # Not a production execution admission.
+    definition_identity: MartDefinitionIdentity | None = None
 
 
 # Exact fixture bindings for the two approved operations. Neither names nor column
@@ -42,4 +44,5 @@ def generate_daily_aggregate(config, name: str) -> SyntheticDailyAggregate:
             or config.get('relationships') or config.get('identity_links')
             or matches != [{'name': name, 'op': 'aggregate', 'grains': ['day'], 'measures': _MEASURES}]):
         raise ValueError('unsupported_synthetic_aggregate')
-    return SyntheticDailyAggregate(name, _SQL)
+    identity = mart_definition_identities(config)[name]
+    return SyntheticDailyAggregate(name, _SQL, definition_identity=identity)

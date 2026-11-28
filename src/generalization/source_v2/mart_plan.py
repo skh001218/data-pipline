@@ -1,5 +1,9 @@
 """Preview declared v19 aggregate inputs; never compile SQL or authorize execution."""
 
+from dataclasses import asdict
+
+from .mart_identity import mart_definition_identities
+
 
 def _measure(config, name, path):
     # The approved example explicitly binds this expression to order_items. A
@@ -21,10 +25,17 @@ def preview_marts(config, validation):
         return result
     result['plan_status'] = 'offline_preview'
     result['declared_tables'] = sorted(config['tables'])
+    # Identity describes a declaration, even if its executable bindings are unresolved.
+    try:
+        identities = mart_definition_identities(config)
+    except (TypeError, ValueError, RecursionError):
+        identities = {}
     for i, mart in enumerate(config.get('marts', [])):
         path = f'marts[{i}]'
         entry = {'name': mart['name'], 'op': mart['op'], 'status': 'operator_not_planned',
                  'execution_ready': False, 'join_path': None, 'generated_sql': None}
+        identity = identities.get(mart['name'])
+        entry['definition_identity'] = asdict(identity) if identity is not None else None
         result['marts'].append(entry)
         if mart['op'] != 'aggregate':
             continue

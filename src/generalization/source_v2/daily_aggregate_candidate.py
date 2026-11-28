@@ -1,5 +1,6 @@
 """Prepare the pinned daily aggregate in memory; never admit publication."""
 from contextlib import closing
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import sqlite3
@@ -7,6 +8,7 @@ from typing import Literal
 
 from .daily_aggregate import generate_daily_aggregate
 from .mart_candidate_gate import FailedMartCandidate, gate_candidate_grain
+from .mart_identity import MartDefinitionIdentity, mart_definition_identities
 
 
 _Event = tuple[str, str, int]
@@ -19,6 +21,7 @@ class DailyAggregateCandidate:
     reason: str | None = None
     rows: tuple[_DailyRow, ...] = ()
     publication_allowed: Literal[False] = field(init=False, default=False)
+    definition_identity: MartDefinitionIdentity | None = None
 
 
 def _expected_rows(events: tuple[_Event, ...]) -> tuple[_DailyRow, ...]:
@@ -38,12 +41,25 @@ def _expected_rows(events: tuple[_Event, ...]) -> tuple[_DailyRow, ...]:
     return tuple((day, count, total) for day, (count, total) in sorted(totals.items()))
 
 
-def prepare_daily_aggregate(config, name: str, events: tuple[_Event, ...]) -> DailyAggregateCandidate:
+def prepare_daily_aggregate(
+    config, name: str, events: tuple[_Event, ...], *, expected_identity: MartDefinitionIdentity | None = None,
+) -> DailyAggregateCandidate:
     """Generate, execute and validate one bounded synthetic daily COUNT/SUM candidate."""
+    # Match the planned definition before handing the snapshot to the generator.
     try:
+        config = deepcopy(config)
+        identity = mart_definition_identities(config).get(name) if isinstance(config, dict) else None
+        if identity is None:
+            return DailyAggregateCandidate("failed_candidate", "aggregate_configuration_refused")
+        if expected_identity is not None and (type(expected_identity) is not MartDefinitionIdentity
+                                              or expected_identity != identity):
+            return DailyAggregateCandidate("failed_candidate", "planned_definition_mismatch")
         model = generate_daily_aggregate(config, name)
-    except ValueError:
+    except (TypeError, ValueError, KeyError, RecursionError):
         return DailyAggregateCandidate("failed_candidate", "aggregate_configuration_refused")
+    # Reject mismatched artifacts before even opening the local SQL engine.
+    if model.name != name or model.definition_identity != identity:
+        return DailyAggregateCandidate("failed_candidate", "generated_definition_mismatch")
     if type(events) is not tuple or len(events) > 256:
         return DailyAggregateCandidate("failed_candidate", "synthetic_fixture_limit")
     try:
@@ -73,7 +89,7 @@ def prepare_daily_aggregate(config, name: str, events: tuple[_Event, ...]) -> Da
         # This continuation is only the oracle check, never a publish adapter.
         if rows != expected:
             return DailyAggregateCandidate("failed_candidate", "independent_aggregate_mismatch")
-        return DailyAggregateCandidate("ready_offline", rows=rows)
+        return DailyAggregateCandidate("ready_offline", rows=rows, definition_identity=identity)
 
     verdict = gate_candidate_grain(tuple((day,) for day, _, _ in rows), on_unique=compare)
     if isinstance(verdict, FailedMartCandidate):
