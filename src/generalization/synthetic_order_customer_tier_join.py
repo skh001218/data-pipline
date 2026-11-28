@@ -65,12 +65,14 @@ _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
 def join_confirmed_paid_order_tiers(
-    orders: LocalCDCSession, customers: LocalCDCSession,
+    orders: LocalCDCSession, customers: LocalCDCSession, *, customer_table: str = "fixture_state",
 ) -> tuple[tuple[str, str], ...]:
-    """Join confirmed synthetic orders with explicit customer_id and non-null paid_at."""
+    """Join confirmed paid orders; the canonical customer path requires an explicit order_id."""
+    # Preserve the legacy fixture's order identity only on its original path.
+    order_id_field = "key" if customer_table == "fixture_state" else "order_id"
     facts = []
     for row in orders.rows("orders"):
-        order_id, customer_id, paid_at = row.get("key"), row.get("customer_id"), row.get("paid_at")
+        order_id, customer_id, paid_at = row.get(order_id_field), row.get("customer_id"), row.get("paid_at")
         if type(order_id) is not str or not order_id or type(customer_id) is not str or not customer_id or paid_at is None:
             raise ValueError("explicit_synthetic_order_key_and_event_time_required")
         # Convert the explicit UTC instant with integer arithmetic; float epochs lose precision.
@@ -78,4 +80,4 @@ def join_confirmed_paid_order_tiers(
         event_us = (delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds
         facts.append(SyntheticOrder(order_id, customer_id, event_us))
     # Validate the whole confirmed input before delegating; no partial joined rows escape.
-    return join_confirmed_customer_tiers(customers, tuple(facts))
+    return join_confirmed_customer_tiers(customers, tuple(facts), customer_table=customer_table)
