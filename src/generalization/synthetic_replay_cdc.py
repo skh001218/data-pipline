@@ -15,8 +15,8 @@ def capture_replay_batch(
 ) -> tuple[LocalCaptureConfirmation, dict[str, object]] | None:
     """Confirm a single batch for a dedicated empty-at-zero synthetic replay session.
 
-    On resume, pass the previously returned producer token with the restored
-    session. An exhausted replay is a no-op, not an empty file commit.
+    On resume, pass the token for the plan bound to the confirmed local history.
+    An exhausted replay is a no-op, not an empty file commit.
     """
     if limit is not None and (type(limit) is not int or limit < 1):
         raise ValueError("invalid_replay_cdc_batch_limit")
@@ -25,6 +25,12 @@ def capture_replay_batch(
     if (session.checkpoint != prior or session.applied_count != prior
             or (prior == 0 and session.rows(_TABLE))):
         raise ValueError("replay_cdc_position_mismatch")
+    # The producer already attested the token; require the sink to attest the same plan.
+    plan_token = checkpoint if checkpoint is not None else offered[0]["checkpoint"]
+    plan_hash = plan_token["schedule_sha256"]
+    if not isinstance(plan_hash, str):
+        raise ValueError("replay_checkpoint_mismatch")
+    session.require_replay_plan(plan_hash)
     batch = offered[:limit]
     if not batch:
         return None
@@ -40,5 +46,5 @@ def capture_replay_batch(
         }
         events.append({"lsn": change["seq"], "table": _TABLE, "key": key,
                        "op": op, "after": after, "data_origin": "synthetic"})
-    confirmation = session.capture_local(events)
+    confirmation = session.capture_local(events, replay_plan_sha256=plan_hash)
     return confirmation, batch[-1]["checkpoint"]

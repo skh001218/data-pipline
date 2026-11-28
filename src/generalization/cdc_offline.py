@@ -327,13 +327,18 @@ class LocalCDCSession:
         root = _local_root(root)
         root.mkdir(mode=0o700, exist_ok=False)
         self._backend = _local_backend(root)
-        self._state = storage, consumer, initial, None
+        self._state = storage, consumer, initial, None, None
 
     @staticmethod
     def _replay(history):
         # Rebuild a private sink through the normal CDC validation/receipt rules.
-        if type(history) is not dict or set(history) != {"snapshot", "initial_position", "batches"}:
+        keys = {"snapshot", "initial_position", "batches"}
+        if type(history) is not dict or set(history) not in (keys, keys | {"replay_plan_sha256"}):
             raise ValueError("invalid CDC history")
+        if "replay_plan_sha256" in history:
+            plan = history["replay_plan_sha256"]
+            if type(plan) is not str or not _VERSION.fullmatch(plan):
+                raise ValueError("invalid CDC replay plan hash")
         if type(history["batches"]) is not list:
             raise ValueError("invalid CDC history batches")
         position = _position(history["initial_position"])
@@ -386,7 +391,7 @@ class LocalCDCSession:
             raise OSError("cdc_local_checkpoint_restore_failed") from None
         session = cls.__new__(cls)
         session._backend = backend
-        session._state = storage, consumer, encoded, pointer
+        session._state = storage, consumer, encoded, pointer, history.get("replay_plan_sha256")
         return session
 
     @property
@@ -404,9 +409,24 @@ class LocalCDCSession:
         """Project only this session's confirmed synthetic orders, never trial rows."""
         return project_paid_events(source_id, events_from, self.rows("orders"))
 
-    def capture_local(self, changes) -> LocalCaptureConfirmation:
-        """Verify the complete candidate, atomically replace the pointer, then adopt it."""
-        storage, consumer, encoded, previous = self._state
+    def require_replay_plan(self, replay_plan_sha256: str) -> None:
+        """Accept an existing verified plan or a fresh, never-confirmed session."""
+        if type(replay_plan_sha256) is not str or not _VERSION.fullmatch(replay_plan_sha256):
+            raise ValueError("invalid CDC replay plan hash")
+        _, _, _, previous, stored_plan = self._state
+        if previous is not None and stored_plan is None:
+            raise ValueError("replay_cdc_plan_unbound")
+        if stored_plan is not None and stored_plan != replay_plan_sha256:
+            raise ValueError("replay_cdc_plan_mismatch")
+
+    def capture_local(self, changes, *, replay_plan_sha256: str | None = None) -> LocalCaptureConfirmation:
+        """Verify the candidate, then atomically select its history and optional replay plan."""
+        storage, consumer, encoded, previous, stored_plan = self._state
+        if replay_plan_sha256 is not None:
+            self.require_replay_plan(replay_plan_sha256)
+        elif stored_plan is not None:
+            # An ordinary CDC append cannot extend the history of a bound replay.
+            raise ValueError("replay_cdc_plan_mismatch")
         root = self._backend.root
         try:
             current = _read_position(root)
@@ -421,6 +441,9 @@ class LocalCDCSession:
         batch = trial.stage(changes)
         trial.advance(trial_storage.persist(batch))
         history = json.loads(encoded)
+        # The existing raw digest binds the plan to the same history and position commit.
+        if replay_plan_sha256 is not None:
+            history["replay_plan_sha256"] = replay_plan_sha256
         history["batches"].append({"from_position": consumer.checkpoint,
                                    "through_position": trial.checkpoint,
                                    "changes": json.loads(batch._events)})
@@ -435,7 +458,7 @@ class LocalCDCSession:
             raise ValueError("synthetic CDC position record too large")
         _store_verified_raw(self._backend, name, payload, version=version)
         confirmed = LocalCaptureConfirmation(name, version, trial.checkpoint, batch.replay_duplicates)
-        new_state = trial_storage, trial, encoded, pointer
+        new_state = trial_storage, trial, encoded, pointer, replay_plan_sha256
         _write_position(root, pointer)
         self._state = new_state
         return confirmed
