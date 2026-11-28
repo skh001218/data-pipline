@@ -31,8 +31,8 @@ def test_yaml_cdc_reopen_projects_order_correction_and_deletion(tmp_path):
         assert reopened.confirmed_replay_checkpoint() == checkpoint
         return reopened, checkpoint
 
-    def events(current):
-        projected = confirmed_table_events_from_yaml(current, raw, table='orders')
+    def events():
+        projected = confirmed_table_events_from_yaml(root, raw, table='orders')
         by_id = {row.event_id: row for row in projected}
         assert len(by_id) == len(projected)
         return by_id
@@ -53,10 +53,10 @@ def test_yaml_cdc_reopen_projects_order_correction_and_deletion(tmp_path):
                                                     event_ts_utc=datetime.fromisoformat('2026-01-01T00:00:03Z'))}
     session, token = confirm(session, 2, 2)
     assert token['schedule_sha256'] != replay.replay_after(legacy)[0]['checkpoint']['schedule_sha256']
-    assert events(session) == initial
+    assert events() == initial
     control_row = next(row for row in session.rows('orders') if row['key'] == 'cdc-control')
     session, token = confirm(session, 3, 1, token)
-    assert events(session) == corrected
+    assert events() == corrected
 
     # A refused checkpoint replacement must not expose the staged DELETE, even after reopening.
     pointer = root / 'checkpoint.json'
@@ -64,9 +64,9 @@ def test_yaml_cdc_reopen_projects_order_correction_and_deletion(tmp_path):
     with patch('generalization.cdc_offline._write_position', side_effect=OSError('test-pointer-refusal')):
         with pytest.raises(OSError, match='^test-pointer-refusal$'):
             capture_replay_batch_from_yaml(session, raw, table='orders', plan=plan, checkpoint=token)
-    assert pointer.read_bytes() == prior and session.checkpoint == 3 and events(session) == corrected
+    assert pointer.read_bytes() == prior and session.checkpoint == 3 and events() == corrected
     session = OfflineCDC.reopen_local(root)
-    assert session.checkpoint == 3 and events(session) == corrected
+    assert session.checkpoint == 3 and events() == corrected
     session, _ = confirm(session, 4, 1)
-    assert events(session) == unaffected
+    assert events() == unaffected
     assert session.rows('orders') == [control_row]

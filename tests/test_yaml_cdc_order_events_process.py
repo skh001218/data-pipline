@@ -10,10 +10,10 @@ from generalization.cdc_offline import OfflineCDC
 from generalization.source_v2.confirmed_events import confirmed_table_events_from_yaml
 
 
-def _project(session, raw):
+def _project(root, raw):
     # Serialize all projected fields so the parent can compare complete records.
     return sorted([e.event_id, e.event_ts_utc.isoformat(), e.action, e.data_origin]
-                  for e in confirmed_table_events_from_yaml(session, raw, table='orders'))
+                  for e in confirmed_table_events_from_yaml(root, raw, table='orders'))
 
 
 _RUN = """
@@ -45,7 +45,7 @@ def state(session):
     history = json.loads(payload)
     assert record['position'] == session.checkpoint
     events = sorted([e.event_id, e.event_ts_utc.isoformat(), e.action, e.data_origin]
-                    for e in confirmed_table_events_from_yaml(session, raw, table='orders'))
+                    for e in confirmed_table_events_from_yaml(root, raw, table='orders'))
     return dict(position=session.checkpoint, applied=session.applied_count, rows=session.rows('orders'),
                 events=events, pointer=pointer.hex(), raw_sha256=hashlib.sha256(payload).hexdigest(),
                 batches=history['batches'])
@@ -123,5 +123,5 @@ def test_yaml_order_events_resume_delete_after_normal_process_exit(tmp_path):
     # Independently observe the persisted result after both children have exited.
     reopened = OfflineCDC.reopen_local(root)
     assert reopened.checkpoint == reopened.applied_count == 4
-    assert reopened.rows('orders') == [control] and _project(reopened, raw) == sorted(control_events)
+    assert reopened.rows('orders') == [control] and _project(root, raw) == sorted(control_events)
     assert (root / 'checkpoint.json').read_bytes().hex() == final['pointer']

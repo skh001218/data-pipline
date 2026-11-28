@@ -26,33 +26,36 @@ def _project_rows(session: LocalCDCSession, table: str, dropped: set[str]) -> tu
                  for row in session.rows(table))
 
 
+def _reopen_for_projection(root: Path, source_id: str, table: str, declaration: dict) -> LocalCDCSession:
+    # A preopened session cannot prove the policy was checked before raw I/O.
+    if not isinstance(root, Path):
+        raise ValueError('cdc_projection_root_required')
+    binding = CDCProjectionBinding(source_id, table, tuple(sorted(declaration.get('pii', {}).items())))
+    return LocalCDCSession.reopen(root, projection=binding)
+
+
 def confirmed_table_rows_from_yaml(root: Path, raw: bytes, *, table: str) -> tuple[dict[str, object], ...]:
     """Project rows only after the selected checkpoint attests the source and policy."""
     source_id, declaration = _table_declaration(raw, table)
     dropped = projection_dropped_columns(declaration)
     if declaration['capture'] != 'cdc':
         raise ValueError('table_row_declaration_unconfirmed')
-    if not isinstance(root, Path):
-        raise ValueError('cdc_projection_root_required')
-    # A preopened session cannot prove the policy was checked before raw I/O.
-    binding = CDCProjectionBinding(source_id, table, tuple(sorted(declaration.get('pii', {}).items())))
-    return _project_rows(LocalCDCSession.reopen(root, projection=binding), table, dropped)
+    return _project_rows(_reopen_for_projection(root, source_id, table, declaration), table, dropped)
 
 
-def confirmed_table_events_from_yaml(session: LocalCDCSession, raw: bytes, *, table: str) -> tuple[TableEvent, ...]:
+def confirmed_table_events_from_yaml(root: Path, raw: bytes, *, table: str) -> tuple[TableEvent, ...]:
     """Extract declared events only when their identity and timestamp inputs may be exposed."""
     source_id, declaration = _table_declaration(raw, table)
     dropped = projection_dropped_columns(declaration)
     key, events_from = declaration.get('key'), declaration.get('events_from')
     # Composite keys and undeclared events may be schema-valid but are outside this local path.
-    if type(key) is not str or not isinstance(events_from, dict):
+    if declaration['capture'] != 'cdc' or type(key) is not str or not isinstance(events_from, dict):
         raise ValueError('table_event_declaration_unconfirmed')
     columns = validate_table_event_declaration(source_id, table, key=key, events_from=events_from)
-    if not dropped:
-        return session.table_events(source_id, table, key=key, events_from=events_from)
     # Do not manufacture a replacement ID or timestamp from a removed field or the envelope.
     required = {key, 'data_origin', *(column for _, column in columns)}
     if (dropped | {'key'}) & required:
         raise ValueError('pii_event_dependency_unavailable')
+    session = _reopen_for_projection(root, source_id, table, declaration)
     return project_table_events(source_id, table, key=key, events_from=events_from,
                                 rows=_project_rows(session, table, dropped))
