@@ -37,6 +37,10 @@ def test_cdc_checkpoint_replace_failure_reopens_previous_confirmed_state(tmp_pat
             return raw.read()
 
     saved_raw = original_bytes(session)
+    # The starting boundary precedes the first delivered change, not just the last one.
+    first_batch = json.loads(saved_raw)['batches'][-1]
+    assert initial.from_position == first_batch['from_position'] == 10 < first_batch['changes'][0]['lsn']
+    assert initial.through_position == initial.position == first_batch['through_position'] == 30
 
     def assert_previous_confirmation():
         reopened = cdc_offline.OfflineCDC.reopen_local(root)
@@ -80,6 +84,10 @@ def test_cdc_checkpoint_replace_failure_reopens_previous_confirmed_state(tmp_pat
     final = reopened.capture_local(iter(changes[1:]))
     assert (final.received_changes, final.applied_changes, final.replay_duplicates) == (4, 3, 1)
     restored = cdc_offline.OfflineCDC.reopen_local(root)
+    with open_raw_container(restored._backend, final.name, final.version) as raw:
+        last_batch = json.load(raw)['batches'][-1]
+    assert final.from_position == last_batch['from_position'] == 30
+    assert final.through_position == final.position == last_batch['through_position'] == 60
     assert state(restored) == (60, 5, full_cdc(capture, 60))
     assert confirmed_history(restored) == tuple(changes)
     assert restored.applied_count - previous[1] == final.applied_changes

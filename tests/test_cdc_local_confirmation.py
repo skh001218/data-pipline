@@ -32,6 +32,9 @@ def test_cdc_local_confirmation_preserves_rows_and_position_on_io_failure(tmp_pa
         return payload
 
     confirmed = read_confirmed()
+    first_batch = json.loads(confirmed)
+    assert receipt.from_position == first_batch['from_position'] == 10 < first_batch['changes'][0]['lsn']
+    assert receipt.through_position == receipt.position == first_batch['through_position'] == 30
     real_ingest = LocalBackend.ingest_raw
 
     def wrong_bytes(backend, source, name, *, expected_sha256):
@@ -64,9 +67,15 @@ def test_cdc_local_confirmation_preserves_rows_and_position_on_io_failure(tmp_pa
         assert read_confirmed() == confirmed
 
     # A new explicit caller invocation (not an automatic retry) can advance.
-    second = consumer.capture_local(changes[1:], root=tmp_path / 'next-confirmed')
+    next_root = tmp_path / 'next-confirmed'
+    second = consumer.capture_local(changes[1:], root=next_root)
     # A verified batch reports inputs, net new history entries, and repeat identities separately.
-    assert second.position == 60
+    backend = LocalBackend(next_root, policy=DatasetPolicy('fault_test', batch_id='c' * 64))
+    with open_raw_container(backend, second.name, second.version) as raw:
+        last_batch = json.load(raw)
+    # The mixed retry's reported endpoints are exactly the stored batch endpoints.
+    assert second.from_position == last_batch['from_position'] == 30
+    assert second.through_position == second.position == last_batch['through_position'] == 60
     assert (second.received_changes, second.applied_changes, second.replay_duplicates) == (4, 3, 1)
     assert (consumer.checkpoint, storage.applied_count, storage.rows('orders')) == (
         60, 5, full_cdc(capture, 60),

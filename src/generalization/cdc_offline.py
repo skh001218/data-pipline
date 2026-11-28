@@ -99,14 +99,17 @@ class LocalCaptureConfirmation:
     retained_wal_warning: LocalRetainedWALWarning | None = None
     received_changes: int = field(kw_only=True)
     applied_changes: int = field(kw_only=True)
+    from_position: int = field(kw_only=True)
+    through_position: int = field(kw_only=True)
 
 
-def _local_confirmation(name: str, version: str, position: int, batch: StagedChanges,
-                        received: int) -> LocalCaptureConfirmation:
-    # Count validated batch entries, not current rows; repeated identities add no history.
+def _local_confirmation(name: str, version: str, prior: int, through: int,
+                        batch: StagedChanges, received: int) -> LocalCaptureConfirmation:
+    # Reuse the serialized batch endpoints and keep the legacy position at its upper edge.
     return LocalCaptureConfirmation(
-        name, version, position, batch.replay_duplicates,
+        name, version, through, batch.replay_duplicates,
         received_changes=received, applied_changes=received - batch.replay_duplicates,
+        from_position=prior, through_position=through,
     )
 
 
@@ -261,7 +264,8 @@ class OfflineCDC:
         batch = self.stage(changes)
         # Preserve the full staged after-images and bind them to both positions.
         confirmed_changes = json.loads(batch._events)
-        payload = _serial({"from_position": prior, "through_position": batch._through,
+        through = batch._through
+        payload = _serial({"from_position": prior, "through_position": through,
                            "changes": confirmed_changes}).encode("utf-8")
         name = "changes.json"
         try:
@@ -275,7 +279,7 @@ class OfflineCDC:
 
         # Reader exit verifies the file again. Only then mutate the retained sink.
         self.advance(self._storage.persist(batch))
-        return _local_confirmation(name, version, self.checkpoint, batch, len(confirmed_changes))
+        return _local_confirmation(name, version, prior, through, batch, len(confirmed_changes))
 
     def advance(self, confirmation):
         """Acknowledge only this active batch's current storage confirmation."""
@@ -617,12 +621,13 @@ class LocalCDCSession:
         confirmed_changes = json.loads(batch._events)
         if _binding is not None and any(change["table"] != _binding.table for change in confirmed_changes):
             raise ValueError("cdc_store_binding_mismatch")
-        history["batches"].append({"from_position": consumer.checkpoint,
-                                   "through_position": trial.checkpoint,
+        prior, through = consumer.checkpoint, trial.checkpoint
+        history["batches"].append({"from_position": prior,
+                                   "through_position": through,
                                    "changes": confirmed_changes})
         encoded = _serial(history)
-        name, version, pointer = _prepare_local_history(self._backend, encoded, trial.checkpoint, _binding)
-        confirmed = _local_confirmation(name, version, trial.checkpoint, batch, len(confirmed_changes))
+        name, version, pointer = _prepare_local_history(self._backend, encoded, through, _binding)
+        confirmed = _local_confirmation(name, version, prior, through, batch, len(confirmed_changes))
         new_state = trial_storage, trial, encoded, pointer, replay_plan_sha256
         _write_position(root, pointer)
         self._state = new_state
