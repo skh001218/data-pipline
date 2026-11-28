@@ -1,4 +1,5 @@
 """Verify that an uncommitted CDC batch cannot replace restorable state."""
+from copy import deepcopy
 import json
 
 import pytest
@@ -25,6 +26,33 @@ def test_cdc_checkpoint_replace_failure_reopens_previous_confirmed_state(tmp_pat
     def state(local):
         return local.checkpoint, local.applied_count, local.rows('orders')
 
+    def confirmed_history(local):
+        return tuple(sorted(
+            (change for key in ('o1', 'o2', 'o3') for change in local.confirmed_changes('orders', key)),
+            key=lambda change: change['lsn'],
+        ))
+
+    def original_bytes(local):
+        with open_raw_container(local._backend, initial.name, initial.version) as raw:
+            return raw.read()
+
+    saved_raw = original_bytes(session)
+
+    def assert_previous_confirmation():
+        reopened = cdc_offline.OfflineCDC.reopen_local(root)
+        assert state(reopened) == previous
+        assert confirmed_history(reopened) == tuple(changes[:2])
+        assert position_file.read_bytes() == saved
+        assert original_bytes(reopened) == saved_raw
+        return reopened
+
+    # A conflicting identity after a fresh change may not return a success or confirm a prefix.
+    conflicting = deepcopy(changes[2])
+    conflicting['after']['amount'] = 999
+    with pytest.raises(ValueError, match='^conflicting repeated CDC identity$'):
+        session.capture_local(iter([*changes[1:3], conflicting]))
+    assert_previous_confirmation()
+
     # After raw verification, fail just the atomic pointer replacement.
     replacements = []
     def refuse_replace(source, target):
@@ -45,13 +73,16 @@ def test_cdc_checkpoint_replace_failure_reopens_previous_confirmed_state(tmp_pat
             session.capture_local(changes[1:])
     assert len(replacements) == 1 and position_file.read_bytes() == saved
     assert state(session) == previous
-    reopened = cdc_offline.OfflineCDC.reopen_local(root)
-    assert state(reopened) == previous
+    reopened = assert_previous_confirmation()
 
     # Reopened state can continue, including dedup history and deletion handling.
-    final = reopened.capture_local(changes[1:])
-    assert final.replay_duplicates == 1
-    assert state(cdc_offline.OfflineCDC.reopen_local(root)) == (60, 5, full_cdc(capture, 60))
+    # One-shot input ensures the report counts do not re-consume the caller's iterable.
+    final = reopened.capture_local(iter(changes[1:]))
+    assert (final.received_changes, final.applied_changes, final.replay_duplicates) == (4, 3, 1)
+    restored = cdc_offline.OfflineCDC.reopen_local(root)
+    assert state(restored) == (60, 5, full_cdc(capture, 60))
+    assert confirmed_history(restored) == tuple(changes)
+    assert restored.applied_count - previous[1] == final.applied_changes
 
     # A valid raw version paired with a different checkpoint position fails closed.
     position_file.write_text(json.dumps({'name': final.name, 'position': 61, 'version': final.version},

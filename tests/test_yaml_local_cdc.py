@@ -104,6 +104,8 @@ def test_yaml_cdc_confirmation_reports_injected_slot_measurements(tmp_path, lag,
     assert report['slot_lag_bytes'] == lag and report['retained_wal_bytes'] == retained
     assert report['retained_wal_warning'] == warning
     assert token['seq'] == confirmation.position == 1
+    # The YAML report retains the batch counts when adding slot observations.
+    assert (confirmation.received_changes, confirmation.applied_changes, confirmation.replay_duplicates) == (1, 1, 0)
     # Telemetry belongs to the report, not the persisted checkpoint or replay contract.
     assert set(json.loads((root / 'checkpoint.json').read_bytes())) == {'name', 'version', 'position', 'binding'}
     with open_raw_container(session._backend, confirmation.name, confirmation.version) as stream:

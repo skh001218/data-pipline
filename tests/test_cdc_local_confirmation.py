@@ -65,7 +65,9 @@ def test_cdc_local_confirmation_preserves_rows_and_position_on_io_failure(tmp_pa
 
     # A new explicit caller invocation (not an automatic retry) can advance.
     second = consumer.capture_local(changes[1:], root=tmp_path / 'next-confirmed')
-    assert second.position == 60 and second.replay_duplicates == 1
+    # A verified batch reports inputs, net new history entries, and repeat identities separately.
+    assert second.position == 60
+    assert (second.received_changes, second.applied_changes, second.replay_duplicates) == (4, 3, 1)
     assert (consumer.checkpoint, storage.applied_count, storage.rows('orders')) == (
         60, 5, full_cdc(capture, 60),
     )
