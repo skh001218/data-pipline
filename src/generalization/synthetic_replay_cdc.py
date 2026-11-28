@@ -2,6 +2,7 @@
 from collections.abc import Mapping
 
 from .cdc_offline import LocalCaptureConfirmation, LocalCDCSession
+from .local_projection_binding import CDCProjectionBinding
 from .synthetic_replay_customer_history import _customer_tier_versions
 from .synthetic_source_replay import SyntheticReplay, _CUSTOMER_KEY, _CUSTOMER_TABLE, replay_after
 
@@ -13,6 +14,7 @@ def capture_replay_batch(
     checkpoint: dict[str, object] | None = None,
     limit: int | None = None,
     customer_commit_us: Mapping[int, int] | None = None,
+    _binding: CDCProjectionBinding | None = None,
 ) -> tuple[LocalCaptureConfirmation, dict[str, object]] | None:
     """Confirm a single batch for a dedicated empty-at-zero synthetic replay session.
 
@@ -68,5 +70,6 @@ def capture_replay_batch(
             for event in customer:
                 event["commit_us"] = supplied[event["lsn"]]
             _customer_tier_versions((*prior_customer, *customer), table=customer_table)
-    confirmation = session.capture_local(events, replay_plan_sha256=plan_hash)
+    # Source policy travels with this batch, not with the caller-managed replay token.
+    confirmation = session.capture_local(events, replay_plan_sha256=plan_hash, _binding=_binding)
     return confirmation, batch[-1]["checkpoint"]

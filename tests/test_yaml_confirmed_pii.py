@@ -1,5 +1,6 @@
 """Verify YAML privacy at the confirmed local row and event output boundaries."""
 import json
+from functools import partial
 from pathlib import Path
 from unittest.mock import patch
 
@@ -47,24 +48,24 @@ def test_confirmed_pii_guards_derived_rows_and_event_ids(tmp_path):
 
     with (patch.object(LocalBackend, 'ingest_raw') as write,
           patch('generalization.cdc_offline._write_position') as checkpoint):
-        assert confirmed_table_rows_from_yaml(session, drop, table='orders') == (
-            dict(order_id='fixture-order', customer_id='fixture-customer', created_at=stamp, paid_at=stamp,
-                 cancelled_at=None, data_origin='synthetic'),
-        )
+        # Legacy event output remains separate; legacy storage no longer qualifies for YAML row output.
+        with pytest.raises(ValueError, match='^cdc_store_binding_unconfirmed$'):
+            confirmed_table_rows_from_yaml(root, drop, table='orders')
         events = confirmed_table_events_from_yaml(session, drop, table='orders')
         assert [event.event_id for event in events] == [
             'shop_demo:orders:fixture-order:order_created', 'shop_demo:orders:fixture-order:order_paid',
         ]
         # Block before reading any rows, so a valid row cannot escape alongside a protected one.
         with patch.object(session, 'rows', side_effect=AssertionError('unexpected row read')) as read:
-            for project in (confirmed_table_rows_from_yaml, confirmed_table_events_from_yaml):
+            for project in (partial(confirmed_table_rows_from_yaml, root),
+                            partial(confirmed_table_events_from_yaml, session)):
                 for yaml_bytes, reason in ((hash_required, 'pii_hash_contract_unconfirmed'),
                                             (malformed, 'source_yaml_invalid'),
                                             (invalid, 'source_configuration_invalid')):
                     with pytest.raises(ValueError, match=f'^{reason}$'):
-                        project(session, yaml_bytes, table='orders')
+                        project(yaml_bytes, table='orders')
                 with pytest.raises(ValueError, match='^pii_hash_contract_unconfirmed$'):
-                    project(session, raw, table='customers')
+                    project(raw, table='customers')
             for rules in (drop_id, drop_clock, internal_id):
                 with pytest.raises(ValueError, match='^pii_event_dependency_unavailable$'):
                     confirmed_table_events_from_yaml(session, rules, table='orders')

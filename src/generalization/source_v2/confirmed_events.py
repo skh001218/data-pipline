@@ -1,6 +1,9 @@
 """Bind validated v2 YAML to confirmed synthetic rows without executing a source."""
 
+from pathlib import Path
+
 from ..cdc_offline import LocalCDCSession
+from ..local_projection_binding import CDCProjectionBinding
 from ..paid_event_extraction import TableEvent, project_table_events, validate_table_event_declaration
 from .confirmed_privacy import projection_dropped_columns, validated_projection_config
 
@@ -23,13 +26,17 @@ def _project_rows(session: LocalCDCSession, table: str, dropped: set[str]) -> tu
                  for row in session.rows(table))
 
 
-def confirmed_table_rows_from_yaml(session: LocalCDCSession, raw: bytes, *, table: str) -> tuple[dict[str, object], ...]:
-    """Project detached confirmed CDC rows without rewriting their source or position."""
-    _, declaration = _table_declaration(raw, table)
+def confirmed_table_rows_from_yaml(root: Path, raw: bytes, *, table: str) -> tuple[dict[str, object], ...]:
+    """Project rows only after the selected checkpoint attests the source and policy."""
+    source_id, declaration = _table_declaration(raw, table)
     dropped = projection_dropped_columns(declaration)
     if declaration['capture'] != 'cdc':
         raise ValueError('table_row_declaration_unconfirmed')
-    return _project_rows(session, table, dropped)
+    if not isinstance(root, Path):
+        raise ValueError('cdc_projection_root_required')
+    # A preopened session cannot prove the policy was checked before raw I/O.
+    binding = CDCProjectionBinding(source_id, table, tuple(sorted(declaration.get('pii', {}).items())))
+    return _project_rows(LocalCDCSession.reopen(root, projection=binding), table, dropped)
 
 
 def confirmed_table_events_from_yaml(session: LocalCDCSession, raw: bytes, *, table: str) -> tuple[TableEvent, ...]:

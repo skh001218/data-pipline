@@ -14,6 +14,7 @@ from tempfile import NamedTemporaryFile
 from lake_io import DatasetPolicy, LocalBackend, PathEscapeError
 from lake_io.raw_reader import RawIntegrityError, open_raw_container
 
+from .local_projection_binding import projection_rules_allow
 from .incremental_overlap import (
     EventRow, KeyComparison, _clock, compare_keys, recover_missing_dates, stage_overlap,
 )
@@ -61,11 +62,9 @@ class IncrementalStoreBinding:
 
     def permits_projection(self, request: "IncrementalStoreBinding") -> bool:
         # A request may add drops, but cannot remove protection recorded during capture.
-        rules = dict(request.pii)
         return ((self.source_id, self.table, self.key, self.time) ==
                 (request.source_id, request.table, request.key, request.time)
-                and all(rules.get(column) == rule or (rule == "keep" and rules.get(column) == "drop")
-                        for column, rule in self.pii))
+                and projection_rules_allow(self.pii, request.pii))
 
 
 class _ProjectionBindingError(ValueError):

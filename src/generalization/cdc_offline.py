@@ -23,6 +23,7 @@ from uuid import uuid4
 from lake_io import DatasetPolicy, LocalBackend, PathEscapeError
 from lake_io.raw_reader import RawIntegrityError, open_raw_container
 
+from .local_projection_binding import CDCProjectionBinding
 from .paid_event_extraction import (
     OrderEvent, PaidEvent, TableEvent, project_order_events, project_paid_events, project_table_events,
 )
@@ -266,6 +267,7 @@ class OfflineCDC:
 _CHECKPOINT = "checkpoint.json"
 _LOCAL_BATCH_BYTES = 1 << 20  # This path is only for small synthetic fixtures.
 _POSITION_BYTES = 256
+_BOUND_POSITION_BYTES = 4096
 _NAME = re.compile(r"cdc-[0-9a-f]{32}\.json")
 _VERSION = re.compile(r"[0-9a-f]{64}")
 
@@ -321,24 +323,32 @@ def _read_position(root: Path) -> bytes:
     with os.fdopen(fd, "rb") as stream:
         if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
             raise ValueError("invalid checkpoint file")
-        record = stream.read(_POSITION_BYTES + 1)
-    if len(record) > _POSITION_BYTES:
+        record = stream.read(_BOUND_POSITION_BYTES + 1)
+    if len(record) > _BOUND_POSITION_BYTES:
         raise ValueError("invalid checkpoint file")
     return record
 
 
-def _prepare_local_history(backend: LocalBackend, encoded: str, position: int) -> tuple[str, str, bytes]:
+def _prepare_local_history(backend: LocalBackend, encoded: str, position: int,
+                           binding: CDCProjectionBinding | None = None) -> tuple[str, str, bytes]:
     """Verify history bytes and prepare the pointer without making them current."""
     payload = encoded.encode("utf-8")
     if len(payload) > _LOCAL_BATCH_BYTES:
         raise ValueError("synthetic CDC history too large")
     name = f"cdc-{uuid4().hex}.json"
     version = sha256(payload).hexdigest()
-    pointer = _serial({"name": name, "version": version, "position": position}).encode("utf-8")
-    if len(pointer) > _POSITION_BYTES:
+    record: dict[str, object] = {"name": name, "version": version, "position": position}
+    if binding is not None:
+        record["binding"] = binding.record()
+    pointer = _serial(record).encode("utf-8")
+    if len(pointer) > (_BOUND_POSITION_BYTES if binding is not None else _POSITION_BYTES):
         raise ValueError("synthetic CDC position record too large")
     _store_verified_raw(backend, name, payload, version=version)
     return name, version, pointer
+
+
+class _CDCProjectionBindingError(ValueError):
+    """Report a pre-read policy rejection without treating it as raw corruption."""
 
 
 class LocalCDCSession:
@@ -354,12 +364,14 @@ class LocalCDCSession:
         # Even with zero changes, only the atomically selected raw version is restorable.
         _write_position(root, pointer)
         self._state = storage, consumer, initial, pointer, None
+        self._fresh_snapshot = True
 
     @staticmethod
     def _replay(history):
         # Rebuild a private sink through the normal CDC validation/receipt rules.
         keys = {"snapshot", "initial_position", "batches"}
-        if type(history) is not dict or set(history) not in (keys, keys | {"replay_plan_sha256"}):
+        if type(history) is not dict or set(history) not in (keys, keys | {"replay_plan_sha256"},
+                                                         keys | {"replay_plan_sha256", "binding"}):
             raise ValueError("invalid CDC history")
         if type(history["batches"]) is not list:
             raise ValueError("invalid CDC history batches")
@@ -368,6 +380,9 @@ class LocalCDCSession:
             if type(plan) is not str or not _VERSION.fullmatch(plan) or not history["batches"]:
                 raise ValueError("invalid CDC replay plan hash")
         position = _position(history["initial_position"])
+        binding = CDCProjectionBinding.from_record(history["binding"]) if "binding" in history else None
+        if binding is not None and (position != 0 or history["snapshot"] != {binding.table: []}):
+            raise ValueError("invalid CDC bound snapshot")
         storage = CDCStorage(snapshot=history["snapshot"], checkpoint=position)
         consumer = OfflineCDC(storage, checkpoint=position)
         for envelope in history["batches"]:
@@ -376,6 +391,9 @@ class LocalCDCSession:
             if (_position(envelope["from_position"]) != consumer.checkpoint
                     or type(envelope["changes"]) is not list):
                 raise ValueError("CDC batch prefix mismatch")
+            if binding is not None and any(type(change) is not dict or change.get("table") != binding.table
+                                           for change in envelope["changes"]):
+                raise ValueError("CDC bound table mismatch")
             batch = consumer.stage(envelope["changes"])
             if batch._through != _position(envelope["through_position"]):
                 raise ValueError("CDC batch position mismatch")
@@ -383,7 +401,7 @@ class LocalCDCSession:
         return storage, consumer
 
     @classmethod
-    def reopen(cls, root: Path) -> "LocalCDCSession":
+    def reopen(cls, root: Path, *, projection: CDCProjectionBinding | None = None) -> "LocalCDCSession":
         """Open only the selected raw version and expose no partial replay."""
         try:
             resolved = _local_root(root)
@@ -393,7 +411,8 @@ class LocalCDCSession:
                 raise ValueError("private synthetic CDC root required")
             pointer = _read_position(resolved)
             record = json.loads(pointer)
-            if type(record) is not dict or set(record) != {"name", "version", "position"}:
+            keys = {"name", "version", "position"}
+            if type(record) is not dict or set(record) not in (keys, keys | {"binding"}):
                 raise ValueError("invalid checkpoint record")
             name, version = record["name"], record["version"]
             position = _position(record["position"])
@@ -401,23 +420,37 @@ class LocalCDCSession:
                     or type(version) is not str or not _VERSION.fullmatch(version)
                     or _serial(record).encode("utf-8") != pointer):
                 raise ValueError("invalid checkpoint identity")
+            binding = CDCProjectionBinding.from_record(record["binding"]) if "binding" in record else None
+            if binding is None and len(pointer) > _POSITION_BYTES:
+                raise ValueError("invalid checkpoint file")
+            # Compare provenance/policy on the exact pointer that selects the immutable raw version.
+            if projection is not None:
+                if binding is None:
+                    raise _CDCProjectionBindingError("cdc_store_binding_unconfirmed")
+                if not binding.permits_projection(projection):
+                    raise _CDCProjectionBindingError("cdc_store_binding_mismatch")
             backend = _local_backend(resolved)
             with open_raw_container(backend, name, version) as raw:
                 payload = raw.read(_LOCAL_BATCH_BYTES + 1)
                 if len(payload) > _LOCAL_BATCH_BYTES:
                     raise ValueError("synthetic CDC history too large")
             history = json.loads(payload)
+            if type(history) is not dict or history.get("binding") != (binding.record() if binding else None):
+                raise ValueError("checkpoint and raw bindings differ")
             encoded = _serial(history)
             if encoded.encode("utf-8") != payload:
                 raise ValueError("invalid CDC history encoding")
             storage, consumer = cls._replay(history)
             if consumer.checkpoint != position:
                 raise ValueError("checkpoint and raw positions differ")
+        except _CDCProjectionBindingError:
+            raise
         except (OSError, PathEscapeError, ValueError, TypeError, RecursionError):
             raise OSError("cdc_local_checkpoint_restore_failed") from None
         session = cls.__new__(cls)
         session._backend = backend
         session._state = storage, consumer, encoded, pointer, history.get("replay_plan_sha256")
+        session._fresh_snapshot = False
         return session
 
     @property
@@ -475,7 +508,8 @@ class LocalCDCSession:
         if stored is not None and stored["schedule_sha256"] != replay_plan_sha256:
             raise ValueError("replay_cdc_plan_mismatch")
 
-    def capture_local(self, changes, *, replay_plan_sha256: str | None = None) -> LocalCaptureConfirmation:
+    def capture_local(self, changes, *, replay_plan_sha256: str | None = None,
+                      _binding: CDCProjectionBinding | None = None) -> LocalCaptureConfirmation:
         """Verify the candidate, then atomically select its history and optional replay plan."""
         storage, consumer, encoded, previous, stored_plan = self._state
         if replay_plan_sha256 is not None:
@@ -491,22 +525,42 @@ class LocalCDCSession:
         if current != previous:
             raise ValueError("stale local CDC session; reopen required")
 
+        history = json.loads(encoded)
+        previous_binding = history.get("binding")
+        # Only an original empty replay target may acquire provenance. Never certify a legacy prefix.
+        if _binding is not None:
+            if previous_binding is not None and previous_binding != _binding.record():
+                raise ValueError("cdc_store_binding_mismatch")
+            if previous_binding is None and not (self._fresh_snapshot and not history["batches"]
+                    and history["initial_position"] == 0 and history["snapshot"] == {_binding.table: []}):
+                _binding = None
+        # A write not backed by YAML may continue as legacy, but cannot retain the source attestation.
+        if _binding is None:
+            history.pop("binding", None)
+        elif replay_plan_sha256 is None:
+            raise ValueError("cdc_store_binding_unconfirmed")
+        else:
+            history["binding"] = _binding.record()
+
         # Apply only to an isolated copy; pointer failure cannot mutate confirmed rows.
         trial_storage = deepcopy(storage)
         trial = OfflineCDC(trial_storage, checkpoint=consumer.checkpoint)
         batch = trial.stage(changes)
         trial.advance(trial_storage.persist(batch))
-        history = json.loads(encoded)
         # The existing raw digest binds the plan to the same history and position commit.
         if replay_plan_sha256 is not None:
             history["replay_plan_sha256"] = replay_plan_sha256
+        confirmed_changes = json.loads(batch._events)
+        if _binding is not None and any(change["table"] != _binding.table for change in confirmed_changes):
+            raise ValueError("cdc_store_binding_mismatch")
         history["batches"].append({"from_position": consumer.checkpoint,
                                    "through_position": trial.checkpoint,
-                                   "changes": json.loads(batch._events)})
+                                   "changes": confirmed_changes})
         encoded = _serial(history)
-        name, version, pointer = _prepare_local_history(self._backend, encoded, trial.checkpoint)
+        name, version, pointer = _prepare_local_history(self._backend, encoded, trial.checkpoint, _binding)
         confirmed = LocalCaptureConfirmation(name, version, trial.checkpoint, batch.replay_duplicates)
         new_state = trial_storage, trial, encoded, pointer, replay_plan_sha256
         _write_position(root, pointer)
         self._state = new_state
+        self._fresh_snapshot = False
         return confirmed
