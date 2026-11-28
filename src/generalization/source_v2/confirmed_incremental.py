@@ -1,12 +1,14 @@
 """Use validated source-v2 overlap settings for an isolated synthetic capture."""
 from collections.abc import Callable, Iterable, Mapping
 from datetime import date
+from pathlib import Path
 
 import yaml
 
 from ..incremental_overlap import EventRow, KeyComparison
 from ..incremental_raw_confirmation import LocalDayKeyAudit, SyntheticIncrementalCapture
 from .column_change import SyntheticCDCColumnCheck, check_column_change
+from .confirmed_privacy import projection_dropped_columns, validated_projection_config
 from .validator import assess_safety
 from .yaml_loader import _load
 
@@ -88,3 +90,35 @@ def confirm_replay_incremental_from_yaml(
     if column_check is not None:
         check_column_change(table, (key, time), column_check)
     return capture.confirm_replay_inserts(visible, cut_us=cut_us, overlap_minutes=overlap)
+
+
+def confirmed_incremental_rows_from_yaml(
+    root: Path, raw: bytes, *, table: str,
+) -> tuple[dict[str, object], ...]:
+    """Project app_events from the matching synthetic store supplied by the caller.
+
+    The existing checkpoint verifies bytes and position, not source or YAML identity.
+    """
+    config = validated_projection_config(raw)
+    declaration = config['tables'].get(table) if table == 'app_events' else None
+    if declaration is None or (declaration.get('role'), declaration.get('capture')) != ('event_stream', 'incremental'):
+        raise ValueError('incremental_declaration_unconfirmed')
+    dropped = projection_dropped_columns(declaration)
+    key, clock = declaration.get('key'), declaration.get('time')
+    if (key, clock) not in (('event_id', 'created_at'), ('key', 'original_us')):
+        raise ValueError('incremental_pii_mapping_unconfirmed')
+
+    # Map only the known adapters' source aliases and the literal stored fields.
+    aliases = {'key': 'key', 'event_us': 'event_us', 'value': 'value', 'data_origin': 'data_origin',
+               key: 'key', clock: 'event_us'}
+    if dropped - aliases.keys():
+        raise ValueError('incremental_pii_mapping_unconfirmed')
+    excluded = {aliases[column] for column in dropped}
+    # Opaque payloads are not exposed. On replay the payload can duplicate the key,
+    # so a value drop also withholds the key rather than relying on independent values.
+    if 'value' in excluded:
+        excluded.add('key')
+    capture = SyntheticIncrementalCapture.reopen(root)
+    return tuple({column: value for column, value in
+                  (('key', row.key), ('event_us', row.event_us), ('data_origin', row.data_origin))
+                  if column not in excluded} for row in capture.confirmed_rows())

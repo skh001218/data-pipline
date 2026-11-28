@@ -163,6 +163,10 @@ class SyntheticIncrementalCapture:
     def watermark_us(self) -> int:
         return self._state[0]
 
+    def confirmed_rows(self) -> tuple[EventRow, ...]:
+        """Return the immutable local storage rows; this is not a privacy-filtered output."""
+        return self._state[1]
+
     def confirm_replay_inserts(self, visible: Iterable[dict], *, cut_us: int,
                                overlap_minutes: int) -> tuple[str, str]:
         """Confirm a caller-visible replay snapshot in the original event clock."""
