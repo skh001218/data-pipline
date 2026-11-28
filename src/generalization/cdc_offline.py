@@ -45,9 +45,10 @@ def _serial(value):
         raise ValueError("finite JSON payload required") from exc
 
 
-def _row(row, key):
+def _row(row, key, *, origin="synthetic"):
+    # Snapshot inputs keep their existing origin; change rows must match their envelope.
     if (not isinstance(row, dict) or row.get("key") != key
-            or row.get("data_origin") != "synthetic"):
+            or row.get("data_origin") != origin):
         raise ValueError("matching synthetic row required")
     _serial(row)
 
@@ -131,14 +132,15 @@ class CDCStorage:
                 raise ValueError("changes must be ordered by synthetic position")
             previous = position
             table, key = _name(event["table"]), _name(event["key"])
-            op = event["op"]
-            if event["data_origin"] != "synthetic" or op not in ("INSERT", "UPDATE", "DELETE"):
+            op, origin = event["op"], event["data_origin"]
+            # Preserve legacy synthetic fixtures while allowing the two replay origins.
+            if origin not in ("synthetic", "replay", "simulated_change") or op not in ("INSERT", "UPDATE", "DELETE"):
                 raise ValueError("synthetic INSERT/UPDATE/DELETE required")
             if op == "DELETE":
                 if event["after"] is not None:
                     raise ValueError("DELETE after-image must be null")
             else:
-                _row(event["after"], key)
+                _row(event["after"], key, origin=origin)
             identity = position, table, key
             payload = _serial(event)
             if identity in seen:

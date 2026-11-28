@@ -82,7 +82,10 @@ legacy_bytes = legacy_pointer.read_bytes()
 legacy_record = json.loads(legacy_bytes)
 legacy_backend = LocalBackend(legacy_root, policy=DatasetPolicy('fault_test', batch_id='c' * 64))
 legacy_raw = read_confirmed_raw(legacy_backend, legacy_record)
-assert 'replay_plan_sha256' not in json.loads(legacy_raw) and state(legacy) == previous
+assert 'replay_plan_sha256' not in json.loads(legacy_raw)
+# The legacy store has the same values and positions but retains its old origin.
+legacy_previous = previous[:2] + [[dict(row, data_origin='synthetic') for row in previous[2]]]
+assert state(legacy) == legacy_previous
 try:
     with patch('generalization.cdc_offline._store_verified_raw',
                side_effect=AssertionError('unbound plan attempted a raw write')):
@@ -94,7 +97,7 @@ else:
     raise AssertionError('unbound CDC history was retroactively certified')
 assert legacy_pointer.read_bytes() == legacy_bytes
 assert read_confirmed_raw(legacy_backend, legacy_record) == legacy_raw
-assert state(legacy) == state(OfflineCDC.reopen_local(legacy_root)) == previous
+assert state(legacy) == state(OfflineCDC.reopen_local(legacy_root)) == legacy_previous
 
 # Resume the UPDATE/UPDATE/INSERT prefix of the suffix, then confirm its DELETE.
 insert, next_token = capture_replay_batch(session, plan, limit=3)
@@ -136,7 +139,7 @@ def test_replay_resumes_without_token_in_separate_python(tmp_path):
             if row['op'] == 'DELETE':
                 del reduced[row['key']]
             else:
-                reduced[row['key']] = dict(key=row['key'], value=row['value'], data_origin='synthetic')
+                reduced[row['key']] = dict(key=row['key'], value=row['value'], data_origin=row['data_origin'])
         return [events[through - 1]['seq'], through, [reduced[key] for key in sorted(reduced)]]
 
     src = Path(__file__).resolve().parents[1] / 'src'

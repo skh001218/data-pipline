@@ -41,13 +41,15 @@ def capture_replay_batch(
     # Use the producer's sequence, never its scheduling clock or any inferred commit time.
     events = []
     for change in batch:
-        if change["synthetic_only"] is not True or change["data_origin"] not in ("replay", "simulated_change"):
+        origin = change["data_origin"]
+        if change["synthetic_only"] is not True or origin not in ("replay", "simulated_change"):
             raise ValueError("synthetic_replay_change_required")
         key, op = change["key"], change["op"]
+        # DELETE preserves provenance in the envelope only; there is no remaining row.
         after = None if op == "DELETE" else {
-            "key": key, "value": change["value"], "data_origin": "synthetic",
+            "key": key, "value": change["value"], "data_origin": origin,
         }
         events.append({"lsn": change["seq"], "table": _TABLE, "key": key,
-                       "op": op, "after": after, "data_origin": "synthetic"})
+                       "op": op, "after": after, "data_origin": origin})
     confirmation = session.capture_local(events, replay_plan_sha256=plan_hash)
     return confirmation, batch[-1]["checkpoint"]
