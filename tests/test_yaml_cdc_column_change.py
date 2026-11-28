@@ -94,4 +94,11 @@ def test_yaml_cdc_guards_only_the_table_with_schema_change(tmp_path):
     customers = OfflineCDC.reopen_local(customer_root)
     assert customers.checkpoint == 1 and customers.rows('customers')[0]['value'] == 'fixture-tier-a'
     assert len(notices) == 1 + len(cases)
+    # Only incompatible orders metadata marks a local pause; customers emits no pause.
+    assert [(notice.table, notice.capture_state) for notice in notices] == [
+        ('orders', None),
+        ('orders', 'paused_schema_change'), ('orders', 'paused_schema_change'),
+        ('orders', 'paused_schema_change'),
+        *[('orders', None)] * 5,
+    ]
     assert evidence(OfflineCDC.reopen_local(order_root), order_root) == saved

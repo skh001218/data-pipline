@@ -62,6 +62,8 @@ def test_yaml_incremental_column_guard_preserves_confirmed_data_and_other_table(
             dict(key='seen', event_us=29 * minute, value=value, data_origin='replay'),
         ]
         expected = (
+            ({key: 'text', clock: 'bigint', 'note': 'text'},
+             LocalCDCColumnChange('app_events', 'blocked_schema_change', removed=('status',))),
             ({key: 'text', clock: 'bigint', 'note': 'text', 'renamed_status': 'text'},
              LocalCDCColumnChange('app_events', 'blocked_schema_change', added=('renamed_status',), removed=('status',))),
             (added | {clock: 'text'}, LocalCDCColumnChange('app_events', 'blocked_schema_change', type_changed=(clock,))),
@@ -99,3 +101,10 @@ def test_yaml_incremental_column_guard_preserves_confirmed_data_and_other_table(
         with open_raw_container(control_capture.backend, *kept) as stream:
             assert json.load(stream)['rows'] == [dict(key='seen', event_us=29 * minute, value=None, data_origin='replay')]
         assert len(notices) == 1 + len(expected)
+        # Both incremental modes pause only the affected stream on a proven change.
+        assert [(notice.table, notice.capture_state) for notice in notices] == [
+            ('app_events', None),
+            ('app_events', 'paused_schema_change'), ('app_events', 'paused_schema_change'),
+            ('app_events', 'paused_schema_change'), ('app_events', None),
+        ]
+        assert evidence(SyntheticIncrementalCapture.reopen(root)) == saved

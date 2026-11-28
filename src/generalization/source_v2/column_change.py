@@ -14,6 +14,12 @@ class LocalCDCColumnChange:
     removed: tuple[str, ...] = ()
     type_changed: tuple[str, ...] = ()
 
+    @property
+    def capture_state(self) -> Literal['paused_schema_change'] | None:
+        # Expose the local transition separately from the existing refusal reason.
+        # Additions and unconfirmed metadata do not establish a pause.
+        return 'paused_schema_change' if self.status == 'blocked_schema_change' else None
+
 
 @dataclass(frozen=True)
 class SyntheticCDCColumnCheck:
