@@ -84,9 +84,12 @@ def test_yaml_incremental_recovery_preserves_adjacent_days_and_cut(tmp_path):
 
     capture = SyntheticIncrementalCapture.reopen(root)
     assert capture.watermark_us == cut
-    assert json.loads(pointer.read_bytes()) == {'position': cut, 'version': repaired[1]}
+    binding = dict(source_id='shop_demo', table='app_events', key='event_id', time='created_at',
+                   pii={'user_id': 'hash'})
+    assert json.loads(pointer.read_bytes()) == dict(position=cut, version=repaired[1], binding=binding)
     final = json.loads(read_confirmed(capture, repaired))
     assert final['prior_watermark_us'] == final['next_watermark_us'] == cut
+    assert final['binding'] == binding
     assert [row for row in final['rows'] if row['key'] != 'late'] == json.loads(prior)['rows']
     assert [row for row in final['rows'] if row['key'] == 'late'] == [
         dict(key='late', event_us=midnight, value=None, data_origin='synthetic'),

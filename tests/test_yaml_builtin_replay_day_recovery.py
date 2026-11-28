@@ -75,9 +75,12 @@ def test_builtin_replay_yaml_repairs_short_overlap_miss_at_saved_cut(tmp_path):
     assert comparison == KeyComparison('keys_match') and repaired is not None and repaired != short_receipt
     assert calls == [('notify', day), ('reread', day)]
     capture = SyntheticIncrementalCapture.reopen(root)
-    assert json.loads(pointer.read_bytes()) == {'position': cut, 'version': repaired[1]}
+    binding = dict(source_id='shop_demo', table='app_events', key='key', time='original_us',
+                   pii={'user_id': 'hash'})
+    assert json.loads(pointer.read_bytes()) == dict(position=cut, version=repaired[1], binding=binding)
     after = read_confirmed(repaired)
     assert after['prior_watermark_us'] == after['next_watermark_us'] == capture.watermark_us == cut
+    assert after['binding'] == binding
     assert [(row['key'], row['event_us'], row['data_origin']) for row in after['rows']] == [
         (key, original[key], 'replay') for key in inventory
     ]

@@ -61,18 +61,21 @@ def test_yaml_incremental_reopen_keeps_overlap_once_and_all_new_keys(tmp_path):
         assert proc.returncode == 0, proc.stderr
         return json.loads(proc.stdout)
 
+    binding = dict(source_id='shop_demo', table='app_events', key='event_id', time='created_at',
+                   pii={'user_id': 'hash'})
+
     def confirmed(result, expected_cut):
         # After the writer exits, check the selected version and read its verified raw bytes.
         restored = SyntheticIncrementalCapture.reopen(root)
         name, version = result['receipt']
         assert restored.watermark_us == expected_cut
-        assert json.loads((root / 'checkpoint.json').read_bytes()) == dict(position=expected_cut, version=version)
+        assert json.loads((root / 'checkpoint.json').read_bytes()) == dict(position=expected_cut, version=version, binding=binding)
         with open_raw_container(restored.backend, name, version) as stream:
             return json.load(stream)
 
     def expected(prior, cut, rows):
         # Build expected records independently from named fixture instants, not collector output.
-        return dict(prior_watermark_us=prior, next_watermark_us=cut,
+        return dict(prior_watermark_us=prior, next_watermark_us=cut, binding=binding,
                     rows=[dict(key=key, event_us=at, value=None, data_origin='replay') for key, at in rows])
 
     overlap = incoming('seen', 29 * minute)
