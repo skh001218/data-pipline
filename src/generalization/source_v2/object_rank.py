@@ -1,6 +1,7 @@
 """Generate one no-join event-count rank query for a synthetic SQLite relation."""
 from dataclasses import dataclass
 
+from .mart_identity import MartDefinitionIdentity, mart_definition_identities
 from .validator import assess_safety
 
 
@@ -11,6 +12,7 @@ class SyntheticObjectRank:
     params: tuple[int]
     dialect: str = 'sqlite'
     execution_ready: bool = False
+    definition_identity: MartDefinitionIdentity | None = None
 
 
 _TABLE = 'synthetic_rank_events'
@@ -35,7 +37,9 @@ def generate_object_rank(config, name: str) -> SyntheticObjectRank:
     # SQLite LIMIT treats negative numbers as unlimited, so reject rather than clamp them.
     if type(top_n) is not int or not 1 <= top_n < 2**63:
         raise ValueError('invalid_synthetic_top_n')
-    return SyntheticObjectRank(name, _SQL, (top_n,))
+    # Bind the rendered SQL and its parameter to the same declared definition.
+    identity = mart_definition_identities(config)[name]
+    return SyntheticObjectRank(name, _SQL, (top_n,), definition_identity=identity)
 
 
 # Count fixture events by their fixed, non-null ASCII key; binary ordering fixes

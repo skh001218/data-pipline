@@ -2,7 +2,7 @@
 
 from dataclasses import asdict
 
-from . import daily_aggregate
+from . import daily_aggregate, object_rank
 from .mart_identity import mart_definition_identities
 
 
@@ -38,6 +38,24 @@ def preview_marts(config, validation):
         identity = identities.get(mart['name'])
         entry['definition_identity'] = asdict(identity) if identity is not None else None
         result['marts'].append(entry)
+        if mart['op'] == 'rank' and identity is not None:
+            # Only the existing generator may admit the fixed no-join fixture binding.
+            try:
+                rank = object_rank.generate_object_rank(config, mart['name'])
+            except ValueError:
+                continue
+            if (rank.name != mart['name'] or rank.definition_identity != identity
+                    or rank.dialect != 'sqlite' or rank.execution_ready is not False
+                    or rank.params != (mart['top_n'],)):
+                entry['unresolved'] = [{'path': path, 'reason': 'generated_definition_mismatch'}]
+                continue
+            # Preserve runtime evidence gaps even when the fixture SQL can be shown.
+            entry.update(status='rank_preview', generated_sql=rank.sql,
+                         generated_sql_params=list(rank.params), generated_sql_dialect=rank.dialect,
+                         generated_sql_scope='synthetic_only', unresolved=[
+                             item for item in validation['unresolved']
+                             if item['path'].startswith(path + '.')])
+            continue
         if mart['op'] != 'aggregate':
             continue
         dims = mart.get('by', [])
