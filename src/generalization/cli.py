@@ -27,7 +27,7 @@ def _invalid(reason):
             'errors': [{'path': '$', 'reason': reason}], 'unresolved': [], 'confirmed': []}
 
 
-def _validate_file(path):
+def _assess_file(path):
     import yaml
     from .source_v2.validator import assess_safety
 
@@ -35,15 +35,30 @@ def _validate_file(path):
         # 파일 내용만 파싱한다. secret_ref는 검증기에서 이름으로만 검사한다.
         raw = path.read_bytes()
     except OSError:
-        return _invalid('config_unreadable')
+        return None, None, _invalid('config_unreadable')
     try:
         config = _load(raw)
     except (yaml.YAMLError, UnicodeError, ValueError, RecursionError):
-        return _invalid('invalid_yaml')
+        return None, None, _invalid('invalid_yaml')
     try:
-        return assess_safety(config)
+        return raw, config, assess_safety(config)
     except (TypeError, ValueError, RecursionError):
-        return _invalid('invalid_config_value')
+        return None, None, _invalid('invalid_config_value')
+
+
+def _validate_file(path):
+    return _assess_file(path)[2]
+
+
+def _plan_file(path):
+    from hashlib import sha256
+    from .source_v2.mart_plan import preview_marts
+
+    # Bind the preview to the same bytes the existing validator actually parsed.
+    raw, config, validation = _assess_file(path)
+    report = preview_marts(config, validation)
+    report['config_sha256'] = sha256(raw).hexdigest() if raw is not None else None
+    return (2 if report['errors'] else 3), report
 
 
 def _inspect_file(path, test_provider):
@@ -82,13 +97,21 @@ def _inspect_file(path, test_provider):
 def main(argv=None, *, _inspect_test_provider=None):
     # 기존 ingest 및 단계별 스크립트의 진입점은 건드리지 않는다.
     parser = argparse.ArgumentParser(prog='elp')
-    source = parser.add_subparsers(dest='domain', required=True).add_parser('source')
+    domains = parser.add_subparsers(dest='domain', required=True)
+    source = domains.add_parser('source')
     commands = source.add_subparsers(dest='command', required=True)
     validate = commands.add_parser('validate')
     validate.add_argument('config', type=Path)
     inspect = commands.add_parser('inspect')
     inspect.add_argument('config', type=Path)
+    mart = domains.add_parser('mart')
+    plan = mart.add_subparsers(dest='command', required=True).add_parser('plan')
+    plan.add_argument('config', type=Path)
     args = parser.parse_args(argv)
+    if args.domain == 'mart':
+        code, result = _plan_file(args.config)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return code
     if args.command == 'inspect':
         code, result = _inspect_file(args.config, _inspect_test_provider)
         print(json.dumps(result, ensure_ascii=False, indent=2))
