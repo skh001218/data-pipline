@@ -6,13 +6,26 @@ import json
 from ingest.stream_replay import replay_event_us
 
 
+# Reuse the existing synthetic tier transition without modifying the mixed replay schedule.
+_CUSTOMER_KEY = "fixture-customer"
+_CUSTOMER_TABLE = "customers"
+_CUSTOMER_ID_COLUMN = "customer_id"
+_CUSTOMER_ID = "fixture-customer-id"
+_CUSTOMER_INSERT = (0, "INSERT", _CUSTOMER_KEY, "fixture-tier-a", "replay")
+_CUSTOMER_UPDATE = (6, "UPDATE", _CUSTOMER_KEY, "fixture-tier-b", "simulated_change")
+_CUSTOMER_ROWS = tuple(
+    (offset, op, key, ((_CUSTOMER_ID_COLUMN, _CUSTOMER_ID), ("value", tier)), origin)
+    for offset, op, key, tier, origin in (_CUSTOMER_INSERT, _CUSTOMER_UPDATE)
+)
+
+
 # Only fictional keys and values: this is not a physical table contract, and a
 # real Online Retail II credit invoice is never paired with a real order here.
 _ROWS = (
     (0, "INSERT", "fixture-order", "paid", "replay"),
-    (0, "INSERT", "fixture-customer", "fixture-tier-a", "replay"),
+    _CUSTOMER_INSERT,
     (4, "UPDATE", "fixture-order", "cancelled", "simulated_change"),
-    (6, "UPDATE", "fixture-customer", "fixture-tier-b", "simulated_change"),
+    _CUSTOMER_UPDATE,
     (8, "INSERT", "fixture-delete-target", "fixture-value", "simulated_change"),
     (10, "DELETE", "fixture-delete-target", None, "simulated_change"),
 )
@@ -122,6 +135,8 @@ def _fixture(plan: SyntheticReplay) -> tuple[str, tuple]:
         raise ValueError("unsupported_synthetic_replay_table")
     if plan.keyed_orders and plan.table == "orders":
         return "p2-synthetic-keyed-orders-replay-v1", _KEYED_ORDER_ROWS
+    if not plan.keyed_orders and plan.table == _CUSTOMER_TABLE:
+        return "p2-synthetic-cdc-customer-tier-v1", _CUSTOMER_ROWS
     if not plan.keyed_orders and plan.table in _INCREMENTAL_FIXTURES:
         return _INCREMENTAL_FIXTURES[plan.table]
     if plan.table == "fixture_state" and not plan.keyed_orders:
@@ -172,11 +187,20 @@ def build_synthetic_contract_order_replay(
     return plan
 
 
+def build_synthetic_customer_tier_replay(*, T0_us: int, num: int, den: int) -> SyntheticReplay:
+    """Select only the dedicated synthetic customer dimension and its tier changes."""
+    plan = SyntheticReplay(T0_us, num, den, table=_CUSTOMER_TABLE)
+    _schedule(plan, _CUSTOMER_ROWS)
+    return plan
+
+
 def replay_cdc_declaration(plan: SyntheticReplay) -> tuple[str, str, str] | None:
     """Expose only the selected fixture's declared table, CDC role, and source key."""
     _, rows = _fixture(plan)
     if rows is _CONTRACT_ORDER_ROWS or rows is _CONTRACT_ORDER_EVENT_ROWS:
         return _CONTRACT_ORDER_TABLE, _CONTRACT_ORDER_ROLE, _CONTRACT_ORDER_KEY
+    if rows is _CUSTOMER_ROWS:
+        return _CUSTOMER_TABLE, "dimension", _CUSTOMER_ID_COLUMN
     return None
 
 
@@ -220,7 +244,7 @@ def replay_after(plan: SyntheticReplay, checkpoint: dict[str, object] | None = N
             continue
         event = {"synthetic_only": True, "seq": index, "due_us": due[index - 1],
                  "op": op, "key": key}
-        if plan.table == "orders":
+        if plan.table in ("orders", _CUSTOMER_TABLE):
             # Build a fresh after-image using the explicit fixture fields, not the clock.
             event["after"] = None if value is None else dict(value, key=key, data_origin=origin)
         else:

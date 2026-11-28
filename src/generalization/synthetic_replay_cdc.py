@@ -2,8 +2,8 @@
 from collections.abc import Mapping
 
 from .cdc_offline import LocalCaptureConfirmation, LocalCDCSession
-from .synthetic_replay_customer_history import _CUSTOMER_KEY, _customer_tier_versions
-from .synthetic_source_replay import SyntheticReplay, replay_after
+from .synthetic_replay_customer_history import _customer_tier_versions
+from .synthetic_source_replay import SyntheticReplay, _CUSTOMER_KEY, _CUSTOMER_TABLE, replay_after
 
 
 def capture_replay_batch(
@@ -47,24 +47,26 @@ def capture_replay_batch(
         if change["synthetic_only"] is not True or origin not in ("replay", "simulated_change"):
             raise ValueError("synthetic_replay_change_required")
         key, op = change["key"], change["op"]
-        # Orders already carry a complete after-image. Keep the legacy scalar adapter separate.
-        if plan.table == "orders":
+        # Contract tables carry complete after-images; keep the legacy scalar adapter separate.
+        if plan.table in ("orders", _CUSTOMER_TABLE):
             after = change["after"]
         else:
             after = None if op == "DELETE" else {"key": key, "value": change["value"], "data_origin": origin}
         events.append({"lsn": change["seq"], "table": plan.table, "key": key,
                        "op": op, "after": after, "data_origin": origin})
     # Commit-time evidence is part of the validated envelope, not the replay clock or a sidecar.
-    customer = [event for event in events if event["table"] == "fixture_state" and event["key"] == _CUSTOMER_KEY]
+    customer_table = _CUSTOMER_TABLE if plan.table == _CUSTOMER_TABLE else "fixture_state"
+    customer = [event for event in events if event["table"] == customer_table and event["key"] == _CUSTOMER_KEY]
     if customer_commit_us is not None or customer:
-        prior_customer = session.confirmed_changes("fixture_state", _CUSTOMER_KEY)
-        clocked = any("commit_us" in event for event in prior_customer)
+        prior_customer = session.confirmed_changes(customer_table, _CUSTOMER_KEY)
+        # The dedicated SCD2 fixture requires explicit commit times from its first batch.
+        clocked = customer_table == _CUSTOMER_TABLE or any("commit_us" in event for event in prior_customer)
         if customer_commit_us is not None or clocked:
             supplied = dict(customer_commit_us) if customer_commit_us is not None else {}
             if any(type(seq) is not int for seq in supplied) or supplied.keys() != {event["lsn"] for event in customer}:
                 raise ValueError("commit_time_unconfirmed")
             for event in customer:
                 event["commit_us"] = supplied[event["lsn"]]
-            _customer_tier_versions((*prior_customer, *customer))
+            _customer_tier_versions((*prior_customer, *customer), table=customer_table)
     confirmation = session.capture_local(events, replay_plan_sha256=plan_hash)
     return confirmation, batch[-1]["checkpoint"]

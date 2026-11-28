@@ -6,10 +6,9 @@ from .source_v2.scd2_commit_history import (
     SyntheticDimensionVersion,
     build_commit_history,
 )
-from .synthetic_source_replay import SyntheticReplay, replay_after
-
-
-_CUSTOMER_KEY = "fixture-customer"
+from .synthetic_source_replay import (
+    SyntheticReplay, _CUSTOMER_ID_COLUMN, _CUSTOMER_KEY, _CUSTOMER_TABLE, replay_after,
+)
 
 
 def build_replayed_customer_tier_history(
@@ -36,12 +35,18 @@ def build_replayed_customer_tier_history(
     )
 
 
-def confirmed_customer_tier_versions(session: LocalCDCSession) -> tuple[SyntheticDimensionVersion, ...]:
-    """Project only the customer changes selected by the verified local checkpoint."""
-    return _customer_tier_versions(session.confirmed_changes("fixture_state", _CUSTOMER_KEY))
+def confirmed_customer_tier_versions(
+    session: LocalCDCSession, *, table: str = "fixture_state",
+) -> tuple[SyntheticDimensionVersion, ...]:
+    """Project the selected local fixture, preserving the legacy default."""
+    if table not in ("fixture_state", _CUSTOMER_TABLE):
+        raise ValueError("unsupported_dimension_transition")
+    return _customer_tier_versions(session.confirmed_changes(table, _CUSTOMER_KEY), table=table)
 
 
-def _customer_tier_versions(events: tuple[dict, ...]) -> tuple[SyntheticDimensionVersion, ...]:
+def _customer_tier_versions(
+    events: tuple[dict, ...], *, table: str = "fixture_state",
+) -> tuple[SyntheticDimensionVersion, ...]:
     # An empty prefix has no version; a confirmed insert alone opens the first one.
     if not events:
         return ()
@@ -56,7 +61,11 @@ def _customer_tier_versions(events: tuple[dict, ...]) -> tuple[SyntheticDimensio
         when = event.get("commit_us")
         if type(when) is not int or not -(2**63) <= when < 2**63:
             raise ValueError("commit_time_unconfirmed")
-        changes.append(SyntheticDimensionChange(event["key"], event["op"], when, value))
+        # The dedicated dimension uses the explicitly supplied business key, not the CDC key.
+        key = event["after"].get(_CUSTOMER_ID_COLUMN) if table == _CUSTOMER_TABLE else event["key"]
+        if type(key) is not str or not key:
+            raise ValueError("unsupported_dimension_transition")
+        changes.append(SyntheticDimensionChange(key, event["op"], when, value))
     if len(changes) == 1:
         first = changes[0]
         return (SyntheticDimensionVersion(first.key, first.value, first.commit_us, None),)
