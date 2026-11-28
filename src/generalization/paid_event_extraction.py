@@ -1,8 +1,9 @@
-"""Project N-05 events from confirmed synthetic order rows."""
+"""Project N-05 events from declared fields in confirmed synthetic rows."""
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 import re
+from typing import TypeVar
 
 
 _SEGMENT = re.compile(r'[A-Za-z0-9_.-]+')
@@ -18,11 +19,19 @@ _ORDER_EVENT_COLUMNS = {
 
 
 @dataclass(frozen=True)
-class OrderEvent:
+class TableEvent:
     event_id: str
     event_ts_utc: datetime
     action: str
     data_origin: str
+
+
+@dataclass(frozen=True)
+class OrderEvent(TableEvent):
+    """The existing order projection result type."""
+
+
+_Event = TypeVar('_Event', bound=TableEvent)
 
 
 @dataclass(frozen=True)
@@ -54,7 +63,8 @@ def project_paid_events(source_id: str, events_from: Mapping[str, str],
     if not isinstance(events_from, Mapping) or events_from.get('order_paid') != 'paid_at':
         raise ValueError('order_paid_declaration_unconfirmed')
     return tuple(PaidEvent(event.event_id, event.event_ts_utc, data_origin=event.data_origin)
-                 for event in _project_order_events(source_id, (('order_paid', 'paid_at'),), rows, legacy_paid=True))
+                 for event in _project_events(source_id, 'orders', 'key', (('order_paid', 'paid_at'),),
+                                              rows, OrderEvent, legacy_paid=True))
 
 
 def project_order_events(source_id: str, events_from: Mapping[str, str],
@@ -66,13 +76,24 @@ def project_order_events(source_id: str, events_from: Mapping[str, str],
     if not columns or any(action not in _ORDER_EVENT_COLUMNS or _ORDER_EVENT_COLUMNS[action] != column
                           for action, column in columns):
         raise ValueError('order_event_declaration_unconfirmed')
-    return _project_order_events(source_id, columns, rows)
+    return _project_events(source_id, 'orders', 'key', columns, rows, OrderEvent)
 
 
-def _project_order_events(source_id: str, columns: tuple[tuple[str, str], ...],
-                          rows: Iterable[Mapping[str, object]], *,
-                          legacy_paid: bool = False) -> tuple[OrderEvent, ...]:
-    # Reuse key/provenance validation at the confirmed-row boundary for both callers.
+def project_table_events(source_id: str, table: str, *, key: str, events_from: Mapping[str, str],
+                         rows: Iterable[Mapping[str, object]]) -> tuple[TableEvent, ...]:
+    """Validate the minimal parsed declaration and use only its literal field names."""
+    if not _segment(table) or not _segment(key) or not isinstance(events_from, Mapping):
+        raise ValueError('table_event_declaration_unconfirmed')
+    columns = tuple(events_from.items())
+    if not columns or any(not _segment(action) or not _segment(column) for action, column in columns):
+        raise ValueError('table_event_declaration_unconfirmed')
+    return _project_events(source_id, table, key, columns, rows, TableEvent)
+
+
+def _project_events(source_id: str, table: str, key_column: str, columns: tuple[tuple[str, str], ...],
+                    rows: Iterable[Mapping[str, object]], event_type: type[_Event], *,
+                    legacy_paid: bool = False) -> tuple[_Event, ...]:
+    # Validate confirmed provenance and identity once, before exposing any result rows.
     if not _segment(source_id):
         raise ValueError('invalid_synthetic_event_source')
     seen = set()
@@ -83,14 +104,19 @@ def _project_order_events(source_id: str, columns: tuple[tuple[str, str], ...],
         origin = row.get('data_origin')
         if not isinstance(origin, str) or origin not in ('synthetic', 'replay', 'simulated_change'):
             raise ValueError('synthetic_order_row_required')
-        key = row.get('key')
+        # A declared identity column is never inferred from the synthetic CDC envelope.
+        if event_type is TableEvent and key_column not in row:
+            raise ValueError('table_event_key_missing')
+        key = row.get(key_column)
         if not isinstance(key, str) or not _segment(key) or key in seen:
-            raise ValueError('invalid_synthetic_order_key')
+            raise ValueError('invalid_synthetic_table_event_key' if event_type is TableEvent
+                             else 'invalid_synthetic_order_key')
         seen.add(key)
         for action, column in columns:
             # A missing declared field is invalid; explicit NULL is not an event.
             if column not in row:
-                raise ValueError('paid_event_time_missing' if legacy_paid else 'order_event_time_missing')
+                raise ValueError('paid_event_time_missing' if legacy_paid else
+                                 'table_event_time_missing' if event_type is TableEvent else 'order_event_time_missing')
             value = row[column]
             if value is None:
                 continue
@@ -99,6 +125,7 @@ def _project_order_events(source_id: str, columns: tuple[tuple[str, str], ...],
             except ValueError:
                 if legacy_paid:
                     raise
-                raise ValueError('synthetic_order_event_time_must_be_utc') from None
-            events.append(OrderEvent(f'{source_id}:orders:{key}:{action}', timestamp, action, origin))
+                raise ValueError('synthetic_table_event_time_must_be_utc' if event_type is TableEvent
+                                 else 'synthetic_order_event_time_must_be_utc') from None
+            events.append(event_type(f'{source_id}:{table}:{key}:{action}', timestamp, action, origin))
     return tuple(sorted(events, key=lambda event: event.event_id))

@@ -23,7 +23,9 @@ from uuid import uuid4
 from lake_io import DatasetPolicy, LocalBackend, PathEscapeError
 from lake_io.raw_reader import RawIntegrityError, open_raw_container
 
-from .paid_event_extraction import OrderEvent, PaidEvent, project_order_events, project_paid_events
+from .paid_event_extraction import (
+    OrderEvent, PaidEvent, TableEvent, project_order_events, project_paid_events, project_table_events,
+)
 
 
 def _position(value):
@@ -440,6 +442,11 @@ class LocalCDCSession:
     def order_events(self, source_id: str, events_from: Mapping[str, str]) -> tuple[OrderEvent, ...]:
         """Project declared events from this session's confirmed synthetic orders only."""
         return project_order_events(source_id, events_from, self.rows("orders"))
+
+    def table_events(self, source_id: str, table: str, *, key: str,
+                     events_from: Mapping[str, str]) -> tuple[TableEvent, ...]:
+        """Extract declared events from the named table's confirmed synthetic rows."""
+        return project_table_events(source_id, table, key=key, events_from=events_from, rows=self.rows(table))
 
     def confirmed_replay_checkpoint(self) -> dict[str, object] | None:
         """Rebuild the producer token from the confirmed CDC state only."""
