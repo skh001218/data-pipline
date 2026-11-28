@@ -18,6 +18,15 @@ _ROWS = (
 )
 
 
+# Explicit full after-images for a separate orders fixture. The cancellation
+# retains this fixture's paid_at; it does not define an operational cancellation policy.
+_ORDER_ROWS = (
+    (0, "INSERT", "fixture-order", (("status", "paid"), ("paid_at", "2026-01-01T10:00:00Z")), "replay"),
+    (4, "UPDATE", "fixture-order", (("status", "cancelled"), ("paid_at", "2026-01-01T10:00:00Z")), "simulated_change"),
+    (8, "DELETE", "fixture-order", None, "simulated_change"),
+)
+
+
 @dataclass(frozen=True)
 class SyntheticReplay:
     """Fixed scenario input; no file paths, real-data fields, sink or wall clock."""
@@ -25,17 +34,34 @@ class SyntheticReplay:
     T0_us: int
     num: int
     den: int
+    table: str = "fixture_state"
 
 
-def _schedule(plan: SyntheticReplay) -> tuple[int, ...]:
+def _fixture(plan: SyntheticReplay) -> tuple[str, tuple]:
+    # Keep the legacy namespace and rows unchanged so saved tokens remain valid.
+    if plan.table == "fixture_state":
+        return "p2-synthetic-replay-v1", _ROWS
+    if plan.table == "orders":
+        return "p2-synthetic-orders-replay-v1", _ORDER_ROWS
+    raise ValueError("unsupported_synthetic_replay_table")
+
+
+def _schedule(plan: SyntheticReplay, rows: tuple) -> tuple[int, ...]:
     # Reuse Stage 5's integer speed/overflow rules with a synthetic time origin.
     return tuple(replay_event_us(T0_us=plan.T0_us, t0_us=0, original_us=row[0],
-                                 num=plan.num, den=plan.den) for row in _ROWS)
+                                 num=plan.num, den=plan.den) for row in rows)
 
 
 def build_synthetic_replay(*, T0_us: int, num: int, den: int) -> SyntheticReplay:
     plan = SyntheticReplay(T0_us, num, den)
-    _schedule(plan)  # Refuse invalid clocks even if the consumer never requests rows.
+    _schedule(plan, _ROWS)  # Refuse invalid clocks even if the consumer never requests rows.
+    return plan
+
+
+def build_synthetic_order_replay(*, T0_us: int, num: int, den: int) -> SyntheticReplay:
+    """Select the explicit synthetic orders fixture without changing the scalar scenario."""
+    plan = SyntheticReplay(T0_us, num, den, table="orders")
+    _schedule(plan, _ORDER_ROWS)
     return plan
 
 
@@ -46,9 +72,10 @@ def replay_after(plan: SyntheticReplay, checkpoint: dict[str, object] | None = N
     This function proves deterministic resumption from that boundary, not atomic
     sink/checkpoint durability or exactly-once delivery on a live system.
     """
-    due = _schedule(plan)
-    # Bind the resume token to the ordered fixture and clock, not just a time or index.
-    serial = json.dumps(["p2-synthetic-replay-v1", plan.T0_us, plan.num, plan.den, _ROWS],
+    namespace, rows = _fixture(plan)
+    due = _schedule(plan, rows)
+    # Bind the resume token to the ordered fixture (including its payloads) and clock.
+    serial = json.dumps([namespace, plan.T0_us, plan.num, plan.den, rows],
                         separators=(",", ":"), allow_nan=False).encode("utf-8")
     digest = sha256(serial).hexdigest()
     position = 0
@@ -57,12 +84,23 @@ def replay_after(plan: SyntheticReplay, checkpoint: dict[str, object] | None = N
             raise ValueError("replay_checkpoint_mismatch")
         seq = checkpoint["seq"]
         if (checkpoint["schedule_sha256"] != digest or type(seq) is not int
-                or not 1 <= seq <= len(_ROWS)):
+                or not 1 <= seq <= len(rows)):
             raise ValueError("replay_checkpoint_mismatch")
         position = seq
 
     # Equal timestamps use the declared fixture order (sequence), including on resume.
-    return tuple({"synthetic_only": True, "seq": index, "due_us": due[index - 1],
-                  "op": op, "key": key, "value": value, "data_origin": origin,
-                  "checkpoint": {"schedule_sha256": digest, "seq": index}}
-                 for index, (_, op, key, value, origin) in enumerate(_ROWS, 1) if index > position)
+    offered = []
+    for index, (_, op, key, value, origin) in enumerate(rows, 1):
+        if index <= position:
+            continue
+        event = {"synthetic_only": True, "seq": index, "due_us": due[index - 1],
+                 "op": op, "key": key}
+        if plan.table == "orders":
+            # Build a fresh after-image using the explicit fixture fields, not the clock.
+            event["after"] = None if value is None else dict(value, key=key, data_origin=origin)
+        else:
+            event["value"] = value
+        event["data_origin"] = origin
+        event["checkpoint"] = {"schedule_sha256": digest, "seq": index}
+        offered.append(event)
+    return tuple(offered)

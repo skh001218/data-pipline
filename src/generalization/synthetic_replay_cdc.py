@@ -3,9 +3,6 @@ from .cdc_offline import LocalCaptureConfirmation, LocalCDCSession
 from .synthetic_source_replay import SyntheticReplay, replay_after
 
 
-_TABLE = "fixture_state"
-
-
 def capture_replay_batch(
     session: LocalCDCSession,
     plan: SyntheticReplay,
@@ -26,7 +23,7 @@ def capture_replay_batch(
     offered = replay_after(plan, checkpoint)
     prior = 0 if checkpoint is None else checkpoint["seq"]
     if (session.checkpoint != prior or session.applied_count != prior
-            or (prior == 0 and session.rows(_TABLE))):
+            or (prior == 0 and session.rows(plan.table))):
         raise ValueError("replay_cdc_position_mismatch")
     # The producer already attested the token; require the sink to attest the same plan.
     plan_token = checkpoint if checkpoint is not None else offered[0]["checkpoint"]
@@ -45,11 +42,12 @@ def capture_replay_batch(
         if change["synthetic_only"] is not True or origin not in ("replay", "simulated_change"):
             raise ValueError("synthetic_replay_change_required")
         key, op = change["key"], change["op"]
-        # DELETE preserves provenance in the envelope only; there is no remaining row.
-        after = None if op == "DELETE" else {
-            "key": key, "value": change["value"], "data_origin": origin,
-        }
-        events.append({"lsn": change["seq"], "table": _TABLE, "key": key,
+        # Orders already carry a complete after-image. Keep the legacy scalar adapter separate.
+        if plan.table == "orders":
+            after = change["after"]
+        else:
+            after = None if op == "DELETE" else {"key": key, "value": change["value"], "data_origin": origin}
+        events.append({"lsn": change["seq"], "table": plan.table, "key": key,
                        "op": op, "after": after, "data_origin": origin})
     confirmation = session.capture_local(events, replay_plan_sha256=plan_hash)
     return confirmation, batch[-1]["checkpoint"]
