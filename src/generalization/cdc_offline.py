@@ -23,7 +23,7 @@ from uuid import uuid4
 from lake_io import DatasetPolicy, LocalBackend, PathEscapeError
 from lake_io.raw_reader import RawIntegrityError, open_raw_container
 
-from .paid_event_extraction import PaidEvent, project_paid_events
+from .paid_event_extraction import OrderEvent, PaidEvent, project_order_events, project_paid_events
 
 
 def _position(value):
@@ -436,6 +436,10 @@ class LocalCDCSession:
     def paid_events(self, source_id: str, events_from: Mapping[str, str]) -> tuple[PaidEvent, ...]:
         """Project only this session's confirmed synthetic orders, never trial rows."""
         return project_paid_events(source_id, events_from, self.rows("orders"))
+
+    def order_events(self, source_id: str, events_from: Mapping[str, str]) -> tuple[OrderEvent, ...]:
+        """Project declared events from this session's confirmed synthetic orders only."""
+        return project_order_events(source_id, events_from, self.rows("orders"))
 
     def confirmed_replay_checkpoint(self) -> dict[str, object] | None:
         """Rebuild the producer token from the confirmed CDC state only."""
