@@ -1,0 +1,65 @@
+"""Use validated source-v2 overlap settings for an isolated synthetic capture."""
+from collections.abc import Iterable, Mapping
+
+import yaml
+
+from ..incremental_overlap import EventRow
+from ..incremental_raw_confirmation import SyntheticIncrementalCapture
+from .validator import assess_safety
+from .yaml_loader import _load
+
+
+def _event_rows(visible: Iterable[Mapping[str, object]], key: str, time: str) -> Iterable[EventRow]:
+    # Read the declared source clock in integer UTC microseconds, never a delivery deadline.
+    for row in visible:
+        if not isinstance(row, Mapping):
+            raise ValueError('invalid_incremental_event')
+        identity, timestamp, origin = row.get(key), row.get(time), row.get('data_origin')
+        if not isinstance(identity, str) or type(timestamp) is not int or not isinstance(origin, str):
+            raise ValueError('invalid_incremental_event')
+        yield EventRow(identity, timestamp, data_origin=origin)
+
+
+def _incremental_settings(raw: bytes, table: str) -> tuple[str, str, int]:
+    """Validate the selected declaration before either local ingestion path is called."""
+    try:
+        config = _load(raw)
+    except (yaml.YAMLError, UnicodeError, ValueError, RecursionError):
+        raise ValueError('source_yaml_invalid') from None
+    try:
+        report = assess_safety(config)
+    except (TypeError, ValueError, RecursionError):
+        raise ValueError('source_configuration_invalid') from None
+    if not report['configuration_valid'] or report['errors']:
+        raise ValueError('source_configuration_invalid')
+
+    settings = config['tables'].get(table) if type(table) is str else None
+    if settings is None or settings.get('role') != 'event_stream' or settings.get('capture') != 'incremental':
+        raise ValueError('incremental_declaration_unconfirmed')
+    key, time, overlap = settings.get('key'), settings.get('time'), settings.get('overlap_minutes')
+    # The schema admits numeric overlap; the existing local collector supports positive whole minutes only.
+    if (not isinstance(key, str) or not key.strip() or not isinstance(time, str) or not time.strip()
+            or type(overlap) is not int or overlap <= 0):
+        raise ValueError('incremental_declaration_unconfirmed')
+    return key, time, overlap
+
+
+def confirm_incremental_from_yaml(
+    capture: SyntheticIncrementalCapture, raw: bytes, *, table: str,
+    visible: Iterable[Mapping[str, object]], cut_us: int,
+) -> tuple[str, str]:
+    """Confirm a caller-provided single-table snapshot; never resolve connection settings."""
+    key, time, overlap = _incremental_settings(raw, table)
+    return capture.confirm(_event_rows(visible, key, time), cut_us=cut_us, overlap_minutes=overlap)
+
+
+def confirm_replay_incremental_from_yaml(
+    capture: SyntheticIncrementalCapture, raw: bytes, *, table: str,
+    visible: Iterable[dict], cut_us: int,
+) -> tuple[str, str]:
+    """Collect replay INSERTs through the existing #210 original-clock converter."""
+    key, time, overlap = _incremental_settings(raw, table)
+    # The replay envelope exposes exactly these columns; do not alias a delivery clock.
+    if (key, time) != ('key', 'original_us'):
+        raise ValueError('incremental_replay_declaration_unconfirmed')
+    return capture.confirm_replay_inserts(visible, cut_us=cut_us, overlap_minutes=overlap)

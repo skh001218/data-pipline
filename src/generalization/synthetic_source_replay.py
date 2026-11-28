@@ -44,6 +44,19 @@ _KEYED_ORDER_MUTATION_ROWS = _KEYED_ORDER_ROWS + (
 )
 
 
+# Minute-scale source times make the short and long overlap windows distinguishable.
+_MINUTE_US = 60_000_000
+_INCREMENTAL_OVERLAP_ROWS = (
+    (20 * _MINUTE_US, "INSERT", "late", "late", "replay"),
+    (29 * _MINUTE_US, "INSERT", "seen", "seen", "replay"),
+    (35 * _MINUTE_US, "INSERT", "new", "new", "replay"),
+)
+_INCREMENTAL_FIXTURES = {
+    "fixture_incremental": ("p2-synthetic-incremental-replay-v1", _ROWS),
+    "fixture_incremental_overlap": ("p2-synthetic-incremental-overlap-replay-v1", _INCREMENTAL_OVERLAP_ROWS),
+}
+
+
 @dataclass(frozen=True)
 class SyntheticReplay:
     """Fixed scenario input; no file paths, real-data fields, sink or wall clock."""
@@ -64,6 +77,8 @@ def _fixture(plan: SyntheticReplay) -> tuple[str, tuple]:
         raise ValueError("unsupported_synthetic_replay_table")
     if plan.keyed_orders and plan.table == "orders":
         return "p2-synthetic-keyed-orders-replay-v1", _KEYED_ORDER_ROWS
+    if not plan.keyed_orders and plan.table in _INCREMENTAL_FIXTURES:
+        return _INCREMENTAL_FIXTURES[plan.table]
     if plan.table == "fixture_state" and not plan.keyed_orders:
         return "p2-synthetic-replay-v1", _ROWS
     if plan.table == "orders":
@@ -80,6 +95,17 @@ def _schedule(plan: SyntheticReplay, rows: tuple) -> tuple[int, ...]:
 def build_synthetic_replay(*, T0_us: int, num: int, den: int) -> SyntheticReplay:
     plan = SyntheticReplay(T0_us, num, den)
     _schedule(plan, _ROWS)  # Refuse invalid clocks even if the consumer never requests rows.
+    return plan
+
+
+def build_synthetic_incremental_replay(
+    *, T0_us: int, num: int, den: int, overlap_fixture: bool = False,
+) -> SyntheticReplay:
+    """Opt into explicit original times; retain the scalar fixture for #210 compatibility."""
+    table = "fixture_incremental_overlap" if overlap_fixture else "fixture_incremental"
+    plan = SyntheticReplay(T0_us, num, den, table=table)
+    _, rows = _fixture(plan)
+    _schedule(plan, rows)
     return plan
 
 
@@ -125,7 +151,7 @@ def replay_after(plan: SyntheticReplay, checkpoint: dict[str, object] | None = N
 
     # Equal timestamps use the declared fixture order (sequence), including on resume.
     offered = []
-    for index, (_, op, key, value, origin) in enumerate(rows, 1):
+    for index, (original_us, op, key, value, origin) in enumerate(rows, 1):
         if index <= position:
             continue
         event = {"synthetic_only": True, "seq": index, "due_us": due[index - 1],
@@ -135,6 +161,9 @@ def replay_after(plan: SyntheticReplay, checkpoint: dict[str, object] | None = N
             event["after"] = None if value is None else dict(value, key=key, data_origin=origin)
         else:
             event["value"] = value
+        # Only the new plans expose the explicit source clock; legacy wire bytes stay unchanged.
+        if plan.table in _INCREMENTAL_FIXTURES:
+            event["original_us"] = original_us
         event["data_origin"] = origin
         event["checkpoint"] = {"schedule_sha256": digest, "seq": index}
         offered.append(event)
