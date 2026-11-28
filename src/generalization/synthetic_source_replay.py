@@ -36,6 +36,14 @@ _KEYED_ORDER_ROWS = (
 )
 
 
+# The opt-in fixture shares the insert payloads, but owns its mutation schedule and identity.
+_KEYED_ORDER_MUTATION_ROWS = _KEYED_ORDER_ROWS + (
+    (8, "UPDATE", "fixture-order-before",
+     (("customer_id", "fixture-customer"), ("paid_at", "2500-01-01T00:00:00.000002Z")), "simulated_change"),
+    (12, "DELETE", "fixture-order-before", None, "simulated_change"),
+)
+
+
 @dataclass(frozen=True)
 class SyntheticReplay:
     """Fixed scenario input; no file paths, real-data fields, sink or wall clock."""
@@ -45,10 +53,15 @@ class SyntheticReplay:
     den: int
     table: str = "fixture_state"
     keyed_orders: bool = False
+    include_mutations: bool = False
 
 
 def _fixture(plan: SyntheticReplay) -> tuple[str, tuple]:
     # Keep the legacy namespace and rows unchanged so saved tokens remain valid.
+    if plan.include_mutations:
+        if plan.keyed_orders and plan.table == "orders":
+            return "p2-synthetic-keyed-order-mutations-replay-v1", _KEYED_ORDER_MUTATION_ROWS
+        raise ValueError("unsupported_synthetic_replay_table")
     if plan.keyed_orders and plan.table == "orders":
         return "p2-synthetic-keyed-orders-replay-v1", _KEYED_ORDER_ROWS
     if plan.table == "fixture_state" and not plan.keyed_orders:
@@ -77,10 +90,13 @@ def build_synthetic_order_replay(*, T0_us: int, num: int, den: int) -> Synthetic
     return plan
 
 
-def build_synthetic_keyed_order_replay(*, T0_us: int, num: int, den: int) -> SyntheticReplay:
-    """Select the explicitly keyed paid-order fixture on the existing orders table."""
-    plan = SyntheticReplay(T0_us, num, den, table="orders", keyed_orders=True)
-    _schedule(plan, _KEYED_ORDER_ROWS)
+def build_synthetic_keyed_order_replay(
+    *, T0_us: int, num: int, den: int, include_mutations: bool = False,
+) -> SyntheticReplay:
+    """Choose the insert-only keyed fixture or opt into its correction and deletion."""
+    plan = SyntheticReplay(T0_us, num, den, table="orders", keyed_orders=True, include_mutations=include_mutations)
+    _, rows = _fixture(plan)
+    _schedule(plan, rows)
     return plan
 
 
