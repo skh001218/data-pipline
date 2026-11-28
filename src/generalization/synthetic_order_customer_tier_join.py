@@ -2,11 +2,13 @@
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 import sqlite3
 
 from ingest.scd2_lab import as_of_sql
 
 from .cdc_offline import LocalCDCSession
+from .local_projection_binding import CDCProjectionBinding
 from .paid_event_extraction import parse_synthetic_paid_time
 from .source_v2.confirmed_privacy import projection_dropped_columns, validated_projection_config
 from .source_v2.event_time_join import plan_synthetic_event_time_join
@@ -85,9 +87,9 @@ def join_confirmed_paid_order_tiers(
 
 
 def join_confirmed_paid_order_tiers_from_yaml(
-    orders: LocalCDCSession, customers: LocalCDCSession, raw: bytes,
+    orders_root: Path, customers_root: Path, raw: bytes,
 ) -> tuple[tuple[str, str], ...]:
-    """Apply both YAML privacy declarations before accessing either confirmed input."""
+    """Validate both declarations and saved pointers before opening either confirmed input."""
     config = validated_projection_config(raw)
     order = config['tables'].get('orders', {})
     customer = config['tables'].get('customers', {})
@@ -111,4 +113,11 @@ def join_confirmed_paid_order_tiers_from_yaml(
         # An explicit keep on a required field is not evidence that it is unprotected.
         if required & dropped or any(declaration.get('pii', {}).get(column) == 'keep' for column in required):
             raise ValueError('pii_join_dependency_unavailable')
+    # Reopen the two pinned versions only after both stored source/policy comparisons succeed.
+    source_id = config['source_id']
+    order_binding = CDCProjectionBinding(source_id, 'orders', tuple(sorted(order.get('pii', {}).items())))
+    customer_binding = CDCProjectionBinding(source_id, 'customers', tuple(sorted(customer.get('pii', {}).items())))
+    orders, customers = LocalCDCSession.reopen_projection_pair(
+        (orders_root, order_binding), (customers_root, customer_binding),
+    )
     return join_confirmed_paid_order_tiers(orders, customers, customer_table='customers')

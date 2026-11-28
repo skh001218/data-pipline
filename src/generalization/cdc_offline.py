@@ -347,6 +347,18 @@ def _prepare_local_history(backend: LocalBackend, encoded: str, position: int,
     return name, version, pointer
 
 
+@dataclass(frozen=True)
+class _SelectedCDCCheckpoint:
+    """Pin a validated pointer and its immutable raw-file identity for a later read."""
+
+    root: Path
+    pointer: bytes
+    name: str
+    version: str
+    position: int
+    binding: CDCProjectionBinding | None
+
+
 class _CDCProjectionBindingError(ValueError):
     """Report a pre-read policy rejection without treating it as raw corruption."""
 
@@ -403,6 +415,22 @@ class LocalCDCSession:
     @classmethod
     def reopen(cls, root: Path, *, projection: CDCProjectionBinding | None = None) -> "LocalCDCSession":
         """Open only the selected raw version and expose no partial replay."""
+        return cls._restore_selected(cls._select_checkpoint(root, projection=projection))
+
+    @classmethod
+    def reopen_projection_pair(
+        cls, first: tuple[Path, CDCProjectionBinding], second: tuple[Path, CDCProjectionBinding],
+    ) -> tuple["LocalCDCSession", "LocalCDCSession"]:
+        """Validate both pointers before either selected raw file is opened."""
+        left = cls._select_checkpoint(first[0], projection=first[1])
+        right = cls._select_checkpoint(second[0], projection=second[1])
+        return cls._restore_selected(left), cls._restore_selected(right)
+
+    @staticmethod
+    def _select_checkpoint(root: Path, *, projection: CDCProjectionBinding | None) -> _SelectedCDCCheckpoint:
+        """Read and verify only the pointer; never touch its referenced raw file here."""
+        if projection is not None and not isinstance(root, Path):
+            raise ValueError("cdc_projection_root_required")
         try:
             resolved = _local_root(root)
             info = resolved.stat()
@@ -429,6 +457,18 @@ class LocalCDCSession:
                     raise _CDCProjectionBindingError("cdc_store_binding_unconfirmed")
                 if not binding.permits_projection(projection):
                     raise _CDCProjectionBindingError("cdc_store_binding_mismatch")
+            return _SelectedCDCCheckpoint(resolved, pointer, name, version, position, binding)
+        except _CDCProjectionBindingError:
+            raise
+        except (OSError, PathEscapeError, ValueError, TypeError, RecursionError):
+            raise OSError("cdc_local_checkpoint_restore_failed") from None
+
+    @classmethod
+    def _restore_selected(cls, selected: _SelectedCDCCheckpoint) -> "LocalCDCSession":
+        """Verify and restore the exact selected history without reopening the pointer."""
+        resolved, pointer = selected.root, selected.pointer
+        name, version, position, binding = selected.name, selected.version, selected.position, selected.binding
+        try:
             backend = _local_backend(resolved)
             with open_raw_container(backend, name, version) as raw:
                 payload = raw.read(_LOCAL_BATCH_BYTES + 1)
@@ -443,8 +483,6 @@ class LocalCDCSession:
             storage, consumer = cls._replay(history)
             if consumer.checkpoint != position:
                 raise ValueError("checkpoint and raw positions differ")
-        except _CDCProjectionBindingError:
-            raise
         except (OSError, PathEscapeError, ValueError, TypeError, RecursionError):
             raise OSError("cdc_local_checkpoint_restore_failed") from None
         session = cls.__new__(cls)
