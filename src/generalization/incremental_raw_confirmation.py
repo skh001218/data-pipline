@@ -251,8 +251,12 @@ class SyntheticIncrementalCapture:
 
     def audit_local_day(self, day: date, source_keys: Iterable[str] | None) -> LocalDayKeyAudit:
         """Compare only the chosen UTC day's full inventory without rereading or writing."""
-        selected, _ = _partition_utc_day(self._state[1], day)
-        return LocalDayKeyAudit(day, compare_keys(selected, source_keys))
+        state = self._state
+        selected, _ = _partition_utc_day(state[1], day)
+        audit = LocalDayKeyAudit(day, compare_keys(selected, source_keys))
+        # The inventory may take time to consume; check the saved pointer before returning a verdict.
+        self._require_recovery_state(state)
+        return audit
 
     def _require_recovery_state(self, state: tuple[int, tuple[EventRow, ...]]) -> None:
         """Compare the audited state with the saved position, version and YAML binding."""
@@ -300,9 +304,10 @@ class SyntheticIncrementalCapture:
         keys = None if source_keys is None else tuple(source_keys)
         # Validate the inventory before mapping it to a day so duplicate keys are not lost.
         comparison = compare_keys(selected, keys)
+        # Even a read-only no-op must correspond to the current confirmed snapshot.
+        self._require_recovery_state(state)
         if keys is None or comparison.unexpected or not comparison.missing:
             return comparison, None
-        self._require_recovery_state(state)
         repair = recover_missing_dates(
             selected, dict.fromkeys(keys, day), saved_watermark_us=saved, reread_day=reread_day,
         )

@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from datetime import date
 import json
 from pathlib import Path
+from typing import NoReturn
 from unittest.mock import patch
 
 import pytest
@@ -164,3 +165,57 @@ def test_yaml_day_recovery_does_not_overwrite_another_instances_checkpoint(tmp_p
     assert [(r.key, r.event_us, r.value, r.data_origin) for r in reopened.confirmed_rows()] == [
         ('latest', latest_cut, 'latest-value', 'replay'), ('new', 35 * minute, 'new', 'replay'),
     ]
+
+
+@pytest.mark.parametrize('entry', ('audit', 'recover', 'yaml_audit_and_recover'))
+def test_yaml_day_comparison_rejects_stale_read_only_results(tmp_path, entry):
+    doc = (Path(__file__).resolve().parents[1] / 'docs/plan-detail/12-generic-db-mart.md').read_bytes()
+    raw = doc.split(b'### 18.5 ', 1)[1].split(b'```yaml\n', 1)[1].split(b'```', 1)[0]
+    raw = raw.replace(b'key: event_id', b'key: key', 1).replace(b'time: created_at', b'time: original_us', 1)
+    minute = 60_000_000
+    day, keys = date(1970, 1, 1), ('new',)
+    plan = build_synthetic_incremental_replay(T0_us=80 * minute, num=2, den=1, overlap_fixture=True)
+    new = next(row for row in replay_after(plan) if row['key'] == 'new')
+    root = tmp_path / 'capture'
+    pointer = root / 'checkpoint.json'
+    initial = SyntheticIncrementalCapture(root, watermark_us=0)
+    confirm_replay_incremental_from_yaml(initial, raw, table='app_events', visible=[new], cut_us=40 * minute)
+    stale = SyntheticIncrementalCapture.reopen(root)
+    writer = SyntheticIncrementalCapture.reopen(root)
+    assert stale.watermark_us == 40 * minute
+    assert stale.audit_local_day(day, keys) == LocalDayKeyAudit(day, KeyComparison('keys_match'))
+
+    latest = dict(new, key='latest', value='latest-value', original_us=45 * minute)
+    receipt = confirm_replay_incremental_from_yaml(writer, raw, table='app_events', visible=[latest], cut_us=45 * minute)
+    saved_pointer = pointer.read_bytes()
+    with open_raw_container(writer.backend, *receipt) as stream:
+        saved_raw = stream.read()
+
+    # All three read-only returns must fail rather than report a match from the old rows.
+    with (patch('generalization.incremental_raw_confirmation.open_raw_container', wraps=open_raw_container) as reader,
+          patch.object(stale.backend, 'ingest_raw', wraps=stale.backend.ingest_raw) as raw_write,
+          patch.object(storage, '_write_checkpoint', wraps=storage._write_checkpoint) as checkpoint_write):
+        def forbidden(_arg: object) -> NoReturn:
+            raise AssertionError('stale comparison ran a callback')
+
+        with pytest.raises(ValueError, match='^incremental_recovery_state_changed$'):
+            if entry == 'audit':
+                stale.audit_local_day(day, keys)
+            elif entry == 'recover':
+                stale.recover_local_day(day, keys, reread_day=forbidden)
+            else:
+                audit_and_recover_incremental_day_from_yaml(
+                    stale, raw, table='app_events', day=day, source_keys=keys,
+                    notify=forbidden, reread_day=forbidden,
+                )
+        reader.assert_not_called()
+        raw_write.assert_not_called()
+        checkpoint_write.assert_not_called()
+    assert stale.watermark_us == 40 * minute and pointer.read_bytes() == saved_pointer
+    restored = SyntheticIncrementalCapture.reopen(root)
+    assert restored.watermark_us == 45 * minute
+    assert restored.audit_local_day(day, keys) == LocalDayKeyAudit(
+        day, KeyComparison('recovery_required', unexpected=('latest',)),
+    )
+    with open_raw_container(restored.backend, *receipt) as stream:
+        assert stream.read() == saved_raw
