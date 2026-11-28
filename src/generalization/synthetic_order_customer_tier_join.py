@@ -8,6 +8,7 @@ from ingest.scd2_lab import as_of_sql
 
 from .cdc_offline import LocalCDCSession
 from .paid_event_extraction import parse_synthetic_paid_time
+from .source_v2.confirmed_privacy import projection_dropped_columns, validated_projection_config
 from .source_v2.event_time_join import plan_synthetic_event_time_join
 from .synthetic_replay_customer_history import confirmed_customer_tier_versions
 
@@ -81,3 +82,33 @@ def join_confirmed_paid_order_tiers(
         facts.append(SyntheticOrder(order_id, customer_id, event_us))
     # Validate the whole confirmed input before delegating; no partial joined rows escape.
     return join_confirmed_customer_tiers(customers, tuple(facts), customer_table=customer_table)
+
+
+def join_confirmed_paid_order_tiers_from_yaml(
+    orders: LocalCDCSession, customers: LocalCDCSession, raw: bytes,
+) -> tuple[tuple[str, str], ...]:
+    """Apply both YAML privacy declarations before accessing either confirmed input."""
+    config = validated_projection_config(raw)
+    order = config['tables'].get('orders', {})
+    customer = config['tables'].get('customers', {})
+    # Bind declarations to the existing fixture fields and the declared customer relationship.
+    endpoints = ('orders.customer_id', 'customers.customer_id')
+    has_edge = any(tuple(side.strip() for side in edge.split('->')) == endpoints
+                   for edge in config.get('relationships', []))
+    if ((order.get('role'), order.get('key'), order.get('capture')) != ('entity_state', 'order_id', 'cdc')
+            or order.get('events_from', {}).get('order_paid') != 'paid_at'
+            or (customer.get('role'), customer.get('key'), customer.get('capture'), customer.get('history'))
+            != ('dimension', 'customer_id', 'cdc', 'scd2') or not has_edge):
+        raise ValueError('paid_tier_join_declaration_unconfirmed')
+
+    # Resolve both hash holds first. The synthetic customer history's tier field is `value`.
+    order_dropped = projection_dropped_columns(order)
+    customer_dropped = projection_dropped_columns(customer)
+    for declaration, dropped, required in (
+        (order, order_dropped, {'order_id', 'customer_id', 'paid_at'}),
+        (customer, customer_dropped, {'customer_id', 'value'}),
+    ):
+        # An explicit keep on a required field is not evidence that it is unprotected.
+        if required & dropped or any(declaration.get('pii', {}).get(column) == 'keep' for column in required):
+            raise ValueError('pii_join_dependency_unavailable')
+    return join_confirmed_paid_order_tiers(orders, customers, customer_table='customers')
