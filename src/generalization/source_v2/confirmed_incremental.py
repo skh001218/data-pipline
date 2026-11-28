@@ -6,6 +6,7 @@ import yaml
 
 from ..incremental_overlap import EventRow, KeyComparison
 from ..incremental_raw_confirmation import LocalDayKeyAudit, SyntheticIncrementalCapture
+from .column_change import SyntheticCDCColumnCheck, check_column_change
 from .validator import assess_safety
 from .yaml_loader import _load
 
@@ -48,9 +49,13 @@ def _incremental_settings(raw: bytes, table: str) -> tuple[str, str, int]:
 def confirm_incremental_from_yaml(
     capture: SyntheticIncrementalCapture, raw: bytes, *, table: str,
     visible: Iterable[Mapping[str, object]], cut_us: int,
+    column_check: SyntheticCDCColumnCheck | None = None,
 ) -> tuple[str, str]:
-    """Confirm a caller-provided single-table snapshot; never resolve connection settings."""
+    """Confirm a synthetic snapshot, checking caller-supplied column evidence when present."""
     key, time, overlap = _incremental_settings(raw, table)
+    # Check the declared key and event-time metadata before the collector can consume rows.
+    if column_check is not None:
+        check_column_change(table, (key, time), column_check)
     return capture.confirm(_event_rows(visible, key, time), cut_us=cut_us, overlap_minutes=overlap)
 
 
@@ -73,10 +78,13 @@ def audit_and_recover_incremental_day_from_yaml(
 def confirm_replay_incremental_from_yaml(
     capture: SyntheticIncrementalCapture, raw: bytes, *, table: str,
     visible: Iterable[dict], cut_us: int,
+    column_check: SyntheticCDCColumnCheck | None = None,
 ) -> tuple[str, str]:
     """Collect replay INSERTs through the existing #210 original-clock converter."""
     key, time, overlap = _incremental_settings(raw, table)
     # The replay envelope exposes exactly these columns; do not alias a delivery clock.
     if (key, time) != ('key', 'original_us'):
         raise ValueError('incremental_replay_declaration_unconfirmed')
+    if column_check is not None:
+        check_column_change(table, (key, time), column_check)
     return capture.confirm_replay_inserts(visible, cut_us=cut_us, overlap_minutes=overlap)
