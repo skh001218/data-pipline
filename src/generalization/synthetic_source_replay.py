@@ -74,6 +74,18 @@ _CONTRACT_ORDER_EVENT_ROWS = (
 )
 
 
+# The tier-join fixture uses explicit business IDs and UTC paid_at values around the commit boundary.
+_CONTRACT_ORDER_TIER_ROWS = tuple(
+    (offset, 'INSERT', cdc_key, ((_CONTRACT_ORDER_KEY, order_id), (_CUSTOMER_ID_COLUMN, customer_id),
+                                ('paid_at', paid_at)), 'replay')
+    for offset, cdc_key, order_id, customer_id, paid_at in (
+        (0, 'cdc-1', 'before', _CUSTOMER_ID, '2500-01-01T00:00:00.000000Z'),
+        (1, 'cdc-2', 'boundary', _CUSTOMER_ID, '2500-01-01T00:00:00.000001Z'),
+        (2, 'cdc-3', 'no-version', _CUSTOMER_KEY, '2500-01-01T00:00:00.000001Z'),
+    )
+)
+
+
 # A separate schedule keeps the original order fixture and its saved tokens unchanged.
 _KEYED_ORDER_ROWS = (
     (0, "INSERT", "fixture-order-before",
@@ -116,10 +128,16 @@ class SyntheticReplay:
     include_mutations: bool = False
     contract_orders: bool = False
     contract_order_events: bool = False
+    contract_order_tiers: bool = False
 
 
 def _fixture(plan: SyntheticReplay) -> tuple[str, tuple]:
     # Keep the legacy namespace and rows unchanged so saved tokens remain valid.
+    if plan.contract_order_tiers:
+        if (plan.contract_orders and plan.table == _CONTRACT_ORDER_TABLE and not plan.contract_order_events
+                and not plan.keyed_orders and not plan.include_mutations):
+            return "p2-synthetic-cdc-contract-order-tiers-v1", _CONTRACT_ORDER_TIER_ROWS
+        raise ValueError("unsupported_synthetic_replay_table")
     if plan.contract_order_events:
         if (plan.contract_orders and plan.table == _CONTRACT_ORDER_TABLE
                 and not plan.keyed_orders and not plan.include_mutations):
@@ -187,6 +205,14 @@ def build_synthetic_contract_order_replay(
     return plan
 
 
+def build_synthetic_contract_order_tier_replay(*, T0_us: int, num: int, den: int) -> SyntheticReplay:
+    """Select paid orders for the confirmed customer tier join without changing legacy schedules."""
+    plan = SyntheticReplay(T0_us, num, den, table=_CONTRACT_ORDER_TABLE, contract_orders=True,
+                           contract_order_tiers=True)
+    _schedule(plan, _CONTRACT_ORDER_TIER_ROWS)
+    return plan
+
+
 def build_synthetic_customer_tier_replay(*, T0_us: int, num: int, den: int) -> SyntheticReplay:
     """Select only the dedicated synthetic customer dimension and its tier changes."""
     plan = SyntheticReplay(T0_us, num, den, table=_CUSTOMER_TABLE)
@@ -197,7 +223,7 @@ def build_synthetic_customer_tier_replay(*, T0_us: int, num: int, den: int) -> S
 def replay_cdc_declaration(plan: SyntheticReplay) -> tuple[str, str, str] | None:
     """Expose only the selected fixture's declared table, CDC role, and source key."""
     _, rows = _fixture(plan)
-    if rows is _CONTRACT_ORDER_ROWS or rows is _CONTRACT_ORDER_EVENT_ROWS:
+    if rows is _CONTRACT_ORDER_ROWS or rows is _CONTRACT_ORDER_EVENT_ROWS or rows is _CONTRACT_ORDER_TIER_ROWS:
         return _CONTRACT_ORDER_TABLE, _CONTRACT_ORDER_ROLE, _CONTRACT_ORDER_KEY
     if rows is _CUSTOMER_ROWS:
         return _CUSTOMER_TABLE, "dimension", _CUSTOMER_ID_COLUMN
