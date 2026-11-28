@@ -1,7 +1,8 @@
-"""Preview declared v19 aggregate inputs; never compile SQL or authorize execution."""
+"""Preview declared v19 marts and render supported synthetic SQL without execution."""
 
 from dataclasses import asdict
 
+from . import daily_aggregate
 from .mart_identity import mart_definition_identities
 
 
@@ -58,4 +59,18 @@ def preview_marts(config, validation):
                      unresolved=unresolved)
         if dims:
             entry['checks_required'].append('join_path_and_multiplicity')
+        # Only the existing daily generator determines its fixture's supported shape.
+        # Rendering never invokes the candidate runner: data checks remain pending.
+        if identity is None or dims or mart['grains'] != ['day']:
+            continue
+        try:
+            model = daily_aggregate.generate_daily_aggregate(config, mart['name'])
+        except ValueError:
+            continue
+        if (model.name != mart['name'] or model.definition_identity != identity
+                or model.dialect != 'sqlite' or model.execution_ready is not False):
+            unresolved.append({'path': path, 'reason': 'generated_definition_mismatch'})
+            continue
+        entry.update(generated_sql=model.sql, generated_sql_dialect=model.dialect,
+                     generated_sql_scope='synthetic_only')
     return result
