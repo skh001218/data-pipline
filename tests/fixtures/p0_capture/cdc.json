@@ -1,0 +1,206 @@
+{
+  "kind": "synthetic_only",
+  "position_kind": "synthetic_integer_not_native_lsn",
+  "snapshot": {
+    "checkpoint": 10,
+    "rows": [
+      {
+        "key": "o1",
+        "status": "new",
+        "amount": 10,
+        "data_origin": "synthetic"
+      }
+    ]
+  },
+  "changes": [
+    {
+      "lsn": 20,
+      "table": "orders",
+      "key": "o2",
+      "op": "INSERT",
+      "after": {
+        "key": "o2",
+        "status": "new",
+        "amount": 20,
+        "data_origin": "synthetic"
+      },
+      "event_time": "2026-01-01T08:00:00Z",
+      "commit_time": "2026-01-01T10:02:00Z",
+      "data_origin": "synthetic"
+    },
+    {
+      "lsn": 30,
+      "table": "orders",
+      "key": "o1",
+      "op": "UPDATE",
+      "after": {
+        "key": "o1",
+        "status": "paid",
+        "amount": 10,
+        "data_origin": "synthetic"
+      },
+      "event_time": "2026-01-01T08:00:00Z",
+      "commit_time": "2026-01-01T10:03:00Z",
+      "data_origin": "synthetic"
+    },
+    {
+      "lsn": 40,
+      "table": "orders",
+      "key": "o2",
+      "op": "UPDATE",
+      "after": {
+        "key": "o2",
+        "status": "paid",
+        "amount": 25,
+        "data_origin": "synthetic"
+      },
+      "event_time": "2026-01-01T08:00:00Z",
+      "commit_time": "2026-01-01T10:04:00Z",
+      "data_origin": "synthetic"
+    },
+    {
+      "lsn": 50,
+      "table": "orders",
+      "key": "o1",
+      "op": "DELETE",
+      "after": null,
+      "event_time": "2026-01-01T08:00:00Z",
+      "commit_time": "2026-01-01T10:05:00Z",
+      "data_origin": "synthetic"
+    },
+    {
+      "lsn": 60,
+      "table": "orders",
+      "key": "o3",
+      "op": "INSERT",
+      "after": {
+        "key": "o3",
+        "status": "new",
+        "amount": 30,
+        "data_origin": "synthetic"
+      },
+      "event_time": "2026-01-01T08:00:00Z",
+      "commit_time": "2026-01-01T10:06:00Z",
+      "data_origin": "synthetic"
+    }
+  ],
+  "steps": [
+    {
+      "through": 30,
+      "failure": "before_durable",
+      "expected_checkpoint": 10,
+      "expected_rows": [
+        {
+          "key": "o1",
+          "status": "new",
+          "amount": 10,
+          "data_origin": "synthetic"
+        }
+      ],
+      "expected_replay_duplicates": 0
+    },
+    {
+      "through": 30,
+      "failure": "after_durable_before_advance",
+      "expected_checkpoint": 10,
+      "expected_rows": [
+        {
+          "key": "o1",
+          "status": "paid",
+          "amount": 10,
+          "data_origin": "synthetic"
+        },
+        {
+          "key": "o2",
+          "status": "new",
+          "amount": 20,
+          "data_origin": "synthetic"
+        }
+      ],
+      "expected_replay_duplicates": 0
+    },
+    {
+      "through": 30,
+      "failure": null,
+      "expected_checkpoint": 30,
+      "expected_rows": [
+        {
+          "key": "o1",
+          "status": "paid",
+          "amount": 10,
+          "data_origin": "synthetic"
+        },
+        {
+          "key": "o2",
+          "status": "new",
+          "amount": 20,
+          "data_origin": "synthetic"
+        }
+      ],
+      "expected_replay_duplicates": 2
+    },
+    {
+      "through": 50,
+      "failure": null,
+      "expected_checkpoint": 50,
+      "expected_rows": [
+        {
+          "key": "o2",
+          "status": "paid",
+          "amount": 25,
+          "data_origin": "synthetic"
+        }
+      ],
+      "expected_replay_duplicates": 0
+    },
+    {
+      "through": 60,
+      "failure": null,
+      "expected_checkpoint": 60,
+      "expected_rows": [
+        {
+          "key": "o2",
+          "status": "paid",
+          "amount": 25,
+          "data_origin": "synthetic"
+        },
+        {
+          "key": "o3",
+          "status": "new",
+          "amount": 30,
+          "data_origin": "synthetic"
+        }
+      ],
+      "expected_replay_duplicates": 0
+    }
+  ],
+  "expected_final_rows": [
+    {
+      "key": "o2",
+      "status": "paid",
+      "amount": 25,
+      "data_origin": "synthetic"
+    },
+    {
+      "key": "o3",
+      "status": "new",
+      "amount": 30,
+      "data_origin": "synthetic"
+    }
+  ],
+  "conflicting_duplicate": {
+    "lsn": 30,
+    "table": "orders",
+    "key": "o1",
+    "op": "UPDATE",
+    "after": {
+      "key": "o1",
+      "status": "paid",
+      "amount": 999,
+      "data_origin": "synthetic"
+    },
+    "event_time": "2026-01-01T08:00:00Z",
+    "commit_time": "2026-01-01T10:03:00Z",
+    "data_origin": "synthetic"
+  }
+}
