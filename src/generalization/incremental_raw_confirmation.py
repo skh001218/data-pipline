@@ -37,11 +37,13 @@ class LocalDayKeyAudit:
 
 @dataclass(frozen=True)
 class LocalIncrementalRunReport:
-    """Counts for one confirmed overlap window, excluding out-of-window input."""
+    """Counts and inclusive UTC microsecond bounds of one confirmed overlap window."""
 
     read_rows: int
     confirmed_rows: int
     duplicate_rows: int
+    window_start_us: int
+    window_end_us: int
 
 
 @dataclass(frozen=True)
@@ -365,7 +367,9 @@ class SyntheticIncrementalCapture:
         if report is not None:
             # These staged keys already exclude out-of-window input and identify new rows.
             read, added = len(batch.read_keys), len(batch.added_keys)
-            report(LocalIncrementalRunReport(read, added, read - added))
+            # Use the exact bounds staged with those keys, not the returned rows' time span.
+            report(LocalIncrementalRunReport(read, added, read - added,
+                                             batch.window_start_us, batch.next_watermark_us))
         return receipt
 
     def _confirm_rows(self, prior: int, position: int, rows: tuple[EventRow, ...],

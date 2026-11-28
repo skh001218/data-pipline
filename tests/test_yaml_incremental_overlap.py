@@ -19,16 +19,17 @@ def test_yaml_overlap_changes_only_late_rows_and_rejects_before_consumption(tmp_
     short = canonical.replace(b'overlap_minutes: 15', b'overlap_minutes: 5', 1)
     minute = 60_000_000
     initial, cut = 30 * minute, 40 * minute
-    repeated = {'event_id': 'seen', 'created_at': 29 * minute, 'due_us': 80 * minute, 'data_origin': 'replay'}
-    late = dict(repeated, event_id='late', created_at=20 * minute, due_us=36 * minute)
-    new = dict(repeated, event_id='new', created_at=35 * minute)
+    repeated = {'event_id': 'seen', 'created_at': 25 * minute, 'due_us': 80 * minute, 'data_origin': 'replay'}
+    late = dict(repeated, event_id='late', created_at=15 * minute, due_us=36 * minute)
+    new = dict(repeated, event_id='new', created_at=cut)
     future = dict(repeated, event_id='future', created_at=cut + 1)
+    # Exercise the inclusive lower edges (25/15 min) and the inclusive upper edge (cut).
     visible = (repeated, late, new, new, future)
 
     def open_start(root):
         capture = SyntheticIncrementalCapture(root, watermark_us=initial)
         receipt = capture.confirm([EventRow('seen', repeated['created_at'], data_origin='replay')],
-                                  cut_us=initial, overlap_minutes=1)
+                                  cut_us=initial, overlap_minutes=5)
         return SyntheticIncrementalCapture.reopen(root), receipt
 
     def confirmed_bytes(capture, receipt):
@@ -46,12 +47,14 @@ def test_yaml_overlap_changes_only_late_rows_and_rejects_before_consumption(tmp_
         def record(report: LocalIncrementalRunReport):
             # A success report must not be observable until the new pointer can be reopened.
             assert SyntheticIncrementalCapture.reopen(root).watermark_us == cut
-            reports.append((report.read_rows, report.confirmed_rows, report.duplicate_rows))
+            reports.append((report.read_rows, report.confirmed_rows, report.duplicate_rows,
+                            report.window_start_us, report.window_end_us))
 
         receipt = confirm_incremental_from_yaml(
             capture, raw, table='app_events', visible=iter(visible), cut_us=cut, report=record,
         )
-        assert reports == ([(3, 1, 2)] if mode == 'short' else [(4, 2, 2)])
+        assert reports == ([(3, 1, 2, 25 * minute, cut)] if mode == 'short'
+                           else [(4, 2, 2, 15 * minute, cut)])
         assert type(receipt) is tuple and len(receipt) == 2
         capture = SyntheticIncrementalCapture.reopen(root)
         assert capture.watermark_us == cut
@@ -59,9 +62,9 @@ def test_yaml_overlap_changes_only_late_rows_and_rejects_before_consumption(tmp_
         assert batch['prior_watermark_us'] == initial and batch['next_watermark_us'] == cut
         assert set(batch) == {'prior_watermark_us', 'next_watermark_us', 'rows'}
         results.append([(r['key'], r['event_us'], r['data_origin']) for r in batch['rows']])
-    expected_common = [('new', 35 * minute, 'replay'), ('seen', 29 * minute, 'replay')]
+    expected_common = [('new', cut, 'replay'), ('seen', 25 * minute, 'replay')]
     assert short != canonical and starts[0] == starts[1]
-    assert results == [expected_common, [('late', 20 * minute, 'replay'), *expected_common]]
+    assert results == [expected_common, [('late', 15 * minute, 'replay'), *expected_common]]
 
     # No invalid declaration may even begin reading the input or enter the collector.
     root = tmp_path / 'invalid'
@@ -109,6 +112,6 @@ def test_yaml_overlap_changes_only_late_rows_and_rejects_before_consumption(tmp_
                                           visible=iter(visible), cut_us=cut, report=failed_reports.append)
     assert failed_reports == []
     reopened = SyntheticIncrementalCapture.reopen(root)
-    assert reopened.confirmed_rows() == (EventRow('seen', 29 * minute, data_origin='replay'),)
+    assert reopened.confirmed_rows() == (EventRow('seen', 25 * minute, data_origin='replay'),)
     assert reopened.watermark_us == initial and capture.watermark_us == initial
     assert ((root / 'checkpoint.json').read_bytes(), confirmed_bytes(reopened, start)) == before == starts[0]

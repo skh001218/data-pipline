@@ -29,7 +29,8 @@ class OverlapBatch:
     rows: tuple[EventRow, ...]
     read_keys: tuple[str, ...]
     added_keys: tuple[str, ...]
-    next_watermark_us: int  # Proposed only; persist after the caller confirms storage.
+    next_watermark_us: int  # Inclusive upper edge; persist only after storage confirmation.
+    window_start_us: int  # Inclusive lower edge used by this staging pass.
 
 
 def _clock(value: object) -> bool:
@@ -74,7 +75,7 @@ def stage_overlap(previous: Iterable[EventRow], visible: Iterable[EventRow], *,
             read.append(row.key)
             if _save(staged, row):
                 added.append(row.key)
-    return OverlapBatch(tuple(staged[key] for key in sorted(staged)), tuple(read), tuple(added), cut_us)
+    return OverlapBatch(tuple(staged[key] for key in sorted(staged)), tuple(read), tuple(added), cut_us, lower)
 
 
 def _validate(row: EventRow) -> None:

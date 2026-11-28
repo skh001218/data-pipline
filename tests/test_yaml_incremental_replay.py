@@ -64,8 +64,9 @@ def test_yaml_replay_reads_original_times_after_reopen(tmp_path):
         receipt = confirm_replay_incremental_from_yaml(
             reopened, yaml_bytes, table='app_events', visible=visible, cut_us=cut, report=reports.append,
         )
-        assert reports == [LocalIncrementalRunReport(3, 1, 2) if label == 'short'
-                           else LocalIncrementalRunReport(4, 2, 2)]
+        # These endpoints are not the minimum and maximum original times of the replay rows.
+        assert reports == [LocalIncrementalRunReport(3, 1, 2, 25 * minute, cut) if label == 'short'
+                           else LocalIncrementalRunReport(4, 2, 2, 15 * minute, cut)]
         reopened = SyntheticIncrementalCapture.reopen(root)
         assert reopened.watermark_us == cut
         results.append(json.loads(read(reopened, receipt))['rows'])
