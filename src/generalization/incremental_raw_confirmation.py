@@ -1,7 +1,8 @@
 """Verify a staged incremental batch in a fresh, synthetic-only local raw store."""
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import suppress
 from dataclasses import asdict
+from datetime import date
 from hashlib import sha256
 import json
 import os
@@ -13,7 +14,7 @@ from tempfile import NamedTemporaryFile
 from lake_io import DatasetPolicy, LocalBackend, PathEscapeError
 from lake_io.raw_reader import RawIntegrityError, open_raw_container
 
-from .incremental_overlap import EventRow, _clock, stage_overlap
+from .incremental_overlap import EventRow, KeyComparison, _clock, recover_missing_dates, stage_overlap
 
 
 _CHECKPOINT = "checkpoint.json"
@@ -146,14 +147,35 @@ class SyntheticIncrementalCapture:
                    if row.get("op") == "INSERT" and row.get("data_origin") == "replay")
         return self.confirm(inserts, cut_us=cut_us, overlap_minutes=overlap_minutes)
 
+    def recover_local(
+        self, source_days: Mapping[str, date] | None, *,
+        reread_day: Callable[[date], Iterable[EventRow]],
+    ) -> tuple[KeyComparison, tuple[str, str] | None]:
+        """Confirm matching historical rows at the same cut; return no receipt for a no-op or mismatch."""
+        state = self._state
+        saved, rows = state
+        repair = recover_missing_dates(
+            rows, source_days, saved_watermark_us=saved, reread_day=reread_day,
+        )
+        if self._state is not state:
+            # The reader must not make a newer local confirmation obsolete.
+            raise ValueError("incremental_recovery_state_changed")
+        candidate = repair.candidate_rows
+        if candidate is None or candidate == rows:
+            return repair.comparison, None
+        return repair.comparison, self._confirm_rows(saved, saved, candidate)
+
     def confirm(self, visible: Iterable[EventRow], *, cut_us: int,
                 overlap_minutes: int) -> tuple[str, str]:
         """Return raw name and content version only after verifying the saved bytes."""
         prior, rows = self._state
         batch = stage_overlap(rows, visible, watermark_us=prior, cut_us=cut_us,
                               overlap_minutes=overlap_minutes)
-        # Bind all rows and both checkpoint endpoints to the same immutable version.
-        payload = _payload(prior, batch.next_watermark_us, batch.rows)
+        return self._confirm_rows(prior, batch.next_watermark_us, batch.rows)
+
+    def _confirm_rows(self, prior: int, position: int, rows: tuple[EventRow, ...]) -> tuple[str, str]:
+        # Both callers validate the full candidate before binding rows and endpoints to one version.
+        payload = _payload(prior, position, rows)
         version = sha256(payload).hexdigest()
         name = _raw_name(version)
         try:
@@ -173,8 +195,7 @@ class SyntheticIncrementalCapture:
         except (OSError, PathEscapeError):
             raise OSError("incremental_raw_readback_failed") from None
 
-        # open_raw_container also verifies on exit. Historical repair results are
-        # not accepted here; only a newly staged batch can reach this assignment.
-        _write_checkpoint(self.backend.root, batch.next_watermark_us, version)
-        self._state = batch.next_watermark_us, batch.rows
+        # Only after reader exit verifies the full payload may its pointer become current.
+        _write_checkpoint(self.backend.root, position, version)
+        self._state = position, rows
         return name, version
