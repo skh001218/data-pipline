@@ -176,6 +176,23 @@ class SyntheticIncrementalCapture:
         selected, _ = _partition_utc_day(self._state[1], day)
         return LocalDayKeyAudit(day, compare_keys(selected, source_keys))
 
+    def audit_and_recover_local_day(
+        self, day: date, source_keys: Iterable[str] | None, *,
+        notify: Callable[[LocalDayKeyAudit], None],
+        reread_day: Callable[[date], Iterable[EventRow]],
+    ) -> tuple[KeyComparison, tuple[str, str] | None]:
+        """Report confirmed missing keys locally before attempting a single-day repair."""
+        keys = None if source_keys is None else tuple(source_keys)
+        state = self._state
+        audit = self.audit_local_day(day, keys)
+        if not audit.comparison.missing:
+            return audit.comparison, None
+        # Notification must complete before recovery; a callback cannot stale the audited state.
+        notify(audit)
+        if self._state is not state:
+            raise ValueError("incremental_recovery_state_changed")
+        return self.recover_local_day(day, keys, reread_day=reread_day)
+
     def recover_local_day(
         self, day: date, source_keys: Iterable[str] | None, *,
         reread_day: Callable[[date], Iterable[EventRow]],
