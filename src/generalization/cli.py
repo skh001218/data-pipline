@@ -115,7 +115,9 @@ def _status_file(path, root, table):
     except (OSError, ValueError, RecursionError):
         # This is a lookup error, not a reported failure of a collection run.
         return 2, {'error': 'local_capture_position_unavailable'}
-    return 0, asdict(observed)
+    # Verified local checkpoints carry position, not refresh completion, time lag or failure history.
+    # Null means unconfirmed; a successful lookup is not a successful refresh.
+    return 0, {**asdict(observed), 'last_refresh_at': None, 'lag_seconds': None, 'failure_reason': None}
 
 
 def main(argv=None, *, _inspect_test_provider=None):
