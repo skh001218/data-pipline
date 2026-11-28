@@ -31,14 +31,14 @@ def _invalid(reason):
             'errors': [{'path': '$', 'reason': reason}], 'unresolved': [], 'confirmed': []}
 
 
-def _assess_file(path):
+def _assess_file(path, *, bounded=False):
     import yaml
     from .source_v2.validator import assess_safety
 
     try:
         # 파일 내용만 파싱한다. secret_ref는 검증기에서 이름으로만 검사한다.
-        raw = path.read_bytes()
-    except OSError:
+        raw = _read_local_config(path) if bounded else path.read_bytes()
+    except (OSError, ValueError):
         return None, None, _invalid('config_unreadable')
     try:
         config = _load(raw)
@@ -98,19 +98,38 @@ def _inspect_file(path, test_provider):
     return (2 if result['issues'] else 3), result
 
 
+def _read_local_config(path):
+    # Read only a bounded local YAML file; opening a FIFO must not block the CLI.
+    limit = 1 << 20
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with os.fdopen(fd, 'rb') as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError('config_not_regular')
+        raw = stream.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError('config_too_large')
+    return raw
+
+
+def _onboard_file(path):
+    # Validate only. Do not pass evidence, resolve secrets, or enter the inspection/execution path.
+    report = _assess_file(path, bounded=True)[2]
+    invalid = bool(report['errors'])
+    # Validator field paths can contain user-controlled keys; emit only fixed reason codes.
+    reason = 'execution_prerequisites_unconfirmed'
+    if invalid:
+        known = ('config_unreadable', 'invalid_yaml', 'invalid_config_value')
+        first = report['errors'][0]['reason']
+        reason = first if first in known else 'invalid_configuration'
+    return (2 if invalid else 3), {'onboarding_status': 'not_run', 'configuration_valid': not invalid,
+                                   'execution_ready': False, 'reason': reason}
+
+
 def _status_file(path, root, table):
     from .source_v2.local_capture_status import last_confirmed_capture_position_from_yaml
 
     try:
-        # Read only a bounded local YAML file; opening a FIFO must not block the CLI.
-        limit = 1 << 20
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
-        with os.fdopen(fd, 'rb') as stream:
-            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-                raise ValueError('config_not_regular')
-            raw = stream.read(limit + 1)
-        if len(raw) > limit:
-            raise ValueError('config_too_large')
+        raw = _read_local_config(path)
         observed = last_confirmed_capture_position_from_yaml(root, raw, table=table)
     except (OSError, ValueError, RecursionError):
         # This is a lookup error, not a reported failure of a collection run.
@@ -121,18 +140,23 @@ def _status_file(path, root, table):
 
 
 def main(argv=None, *, _inspect_test_provider=None):
-    # Keep existing diagnostics for source/mart but never echo refresh operands on parse errors.
+    # Keep existing source/mart diagnostics; never echo refresh or onboard operands.
     arguments = list(sys.argv[1:] if argv is None else argv)
     refresh_requested = arguments[:1] == ['refresh']
+    onboard_requested = arguments[:1] == ['onboard']
 
     class CommandParser(argparse.ArgumentParser):
         def error(self, message):
             if refresh_requested:
                 self.exit(2, 'elp refresh status: invalid_arguments\n')
+            if onboard_requested:
+                self.exit(2, 'elp onboard: invalid_arguments\n')
             super().error(message)
 
     parser = CommandParser(prog='elp')
     domains = parser.add_subparsers(dest='domain', required=True)
+    onboard = domains.add_parser('onboard', allow_abbrev=False, help='offline configuration precheck only')
+    onboard.add_argument('config', type=Path, help='local source YAML file')
     source = domains.add_parser('source')
     commands = source.add_subparsers(dest='command', required=True)
     validate = commands.add_parser('validate')
@@ -148,6 +172,10 @@ def main(argv=None, *, _inspect_test_provider=None):
     status.add_argument('--table', required=True, help='table declared in the YAML')
     status.add_argument('--local-root', type=Path, required=True, help='existing synthetic store directory')
     args = parser.parse_args(arguments)
+    if args.domain == 'onboard':
+        code, result = _onboard_file(args.config)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return code
     if args.domain == 'refresh':
         code, result = _status_file(args.config, args.local_root, args.table)
         print(json.dumps(result, ensure_ascii=False, indent=2))
