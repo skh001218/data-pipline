@@ -1,7 +1,13 @@
 """Repair a short YAML overlap miss from the shipped synthetic replay schedule."""
+from contextlib import contextmanager
 from datetime import date
 import json
 from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+from generalization import incremental_raw_confirmation as storage
 
 from generalization.incremental_overlap import KeyComparison
 from generalization.incremental_raw_confirmation import LocalDayKeyAudit, SyntheticIncrementalCapture
@@ -88,3 +94,73 @@ def test_builtin_replay_yaml_repairs_short_overlap_miss_at_saved_cut(tmp_path):
     assert after['rows'] == expected
     assert after['rows'][1:] == before['rows']
     assert capture.audit_local_day(day, inventory).comparison == KeyComparison('keys_match')
+
+
+@pytest.mark.parametrize('advance_at', ('notify', 'reread', 'readback'))
+def test_yaml_day_recovery_does_not_overwrite_another_instances_checkpoint(tmp_path, advance_at):
+    doc = (Path(__file__).resolve().parents[1] / 'docs/plan-detail/12-generic-db-mart.md').read_bytes()
+    canonical = doc.split(b'### 18.5 ', 1)[1].split(b'```yaml\n', 1)[1].split(b'```', 1)[0]
+    raw = (canonical.replace(b'key: event_id', b'key: key', 1)
+           .replace(b'time: created_at', b'time: original_us', 1)
+           .replace(b'overlap_minutes: 15', b'overlap_minutes: 5', 1))
+    minute = 60_000_000
+    cut, latest_cut = 40 * minute, 45 * minute
+    plan = build_synthetic_incremental_replay(T0_us=80 * minute, num=2, den=1, overlap_fixture=True)
+    by_key = {row['key']: row for row in replay_after(plan)}
+    root = tmp_path / 'capture'
+    initial = SyntheticIncrementalCapture(root, watermark_us=0)
+    confirm_replay_incremental_from_yaml(initial, raw, table='app_events',
+                                         visible=[by_key['new']], cut_us=cut)
+    capture = SyntheticIncrementalCapture.reopen(root)
+    external = SyntheticIncrementalCapture.reopen(root)
+    latest = dict(by_key['new'], key='latest', value='latest-value', original_us=latest_cut)
+    saved_pointer = (root / 'checkpoint.json').read_bytes()
+    pointer_after_advance = []
+    calls = []
+
+    def advance():
+        assert not pointer_after_advance
+        confirm_replay_incremental_from_yaml(external, raw, table='app_events', visible=[latest], cut_us=latest_cut)
+        pointer_after_advance.append((root / 'checkpoint.json').read_bytes())
+
+    def notify(alert):
+        assert alert == LocalDayKeyAudit(date(1970, 1, 1), KeyComparison('recovery_required', ('late',)))
+        calls.append('notify')
+        if advance_at == 'notify':
+            advance()
+
+    def reread(day):
+        assert day == date(1970, 1, 1)
+        calls.append('reread')
+        if advance_at == 'reread':
+            advance()
+        yield by_key['late']
+
+    @contextmanager
+    def readback(backend, name, version):
+        with open_raw_container(backend, name, version) as stream:
+            yield stream
+        # A separate writer advances after the repair candidate is staged and verified.
+        if advance_at == 'readback' and backend is capture.backend:
+            advance()
+
+    with (patch.object(capture.backend, 'ingest_raw', wraps=capture.backend.ingest_raw) as raw_write,
+          patch.object(storage.os, 'replace', wraps=storage.os.replace) as replace,
+          patch.object(storage, 'open_raw_container', side_effect=readback)):
+        with pytest.raises(ValueError, match='^incremental_recovery_state_changed$'):
+            audit_and_recover_incremental_day_from_yaml(
+                capture, raw, table='app_events', day=date(1970, 1, 1), source_keys=('new', 'late'),
+                notify=notify, reread_day=reread,
+            )
+        assert raw_write.call_count == (1 if advance_at == 'readback' else 0)
+        # The only successful checkpoint replacement belongs to the separate writer.
+        assert sum(call.args[1] == root / 'checkpoint.json' for call in replace.call_args_list) == 1
+    assert calls == (['notify'] if advance_at == 'notify' else ['notify', 'reread'])
+    assert not tuple(root.glob('.checkpoint-*'))
+    assert (root / 'checkpoint.json').read_bytes() == pointer_after_advance[0] != saved_pointer
+    assert json.loads(pointer_after_advance[0])['binding'] == json.loads(saved_pointer)['binding']
+    reopened = SyntheticIncrementalCapture.reopen(root)
+    assert capture.watermark_us == cut and reopened.watermark_us == latest_cut
+    assert [(r.key, r.event_us, r.value, r.data_origin) for r in reopened.confirmed_rows()] == [
+        ('latest', latest_cut, 'latest-value', 'replay'), ('new', 35 * minute, 'new', 'replay'),
+    ]

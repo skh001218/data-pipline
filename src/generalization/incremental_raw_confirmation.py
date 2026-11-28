@@ -116,7 +116,8 @@ def _checkpoint_bytes(position: int, version: str, binding: IncrementalStoreBind
     return json.dumps(record).encode("utf-8")
 
 
-def _write_checkpoint(root: Path, position: int, version: str, binding: IncrementalStoreBinding | None) -> None:
+def _write_checkpoint(root: Path, position: int, version: str, binding: IncrementalStoreBinding | None,
+                      *, before_replace: Callable[[], None] | None = None) -> None:
     # Sync a private sibling before the single commit point. No fallible I/O
     # follows replacement; this is atomic for local reopen, not power-loss proof.
     temporary = None
@@ -126,12 +127,17 @@ def _write_checkpoint(root: Path, position: int, version: str, binding: Incremen
             stream.write(_checkpoint_bytes(position, version, binding))
             stream.flush()
             os.fsync(stream.fileno())
+        # This optimistic check is not an atomic compare-and-swap with the rename.
+        if before_replace is not None:
+            before_replace()
         os.replace(temporary, root / _CHECKPOINT)
+        temporary = None
     except OSError:
+        raise OSError("incremental_checkpoint_storage_failed") from None
+    finally:
         if temporary is not None:
             with suppress(OSError):
                 temporary.unlink(missing_ok=True)
-        raise OSError("incremental_checkpoint_storage_failed") from None
 
 
 def _read_checkpoint(root: Path) -> tuple[int, str, IncrementalStoreBinding | None]:
@@ -168,7 +174,7 @@ class SyntheticIncrementalCapture:
         self._backend = _backend(root)
         self._state: tuple[int, tuple[EventRow, ...]] = (watermark_us, ())
         self._binding: IncrementalStoreBinding | None = None
-        self._has_checkpoint = False
+        self._confirmed_version: str | None = None
 
     @classmethod
     def reopen(cls, root: Path, *, projection: IncrementalStoreBinding | None = None) -> "SyntheticIncrementalCapture":
@@ -208,12 +214,12 @@ class SyntheticIncrementalCapture:
         capture._backend = backend
         capture._state = position, checked.rows
         capture._binding = binding
-        capture._has_checkpoint = True
+        capture._confirmed_version = version
         return capture
 
     def _next_binding(self, declaration: IncrementalStoreBinding | None) -> IncrementalStoreBinding | None:
         # Never certify an existing unbound prefix. Legacy writes may continue but cannot claim provenance.
-        if declaration is None or (self._has_checkpoint and self._binding is None):
+        if declaration is None or (self._confirmed_version is not None and self._binding is None):
             return None
         if self._binding is not None and self._binding != declaration:
             raise ValueError("incremental_store_binding_mismatch")
@@ -248,6 +254,20 @@ class SyntheticIncrementalCapture:
         selected, _ = _partition_utc_day(self._state[1], day)
         return LocalDayKeyAudit(day, compare_keys(selected, source_keys))
 
+    def _require_recovery_state(self, state: tuple[int, tuple[EventRow, ...]]) -> None:
+        """Compare the audited state with the saved position, version and YAML binding."""
+        if self._state is not state:
+            raise ValueError("incremental_recovery_state_changed")
+        expected = (state[0], self._confirmed_version, self._binding) if self._confirmed_version is not None else None
+        try:
+            current = _read_checkpoint(self.backend.root)
+        except FileNotFoundError:
+            current = None
+        except (OSError, ValueError, TypeError, RecursionError):
+            raise ValueError("incremental_recovery_state_changed") from None
+        if current != expected:
+            raise ValueError("incremental_recovery_state_changed")
+
     def audit_and_recover_local_day(
         self, day: date, source_keys: Iterable[str] | None, *,
         notify: Callable[[LocalDayKeyAudit], None],
@@ -261,10 +281,10 @@ class SyntheticIncrementalCapture:
         audit = self.audit_local_day(day, keys)
         if not audit.comparison.missing:
             return audit.comparison, None
-        # Notification must complete before recovery; a callback cannot stale the audited state.
+        self._require_recovery_state(state)
+        # Notification may run another writer; do not reread against an obsolete snapshot.
         notify(audit)
-        if self._state is not state:
-            raise ValueError("incremental_recovery_state_changed")
+        self._require_recovery_state(state)
         return self.recover_local_day(day, keys, reread_day=reread_day, _binding=_binding)
 
     def recover_local_day(
@@ -282,17 +302,20 @@ class SyntheticIncrementalCapture:
         comparison = compare_keys(selected, keys)
         if keys is None or comparison.unexpected or not comparison.missing:
             return comparison, None
+        self._require_recovery_state(state)
         repair = recover_missing_dates(
             selected, dict.fromkeys(keys, day), saved_watermark_us=saved, reread_day=reread_day,
         )
-        if self._state is not state:
-            raise ValueError("incremental_recovery_state_changed")
+        # The reread iterable itself may advance the store before it finishes yielding.
+        self._require_recovery_state(state)
         if repair.candidate_rows is None:
             return repair.comparison, None
         # Revalidate the joined snapshot to reject cross-day collisions; do not reread other days.
         full = stage_overlap((*retained, *repair.candidate_rows), (), watermark_us=saved,
                              cut_us=saved, overlap_minutes=1)
-        return repair.comparison, self._confirm_rows(saved, saved, full.rows, binding)
+        return repair.comparison, self._confirm_rows(
+            saved, saved, full.rows, binding, before_replace=lambda: self._require_recovery_state(state),
+        )
 
     def recover_local(
         self, source_days: Mapping[str, date] | None, *,
@@ -322,7 +345,8 @@ class SyntheticIncrementalCapture:
         return self._confirm_rows(prior, batch.next_watermark_us, batch.rows, binding)
 
     def _confirm_rows(self, prior: int, position: int, rows: tuple[EventRow, ...],
-                      binding: IncrementalStoreBinding | None = None) -> tuple[str, str]:
+                      binding: IncrementalStoreBinding | None = None, *,
+                      before_replace: Callable[[], None] | None = None) -> tuple[str, str]:
         # Both callers validate the full candidate before binding rows and endpoints to one version.
         payload = _payload(prior, position, rows, binding)
         version = sha256(payload).hexdigest()
@@ -345,8 +369,8 @@ class SyntheticIncrementalCapture:
             raise OSError("incremental_raw_readback_failed") from None
 
         # Only after reader exit verifies the full payload may its pointer become current.
-        _write_checkpoint(self.backend.root, position, version, binding)
+        _write_checkpoint(self.backend.root, position, version, binding, before_replace=before_replace)
         self._state = position, rows
         self._binding = binding
-        self._has_checkpoint = True
+        self._confirmed_version = version
         return name, version
