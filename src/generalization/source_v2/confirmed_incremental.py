@@ -9,7 +9,9 @@ from .column_change import SyntheticCDCColumnCheck, check_column_change
 from .confirmed_privacy import projection_dropped_columns, validated_projection_config
 
 
-def _event_rows(visible: Iterable[Mapping[str, object]], key: str, time: str) -> Iterable[EventRow]:
+def _event_rows(
+    visible: Iterable[Mapping[str, object]], key: str, time: str, *, preserve_replay_value: bool = False,
+) -> Iterable[EventRow]:
     # Read the declared source clock in integer UTC microseconds, never a delivery deadline.
     for row in visible:
         if not isinstance(row, Mapping):
@@ -17,7 +19,12 @@ def _event_rows(visible: Iterable[Mapping[str, object]], key: str, time: str) ->
         identity, timestamp, origin = row.get(key), row.get(time), row.get('data_origin')
         if not isinstance(identity, str) or type(timestamp) is not int or not isinstance(origin, str):
             raise ValueError('invalid_incremental_event')
-        yield EventRow(identity, timestamp, data_origin=origin)
+        # Historical replay uses the same literal `value` field as EventRow.from_replay.
+        # An absent value stays None; present strings (including empty) are not inferred from the key.
+        value = row.get('value') if preserve_replay_value and origin == 'replay' else None
+        if value is not None and not isinstance(value, str):
+            raise ValueError('invalid_incremental_event')
+        yield EventRow(identity, timestamp, value=value, data_origin=origin)
 
 
 def _incremental_settings(raw: bytes, table: str) -> tuple[IncrementalStoreBinding, int]:
@@ -65,7 +72,9 @@ def audit_and_recover_incremental_day_from_yaml(
     binding, _ = _incremental_settings(raw, table)
 
     def declared_rows(selected: date) -> Iterable[EventRow]:
-        yield from _event_rows(reread_day(selected), binding.key, binding.time)
+        # Only the existing replay key/original-clock adapter has a confirmed value mapping.
+        yield from _event_rows(reread_day(selected), binding.key, binding.time,
+                               preserve_replay_value=(binding.key, binding.time) == ('key', 'original_us'))
 
     return capture.audit_and_recover_local_day(day, source_keys, notify=notify, reread_day=declared_rows, _binding=binding)
 

@@ -31,6 +31,10 @@ def test_builtin_replay_yaml_repairs_short_overlap_miss_at_saved_cut(tmp_path):
     assert len(rows) == len(inventory) and {k: r['original_us'] for k, r in by_key.items()} == original
     assert all(row['due_us'] > cut for row in rows)
     assert original['late'] < first_cut - 5 * minute <= original['seen']
+    # Derive full original-row expectations directly from replay, not from either collector.
+    expected = [dict(key=row['key'], event_us=row['original_us'], value=row['value'],
+                     data_origin=row['data_origin']) for row in (by_key[key] for key in inventory)]
+    assert isinstance(expected[0]['value'], str)
 
     root = tmp_path / 'capture'
     pointer = root / 'checkpoint.json'
@@ -50,7 +54,7 @@ def test_builtin_replay_yaml_repairs_short_overlap_miss_at_saved_cut(tmp_path):
     missing = KeyComparison('recovery_required', ('late',))
     assert capture.audit_local_day(day, inventory) == LocalDayKeyAudit(day, missing)
     before = read_confirmed(short_receipt)
-    assert [row['key'] for row in before['rows']] == ['new', 'seen']
+    assert before['rows'] == expected[1:]
     assert before['prior_watermark_us'] == first_cut
     assert before['next_watermark_us'] == capture.watermark_us == cut
     saved_pointer = pointer.read_bytes()
@@ -65,7 +69,7 @@ def test_builtin_replay_yaml_repairs_short_overlap_miss_at_saved_cut(tmp_path):
         assert requested == day and calls == [('notify', day)]
         assert pointer.read_bytes() == saved_pointer
         calls.append(('reread', requested))
-        # Return the missing row only; this YAML recovery adapter projects declared key/time and origin.
+        # Return the original replay row, not a manually reconstructed recovery row.
         return [by_key['late']]
 
     comparison, repaired = audit_and_recover_incremental_day_from_yaml(
@@ -81,8 +85,6 @@ def test_builtin_replay_yaml_repairs_short_overlap_miss_at_saved_cut(tmp_path):
     after = read_confirmed(repaired)
     assert after['prior_watermark_us'] == after['next_watermark_us'] == capture.watermark_us == cut
     assert after['binding'] == binding
-    assert [(row['key'], row['event_us'], row['data_origin']) for row in after['rows']] == [
-        (key, original[key], 'replay') for key in inventory
-    ]
+    assert after['rows'] == expected
     assert after['rows'][1:] == before['rows']
     assert capture.audit_local_day(day, inventory).comparison == KeyComparison('keys_match')
