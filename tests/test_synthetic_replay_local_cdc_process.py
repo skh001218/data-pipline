@@ -1,4 +1,4 @@
-"""Exercise replay-token file handoff to the existing local CDC in a fresh interpreter."""
+"""Exercise tokenless local CDC resumption in a fresh interpreter."""
 import json
 import os
 from pathlib import Path
@@ -19,8 +19,8 @@ from pathlib import Path
 import sys
 from unittest.mock import patch
 
-# Only files supply the token, checkpoint and confirmed rows; no parent objects or stdin.
-src, root, token_file, legacy_root = map(Path, sys.argv[1:])
+# The child gets only store paths, not a token, a parent object or stdin.
+src, root, legacy_root = map(Path, sys.argv[1:])
 sys.path.insert(0, str(src))
 from generalization.cdc_offline import OfflineCDC
 from generalization.synthetic_replay_cdc import capture_replay_batch
@@ -30,8 +30,6 @@ from lake_io.raw_reader import open_raw_container
 
 plan = build_synthetic_replay(T0_us=100, num=2, den=1)
 wrong_plan = build_synthetic_replay(T0_us=101, num=2, den=1)
-token_bytes = token_file.read_bytes()
-token = json.loads(token_bytes)
 checkpoint = root / 'checkpoint.json'
 checkpoint_bytes = checkpoint.read_bytes()
 record = json.loads(checkpoint_bytes)
@@ -51,6 +49,8 @@ def state(consumer):
 session = OfflineCDC.reopen_local(root)
 previous = state(session)
 raw_bytes = read_confirmed_raw(backend, record)
+# Generate explicit test tokens only for the refusal cases below.
+token = replay_after(plan)[previous[0] - 1]['checkpoint']
 assert json.loads(raw_bytes)['replay_plan_sha256'] == token['schedule_sha256']
 # This token is valid for the alternative plan and matches the stored sequence.
 foreign_token = replay_after(wrong_plan)[previous[0] - 1]['checkpoint']
@@ -58,6 +58,7 @@ assert foreign_token['seq'] == token['seq']
 assert replay_after(wrong_plan, foreign_token)
 refusals = []
 for planned, offered, expected in (
+    (wrong_plan, None, 'replay_checkpoint_mismatch'),
     (wrong_plan, token, 'replay_checkpoint_mismatch'),
     (plan, dict(token, seq=1), 'replay_cdc_position_mismatch'),
     (wrong_plan, foreign_token, 'replay_cdc_plan_mismatch'),
@@ -72,7 +73,6 @@ for planned, offered, expected in (
     else:
         raise AssertionError('mismatched replay was accepted')
     assert checkpoint.read_bytes() == checkpoint_bytes and read_confirmed_raw(backend, record) == raw_bytes
-    assert token_file.read_bytes() == token_bytes
     assert state(session) == state(OfflineCDC.reopen_local(root)) == previous
 
 # A same-position historical store without an attested plan stays unbound.
@@ -86,7 +86,7 @@ assert 'replay_plan_sha256' not in json.loads(legacy_raw) and state(legacy) == p
 try:
     with patch('generalization.cdc_offline._store_verified_raw',
                side_effect=AssertionError('unbound plan attempted a raw write')):
-        capture_replay_batch(legacy, plan, checkpoint=token)
+        capture_replay_batch(legacy, plan)
 except ValueError as exc:
     assert str(exc) == 'replay_cdc_plan_unbound'
     refusals.append(str(exc))
@@ -97,20 +97,19 @@ assert read_confirmed_raw(legacy_backend, legacy_record) == legacy_raw
 assert state(legacy) == state(OfflineCDC.reopen_local(legacy_root)) == previous
 
 # Resume the UPDATE/UPDATE/INSERT prefix of the suffix, then confirm its DELETE.
-insert, next_token = capture_replay_batch(session, plan, checkpoint=token, limit=3)
+insert, next_token = capture_replay_batch(session, plan, limit=3)
 before_delete = state(session)
 final, end_token = capture_replay_batch(session, plan, checkpoint=next_token)
-assert token_file.read_bytes() == token_bytes  # The input is a test handoff, not a product token store.
 final_record = json.loads(checkpoint.read_bytes())
 final_history = json.loads(read_confirmed_raw(backend, final_record))
 assert final_history['replay_plan_sha256'] == token['schedule_sha256']
 print(json.dumps(dict(pid=os.getpid(), previous=previous, refusals=refusals,
                       before_delete=before_delete, final=state(session),
-                      positions=[token['seq'], insert.position, final.position, end_token['seq']])))
+                      positions=[previous[0], insert.position, final.position, end_token['seq']])))
 """
 
 
-def test_file_replay_token_resumes_cdc_in_separate_python(tmp_path):
+def test_replay_resumes_without_token_in_separate_python(tmp_path):
     plan = build_synthetic_replay(T0_us=100, num=2, den=1)
     events = replay_after(plan)
     assert [row['op'] for row in events[2:]] == ['UPDATE', 'UPDATE', 'INSERT', 'DELETE']
@@ -129,8 +128,6 @@ def test_file_replay_token_resumes_cdc_in_separate_python(tmp_path):
              data_origin='synthetic')
         for row in events[:2]
     ])
-    token_file = tmp_path / 'replay-token.json'
-    token_file.write_text(json.dumps(token), encoding='utf-8')
 
     # Derive expected full state from the producer's operations, not from CDC rows or files.
     def expected_state(through):
@@ -144,7 +141,7 @@ def test_file_replay_token_resumes_cdc_in_separate_python(tmp_path):
 
     src = Path(__file__).resolve().parents[1] / 'src'
     proc = subprocess.run(
-        [sys.executable, '-I', '-B', '-c', _RESUME, str(src), str(root), str(token_file), str(legacy_root)],
+        [sys.executable, '-I', '-B', '-c', _RESUME, str(src), str(root), str(legacy_root)],
         stdin=subprocess.DEVNULL, text=True, capture_output=True, cwd=tmp_path,
         env={'LANG': 'C.UTF-8'}, timeout=15,
     )
@@ -153,8 +150,9 @@ def test_file_replay_token_resumes_cdc_in_separate_python(tmp_path):
     assert observed.pop('pid') != os.getpid()
     assert observed == dict(previous=expected_state(2), before_delete=expected_state(5),
                             final=expected_state(6), positions=[2, 5, 6, 6],
-                            refusals=['replay_checkpoint_mismatch', 'replay_cdc_position_mismatch',
+                            refusals=['replay_checkpoint_mismatch', 'replay_checkpoint_mismatch',
+                                      'replay_cdc_position_mismatch',
                                       'replay_cdc_plan_mismatch', 'replay_cdc_plan_unbound'])
     reopened = OfflineCDC.reopen_local(root)
     assert [reopened.checkpoint, reopened.applied_count, reopened.rows('fixture_state')] == expected_state(6)
-    assert json.loads(token_file.read_bytes()) == token
+    assert capture_replay_batch(reopened, plan) is None

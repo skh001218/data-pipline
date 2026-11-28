@@ -426,15 +426,22 @@ class LocalCDCSession:
         """Project only this session's confirmed synthetic orders, never trial rows."""
         return project_paid_events(source_id, events_from, self.rows("orders"))
 
+    def confirmed_replay_checkpoint(self) -> dict[str, object] | None:
+        """Rebuild the producer token from the confirmed CDC state only."""
+        _, consumer, encoded, _, stored_plan = self._state
+        if stored_plan is None:
+            # An empty confirmed batch is history too, unlike a starting snapshot.
+            if json.loads(encoded)["batches"]:
+                raise ValueError("replay_cdc_plan_unbound")
+            return None
+        return {"schedule_sha256": stored_plan, "seq": consumer.checkpoint}
+
     def require_replay_plan(self, replay_plan_sha256: str) -> None:
         """Accept an existing verified plan or a snapshot without a confirmed batch."""
         if type(replay_plan_sha256) is not str or not _VERSION.fullmatch(replay_plan_sha256):
             raise ValueError("invalid CDC replay plan hash")
-        _, _, encoded, _, stored_plan = self._state
-        # Zero applied rows is not sufficient: even an empty confirmed batch is history.
-        if stored_plan is None and json.loads(encoded)["batches"]:
-            raise ValueError("replay_cdc_plan_unbound")
-        if stored_plan is not None and stored_plan != replay_plan_sha256:
+        stored = self.confirmed_replay_checkpoint()
+        if stored is not None and stored["schedule_sha256"] != replay_plan_sha256:
             raise ValueError("replay_cdc_plan_mismatch")
 
     def capture_local(self, changes, *, replay_plan_sha256: str | None = None) -> LocalCaptureConfirmation:

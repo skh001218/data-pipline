@@ -15,11 +15,14 @@ def capture_replay_batch(
 ) -> tuple[LocalCaptureConfirmation, dict[str, object]] | None:
     """Confirm a single batch for a dedicated empty-at-zero synthetic replay session.
 
-    On resume, pass the token for the plan bound to the confirmed local history.
+    If the token is omitted, reconstruct it from confirmed local history.
     An exhausted replay is a no-op, not an empty file commit.
     """
     if limit is not None and (type(limit) is not int or limit < 1):
         raise ValueError("invalid_replay_cdc_batch_limit")
+    # Both supplied and reconstructed tokens go through the producer's plan check.
+    if checkpoint is None:
+        checkpoint = session.confirmed_replay_checkpoint()
     offered = replay_after(plan, checkpoint)
     prior = 0 if checkpoint is None else checkpoint["seq"]
     if (session.checkpoint != prior or session.applied_count != prior

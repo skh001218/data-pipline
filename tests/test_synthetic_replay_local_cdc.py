@@ -24,7 +24,7 @@ def test_replay_into_local_cdc_restores_complete_source_result(tmp_path):
     assert session.checkpoint == 5 and session.applied_count == 5
     assert any(row['key'] == 'fixture-delete-target' for row in session.rows(table))
     with pytest.raises(ValueError, match='^replay_cdc_position_mismatch$'):
-        capture_replay_batch(session, plan)
+        capture_replay_batch(session, plan, checkpoint=dict(token, seq=4))
     final, token = capture_replay_batch(session, plan, checkpoint=token)
     restored = OfflineCDC.reopen_local(root)
 
