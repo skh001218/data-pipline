@@ -1,5 +1,5 @@
 """Exercise both YAML entry points against the same confirmed local CDC history."""
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
@@ -12,6 +12,7 @@ from generalization.cdc_offline import OfflineCDC
 from generalization.paid_event_extraction import TableEvent
 from generalization.source_v2.confirmed_cdc import capture_replay_batch_from_yaml
 from generalization.source_v2.confirmed_events import confirmed_table_events_from_yaml
+from generalization.source_v2.local_capture_status import last_confirmed_capture_position_from_yaml
 
 
 def test_yaml_cdc_reopen_projects_order_correction_and_deletion(tmp_path):
@@ -19,6 +20,11 @@ def test_yaml_cdc_reopen_projects_order_correction_and_deletion(tmp_path):
     raw = doc.split(b'### 18.5 ', 1)[1].split(b'```yaml\n', 1)[1].split(b'```', 1)[0]
     root = tmp_path / 'orders'
     session = OfflineCDC.start_local(root, snapshot={'orders': []}, checkpoint=0)
+    # Do not attribute an unbound CDC snapshot to the source named by the request.
+    with patch.object(cdc_offline, 'open_raw_container') as reader:
+        with pytest.raises(ValueError, match='^cdc_store_binding_unconfirmed$'):
+            last_confirmed_capture_position_from_yaml(root, raw, table='orders')
+        reader.assert_not_called()
     legacy = replay.build_synthetic_contract_order_replay(T0_us=100, num=2, den=1)
     plan = replay.build_synthetic_contract_order_replay(T0_us=100, num=2, den=1, include_events=True)
 
@@ -62,6 +68,20 @@ def test_yaml_cdc_reopen_projects_order_correction_and_deletion(tmp_path):
     # A refused checkpoint replacement must not expose the staged DELETE, even after reopening.
     pointer = root / 'checkpoint.json'
     prior = pointer.read_bytes()
+    # Query the committed version without a write, before and after failed replacement.
+    with patch.object(cdc_offline, '_write_position') as write, patch.object(cdc_offline.LocalBackend, 'ingest_raw') as ingest:
+        observed = last_confirmed_capture_position_from_yaml(root, raw, table='orders')
+        write.assert_not_called()
+        ingest.assert_not_called()
+    assert asdict(observed) == dict(source_id='shop_demo', table='orders', capture='cdc',
+                                    position=3, position_unit='synthetic_cdc_position')
+    with patch.object(cdc_offline, 'open_raw_container') as reader:
+        with pytest.raises(ValueError, match='^cdc_store_binding_mismatch$'):
+            last_confirmed_capture_position_from_yaml(root, raw, table='customers')
+        # An incremental declaration must not fall back to interpreting a CDC store.
+        with pytest.raises(OSError, match='^incremental_checkpoint_restore_failed$'):
+            last_confirmed_capture_position_from_yaml(root, raw, table='app_events')
+        reader.assert_not_called()
     history = session.confirmed_changes('orders', 'cdc-target')
     results = []
     with patch.object(cdc_offline.os, 'replace', side_effect=OSError('test-pointer-refusal')) as replacement:
@@ -73,6 +93,7 @@ def test_yaml_cdc_reopen_projects_order_correction_and_deletion(tmp_path):
     assert pointer.read_bytes() == prior and session.checkpoint == 3 and events() == corrected
     session = OfflineCDC.reopen_local(root)
     assert session.checkpoint == 3 and events() == corrected
+    assert last_confirmed_capture_position_from_yaml(root, raw, table='orders') == observed
     assert session.confirmed_replay_checkpoint() == token
     assert session.confirmed_changes('orders', 'cdc-target') == history and history
     session, _ = confirm(session, 4, 1)

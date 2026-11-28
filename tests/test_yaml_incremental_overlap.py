@@ -1,5 +1,6 @@
 """Verify YAML overlap on the existing confirmed incremental file path."""
 from contextlib import contextmanager
+from dataclasses import asdict
 import json
 from pathlib import Path
 from unittest.mock import patch
@@ -10,6 +11,7 @@ from generalization import incremental_raw_confirmation as storage
 from generalization.incremental_overlap import EventRow
 from generalization.incremental_raw_confirmation import LocalIncrementalRunReport, SyntheticIncrementalCapture
 from generalization.source_v2.confirmed_incremental import confirm_incremental_from_yaml
+from generalization.source_v2.local_capture_status import last_confirmed_capture_position_from_yaml
 from lake_io.raw_reader import RawIntegrityError, open_raw_container
 
 
@@ -46,8 +48,9 @@ def test_yaml_overlap_changes_only_late_rows_and_rejects_before_consumption(tmp_
 
     def open_start(root):
         capture = SyntheticIncrementalCapture(root, watermark_us=initial)
-        receipt = capture.confirm([EventRow('seen', repeated['created_at'], data_origin='replay')],
-                                  cut_us=initial, overlap_minutes=5)
+        # Seed with validated YAML; a legacy seed must remain unattributed.
+        receipt = confirm_incremental_from_yaml(capture, short, table='app_events',
+                                               visible=[repeated], cut_us=initial)
         return SyntheticIncrementalCapture.reopen(root), receipt
 
     def confirmed_bytes(capture, receipt):
@@ -76,9 +79,16 @@ def test_yaml_overlap_changes_only_late_rows_and_rejects_before_consumption(tmp_
         assert type(receipt) is tuple and len(receipt) == 2
         capture = SyntheticIncrementalCapture.reopen(root)
         assert capture.watermark_us == cut
+        # Position-only lookup must not write or expose the selected raw file or rows.
+        with patch.object(storage, '_write_checkpoint') as write, patch.object(storage.LocalBackend, 'ingest_raw') as ingest:
+            status = last_confirmed_capture_position_from_yaml(root, raw, table='app_events')
+            write.assert_not_called()
+            ingest.assert_not_called()
+        assert asdict(status) == dict(source_id='shop_demo', table='app_events', capture='incremental',
+                                      position=cut, position_unit='utc_epoch_microseconds')
         batch = json.loads(confirmed_bytes(capture, receipt))
         assert batch['prior_watermark_us'] == initial and batch['next_watermark_us'] == cut
-        assert set(batch) == {'prior_watermark_us', 'next_watermark_us', 'rows'}
+        assert set(batch) == {'prior_watermark_us', 'next_watermark_us', 'rows', 'binding'}
         results.append([(r['key'], r['event_us'], r['data_origin']) for r in batch['rows']])
     expected_common = [('new', cut, 'replay'), ('seen', 25 * minute, 'replay')]
     assert short != canonical and starts[0] == starts[1]
@@ -148,6 +158,21 @@ def test_yaml_overlap_changes_only_late_rows_and_rejects_before_consumption(tmp_
     assert reopened.confirmed_rows() == (EventRow('seen', 25 * minute, data_origin='replay'),)
     assert reopened.watermark_us == initial and capture.watermark_us == initial
     assert ((root / 'checkpoint.json').read_bytes(), confirmed_bytes(reopened, start)) == before == starts[0]
+    assert last_confirmed_capture_position_from_yaml(root, canonical, table='app_events').position == initial
+    wrong_source = canonical.replace(b'source_id: shop_demo', b'source_id: other_demo', 1)
+    with patch.object(storage, 'open_raw_container') as reader:
+        with pytest.raises(ValueError, match='^incremental_store_binding_mismatch$'):
+            last_confirmed_capture_position_from_yaml(root, wrong_source, table='app_events')
+        reader.assert_not_called()
+
+    # A committed legacy store is distinct from a missing checkpoint and is not certified by the query.
+    legacy_root = tmp_path / 'legacy'
+    legacy = SyntheticIncrementalCapture(legacy_root, watermark_us=initial)
+    legacy.confirm([EventRow('seen', initial)], cut_us=initial, overlap_minutes=5)
+    with patch.object(storage, 'open_raw_container') as reader:
+        with pytest.raises(ValueError, match='^incremental_store_binding_unconfirmed$'):
+            last_confirmed_capture_position_from_yaml(legacy_root, canonical, table='app_events')
+        reader.assert_not_called()
 
 
 def test_incremental_checkpoint_failure_without_prior_confirmation(tmp_path):
@@ -164,4 +189,9 @@ def test_incremental_checkpoint_failure_without_prior_confirmation(tmp_path):
         'reason': 'incremental_checkpoint_storage_failed', 'last_confirmed_watermark_us': None,
     }
     assert not reports and not (root / 'checkpoint.json').exists()
+    # A locally initialized but unconfirmed store has no position to return.
+    doc = (Path(__file__).resolve().parents[1] / 'docs/plan-detail/12-generic-db-mart.md').read_bytes()
+    raw = doc.split(b'### 18.5 ', 1)[1].split(b'```yaml\n', 1)[1].split(b'```', 1)[0]
+    with pytest.raises(OSError, match='^incremental_checkpoint_restore_failed$'):
+        last_confirmed_capture_position_from_yaml(root, raw, table='app_events')
     assert capture.watermark_us == initial and capture.confirmed_rows() == ()
