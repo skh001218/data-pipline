@@ -1,4 +1,5 @@
-"""Preview declared v19 aggregate inputs; never compile SQL or authorize execution."""
+"""Preview v19 declarations and supported synthetic SQL without authorizing execution."""
+from .actor_sequence import generate_actor_sequence
 
 
 def _measure(config, name, path):
@@ -26,6 +27,16 @@ def preview_marts(config, validation):
         entry = {'name': mart['name'], 'op': mart['op'], 'status': 'operator_not_planned',
                  'execution_ready': False, 'join_path': None, 'generated_sql': None}
         result['marts'].append(entry)
+        if mart['op'] == 'sequence':
+            # Let the existing generator decide which declarations it can render.
+            try:
+                model = generate_actor_sequence(config, mart['name'])
+            except ValueError:
+                # Leave unsupported sequence entries unplanned and do not expose exception text.
+                continue
+            entry.update(status='synthetic_sequence_preview', generated_sql=model.sql,
+                         clock_scope=model.clock_scope, exact_window_boundary=model.exact_window_boundary)
+            continue
         if mart['op'] != 'aggregate':
             continue
         dims = mart.get('by', [])

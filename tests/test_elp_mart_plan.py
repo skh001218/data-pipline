@@ -5,6 +5,8 @@ import os
 import subprocess
 import sys
 
+from generalization.cli import _load
+from generalization.source_v2.actor_sequence import generate_actor_sequence
 from test_elp_source_validate import ROOT, _example
 
 
@@ -20,7 +22,7 @@ def _plan(tmp_path, raw):
     return proc.returncode, json.loads(proc.stdout)
 
 
-def test_v19_example_has_only_a_declarative_aggregate_plan(tmp_path):
+def test_v19_example_has_declarative_aggregate_and_synthetic_sequence_preview(tmp_path):
     raw = _example()
     code, report = _plan(tmp_path, raw)
     assert code == 3
@@ -36,9 +38,31 @@ def test_v19_example_has_only_a_declarative_aggregate_plan(tmp_path):
     assert aggregate['join_path'] is None and aggregate['generated_sql'] is None
     assert {item['reason'] for item in aggregate['unresolved']} >= {
         'join_evidence_unconfirmed', 'grain_evidence_unconfirmed', 'measure_binding_unconfirmed'}
-    assert [(m['op'], m['status']) for m in (sequence, recurrence)] == [
-        ('sequence', 'operator_not_planned'), ('recurrence', 'operator_not_planned')]
+    # Compare launcher output with the untouched generator, including the unresolved edge.
+    model = generate_actor_sequence(_load(raw), 'view_to_paid_funnel')
+    assert sequence == {
+        'name': model.name, 'op': 'sequence', 'status': 'synthetic_sequence_preview',
+        'execution_ready': False, 'join_path': None, 'generated_sql': model.sql,
+        'clock_scope': 'synthetic_utc_elapsed_from_first_view', 'exact_window_boundary': 'unconfirmed',
+    }
+    assert "then 'boundary_unconfirmed'" in sequence['generated_sql']
+    assert recurrence['op'] == 'recurrence' and recurrence['status'] == 'operator_not_planned'
+    assert recurrence['generated_sql'] is None
     assert 'SHOP_DEMO_RO_DSN' not in json.dumps(report)
+
+
+def test_unsupported_sequence_remains_unplanned_without_sql(tmp_path):
+    # A valid declaration outside the generator's seven-day subset stays unplanned.
+    raw = _example().replace(b'within: { actor: true, days: 7 }',
+                             b'within: { actor: true, days: 8 }', 1)
+    assert raw != _example()
+    code, report = _plan(tmp_path, raw)
+    assert code == 3 and report['configuration_valid'] is True
+    assert report['execution_ready'] is False
+    assert report['marts'][1] == {
+        'name': 'view_to_paid_funnel', 'op': 'sequence', 'status': 'operator_not_planned',
+        'execution_ready': False, 'join_path': None, 'generated_sql': None,
+    }
 
 
 def test_invalid_and_unconfirmed_definition_are_not_executable(tmp_path):
