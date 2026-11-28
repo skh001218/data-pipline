@@ -1,10 +1,11 @@
 """Use validated source-v2 overlap settings for an isolated synthetic capture."""
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
+from datetime import date
 
 import yaml
 
-from ..incremental_overlap import EventRow
-from ..incremental_raw_confirmation import SyntheticIncrementalCapture
+from ..incremental_overlap import EventRow, KeyComparison
+from ..incremental_raw_confirmation import LocalDayKeyAudit, SyntheticIncrementalCapture
 from .validator import assess_safety
 from .yaml_loader import _load
 
@@ -51,6 +52,22 @@ def confirm_incremental_from_yaml(
     """Confirm a caller-provided single-table snapshot; never resolve connection settings."""
     key, time, overlap = _incremental_settings(raw, table)
     return capture.confirm(_event_rows(visible, key, time), cut_us=cut_us, overlap_minutes=overlap)
+
+
+def audit_and_recover_incremental_day_from_yaml(
+    capture: SyntheticIncrementalCapture, raw: bytes, *, table: str,
+    day: date, source_keys: Iterable[str] | None,
+    notify: Callable[[LocalDayKeyAudit], None],
+    reread_day: Callable[[date], Iterable[Mapping[str, object]]],
+) -> tuple[KeyComparison, tuple[str, str] | None]:
+    """Recover one UTC day using caller-supplied historical rows and the declared fields."""
+    # Validate before inventory consumption or callbacks; overlap applies only to forward capture.
+    key, time, _ = _incremental_settings(raw, table)
+
+    def declared_rows(selected: date) -> Iterable[EventRow]:
+        yield from _event_rows(reread_day(selected), key, time)
+
+    return capture.audit_and_recover_local_day(day, source_keys, notify=notify, reread_day=declared_rows)
 
 
 def confirm_replay_incremental_from_yaml(
