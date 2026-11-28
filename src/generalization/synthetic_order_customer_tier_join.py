@@ -22,7 +22,7 @@ class SyntheticOrder:
 
 
 def join_confirmed_customer_tiers(
-    session: LocalCDCSession, orders: tuple[SyntheticOrder, ...],
+    session: LocalCDCSession, orders: tuple[SyntheticOrder, ...], *, customer_table: str = "fixture_state",
 ) -> tuple[tuple[str, str], ...]:
     """Return (order ID, tier) pairs in input order, or reject without partial output."""
     if any(type(order) is not SyntheticOrder or type(order.order_id) is not str or not order.order_id
@@ -34,7 +34,8 @@ def join_confirmed_customer_tiers(
     if not ids or len(ids) != len(set(ids)):
         raise ValueError("unconfirmed_event_match_observation")
 
-    versions = confirmed_customer_tier_versions(session)
+    # Read only the explicitly selected confirmed history; legacy callers keep fixture_state.
+    versions = confirmed_customer_tier_versions(session, table=customer_table)
     tiers = {(v.key, v.valid_from_us): v.value for v in versions}
     # Alias customer keys to the lab query's fixed column names only inside SQLite.
     # This reuses its predicate unchanged and does not assert a production key mapping.
