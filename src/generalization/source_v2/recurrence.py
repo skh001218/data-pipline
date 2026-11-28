@@ -1,7 +1,9 @@
 """Generate the pinned v19 first-payment recurrence for one synthetic SQLite input."""
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import date, timedelta
 
+from .aggregate_ratio import AggregateRatio, divide_aggregates
 from .validator import assess_safety
 
 
@@ -41,6 +43,29 @@ def generate_repurchase(config, name: str, *, complete_through: date | None = No
     end_s = (midnight - date(1970, 1, 1)).days * 86400
     return SyntheticRepurchase(name, _SQL, (end_s,))
 
+
+# Column order of the existing customer-level SELECT.
+_RecurrenceRow = tuple[str, str, int, int | None, str]
+
+
+def summarize_monthly_repurchase(rows: Iterable[_RecurrenceRow]) -> tuple[tuple[str, AggregateRatio], ...]:
+    """Summarize existing customer outcomes by cohort month without reading data."""
+    totals: dict[str, tuple[int, int]] = {}
+    seen: set[str] = set()
+    expected = {(0, None): 'observation_insufficient', (1, 0): 'not_repeated', (1, 1): 'repeated'}
+    for actor, month, eligible, repeated, status in rows:
+        # The generator emits exactly one outcome per customer, including insufficient history.
+        if actor in seen:
+            raise ValueError('duplicate_recurrence_customer')
+        seen.add(actor)
+        if type(eligible) is not int or (repeated is not None and type(repeated) is not int) or (
+                (eligible, repeated) not in expected or expected[(eligible, repeated)] != status):
+            raise ValueError('invalid_recurrence_outcome')
+        numerator, denominator = totals.get(month, (0, 0))
+        totals[month] = (numerator + (repeated or 0), denominator + eligible)
+    # Keep observed months with zero eligible customers; the shared rule yields None, not 0.
+    return tuple((month, divide_aggregates(numerator, denominator, proportion=True))
+                 for month, (numerator, denominator) in sorted(totals.items()))
 
 # Fixture timestamps are whole UTC Unix seconds. This query does not map source
 # records: only already-normalized order_paid events enter the cohort.

@@ -1,11 +1,14 @@
 """Execute one recurrence fixture against the generated SQLite SELECT only."""
+from collections import Counter
 from datetime import date, datetime, timezone
+from fractions import Fraction
 import sqlite3
 
 import pytest
 
 from generalization.cli import _load
-from generalization.source_v2.recurrence import generate_repurchase
+from generalization.source_v2.aggregate_ratio import AggregateRatio
+from generalization.source_v2.recurrence import generate_repurchase, summarize_monthly_repurchase
 from test_elp_source_validate import _example
 
 
@@ -51,6 +54,26 @@ def test_approved_first_payment_recurrence():
         ('same', '2026-01', 1, 0, 'not_repeated'),
         ('short', '2026-01', 0, None, 'observation_insufficient'),
     ]
+    # Group the existing customer-level rows, not the number of payment events.
+    eligible_by_month: Counter[str] = Counter()
+    repeated_by_month: Counter[str] = Counter()
+    for _, cohort_month, eligible, repeated, _ in rows:
+        eligible_by_month[cohort_month] += eligible
+        repeated_by_month[cohort_month] += int(repeated == 1)
+    # The short-history customer has a repeat payment but contributes to neither count.
+    assert dict(eligible_by_month) == {'2026-01': 3}
+    assert dict(repeated_by_month) == {'2026-01': 1}
+    # Compare the callable result to the independent monthly fixture oracle.
+    assert summarize_monthly_repurchase(rows) == ((
+        '2026-01', AggregateRatio(repeated_by_month['2026-01'], eligible_by_month['2026-01'], Fraction(1, 3)),
+    ),)
+    # Reuse the existing insufficient customer row to exercise a zero denominator.
+    short_rows = [row for row in rows if row[0] == 'short']
+    assert summarize_monthly_repurchase(short_rows) == (('2026-01', AggregateRatio(0, 0, None)),)
+    with pytest.raises(ValueError, match='^duplicate_recurrence_customer$'):
+        summarize_monthly_repurchase([rows[0], rows[0]])
+    with pytest.raises(ValueError, match='^invalid_recurrence_outcome$'):
+        summarize_monthly_repurchase([('short', '2026-01', 0, 1, 'observation_insufficient')])
     cfg['marts'][2]['within_days'] = [7]
     with pytest.raises(ValueError, match='^unsupported_synthetic_recurrence$'):
         generate_repurchase(cfg, 'repurchase_30d', complete_through=date(2026, 2, 1))
