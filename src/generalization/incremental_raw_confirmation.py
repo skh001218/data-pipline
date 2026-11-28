@@ -36,6 +36,15 @@ class LocalDayKeyAudit:
 
 
 @dataclass(frozen=True)
+class LocalIncrementalRunReport:
+    """Counts for one confirmed overlap window, excluding out-of-window input."""
+
+    read_rows: int
+    confirmed_rows: int
+    duplicate_rows: int
+
+
+@dataclass(frozen=True)
 class IncrementalStoreBinding:
     """Persist the validated source, table, field mapping and privacy rules."""
 
@@ -242,12 +251,13 @@ class SyntheticIncrementalCapture:
 
     def confirm_replay_inserts(self, visible: Iterable[dict], *, cut_us: int,
                                overlap_minutes: int,
-                               _binding: IncrementalStoreBinding | None = None) -> tuple[str, str]:
+                               _binding: IncrementalStoreBinding | None = None,
+                               report: Callable[[LocalIncrementalRunReport], None] | None = None) -> tuple[str, str]:
         """Confirm a caller-visible replay snapshot in the original event clock."""
         # The simulated mutation stream (including its setup INSERT) belongs to CDC.
         inserts = (EventRow.from_replay(row) for row in visible
                    if row.get("op") == "INSERT" and row.get("data_origin") == "replay")
-        return self.confirm(inserts, cut_us=cut_us, overlap_minutes=overlap_minutes, _binding=_binding)
+        return self.confirm(inserts, cut_us=cut_us, overlap_minutes=overlap_minutes, _binding=_binding, report=report)
 
     def audit_local_day(self, day: date, source_keys: Iterable[str] | None) -> LocalDayKeyAudit:
         """Compare only the chosen UTC day's full inventory without rereading or writing."""
@@ -341,13 +351,22 @@ class SyntheticIncrementalCapture:
         return repair.comparison, self._confirm_rows(saved, saved, candidate)
 
     def confirm(self, visible: Iterable[EventRow], *, cut_us: int,
-                overlap_minutes: int, _binding: IncrementalStoreBinding | None = None) -> tuple[str, str]:
-        """Return raw name and content version only after verifying the saved bytes."""
+                overlap_minutes: int, _binding: IncrementalStoreBinding | None = None,
+                report: Callable[[LocalIncrementalRunReport], None] | None = None) -> tuple[str, str]:
+        """Return the verified name/version; an optional observer runs after commit.
+
+        An observer exception propagates but does not undo the local confirmation.
+        """
         binding = self._next_binding(_binding)
         prior, rows = self._state
         batch = stage_overlap(rows, visible, watermark_us=prior, cut_us=cut_us,
                               overlap_minutes=overlap_minutes)
-        return self._confirm_rows(prior, batch.next_watermark_us, batch.rows, binding)
+        receipt = self._confirm_rows(prior, batch.next_watermark_us, batch.rows, binding)
+        if report is not None:
+            # These staged keys already exclude out-of-window input and identify new rows.
+            read, added = len(batch.read_keys), len(batch.added_keys)
+            report(LocalIncrementalRunReport(read, added, read - added))
+        return receipt
 
     def _confirm_rows(self, prior: int, position: int, rows: tuple[EventRow, ...],
                       binding: IncrementalStoreBinding | None = None, *,

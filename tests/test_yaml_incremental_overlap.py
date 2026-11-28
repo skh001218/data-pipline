@@ -1,4 +1,5 @@
 """Verify YAML overlap on the existing confirmed incremental file path."""
+from contextlib import contextmanager
 import json
 from pathlib import Path
 from unittest.mock import patch
@@ -6,9 +7,9 @@ from unittest.mock import patch
 import pytest
 
 from generalization.incremental_overlap import EventRow
-from generalization.incremental_raw_confirmation import SyntheticIncrementalCapture
+from generalization.incremental_raw_confirmation import LocalIncrementalRunReport, SyntheticIncrementalCapture
 from generalization.source_v2.confirmed_incremental import confirm_incremental_from_yaml
-from lake_io.raw_reader import open_raw_container
+from lake_io.raw_reader import RawIntegrityError, open_raw_container
 
 
 def test_yaml_overlap_changes_only_late_rows_and_rejects_before_consumption(tmp_path):
@@ -21,7 +22,8 @@ def test_yaml_overlap_changes_only_late_rows_and_rejects_before_consumption(tmp_
     repeated = {'event_id': 'seen', 'created_at': 29 * minute, 'due_us': 80 * minute, 'data_origin': 'replay'}
     late = dict(repeated, event_id='late', created_at=20 * minute, due_us=36 * minute)
     new = dict(repeated, event_id='new', created_at=35 * minute)
-    visible = (repeated, late, new, new)
+    future = dict(repeated, event_id='future', created_at=cut + 1)
+    visible = (repeated, late, new, new, future)
 
     def open_start(root):
         capture = SyntheticIncrementalCapture(root, watermark_us=initial)
@@ -39,11 +41,23 @@ def test_yaml_overlap_changes_only_late_rows_and_rejects_before_consumption(tmp_
         capture, start = open_start(root)
         pointer = root / 'checkpoint.json'
         starts.append((pointer.read_bytes(), confirmed_bytes(capture, start)))
-        receipt = confirm_incremental_from_yaml(capture, raw, table='app_events', visible=visible, cut_us=cut)
+        reports = []
+
+        def record(report: LocalIncrementalRunReport):
+            # A success report must not be observable until the new pointer can be reopened.
+            assert SyntheticIncrementalCapture.reopen(root).watermark_us == cut
+            reports.append((report.read_rows, report.confirmed_rows, report.duplicate_rows))
+
+        receipt = confirm_incremental_from_yaml(
+            capture, raw, table='app_events', visible=iter(visible), cut_us=cut, report=record,
+        )
+        assert reports == ([(3, 1, 2)] if mode == 'short' else [(4, 2, 2)])
+        assert type(receipt) is tuple and len(receipt) == 2
         capture = SyntheticIncrementalCapture.reopen(root)
         assert capture.watermark_us == cut
         batch = json.loads(confirmed_bytes(capture, receipt))
         assert batch['prior_watermark_us'] == initial and batch['next_watermark_us'] == cut
+        assert set(batch) == {'prior_watermark_us', 'next_watermark_us', 'rows'}
         results.append([(r['key'], r['event_us'], r['data_origin']) for r in batch['rows']])
     expected_common = [('new', 35 * minute, 'replay'), ('seen', 29 * minute, 'replay')]
     assert short != canonical and starts[0] == starts[1]
@@ -80,6 +94,21 @@ def test_yaml_overlap_changes_only_late_rows_and_rejects_before_consumption(tmp_
     with pytest.raises(ValueError, match='^invalid_incremental_event$'):
         confirm_incremental_from_yaml(capture, canonical, table='app_events',
                                       visible=[repeated, missing_time], cut_us=cut)
+
+    @contextmanager
+    def fail_at_read_exit(backend, name, version):
+        # Reuse the local capture readback-failure pattern: verify, then fail before pointer write.
+        with open_raw_container(backend, name, version) as stream:
+            yield stream
+        raise RawIntegrityError('synthetic exit verification failure')
+
+    failed_reports: list[LocalIncrementalRunReport] = []
+    with patch('generalization.incremental_raw_confirmation.open_raw_container', side_effect=fail_at_read_exit):
+        with pytest.raises(OSError, match='^incremental_raw_batch_mismatch$'):
+            confirm_incremental_from_yaml(capture, canonical, table='app_events',
+                                          visible=iter(visible), cut_us=cut, report=failed_reports.append)
+    assert failed_reports == []
     reopened = SyntheticIncrementalCapture.reopen(root)
+    assert reopened.confirmed_rows() == (EventRow('seen', 29 * minute, data_origin='replay'),)
     assert reopened.watermark_us == initial and capture.watermark_us == initial
     assert ((root / 'checkpoint.json').read_bytes(), confirmed_bytes(reopened, start)) == before == starts[0]

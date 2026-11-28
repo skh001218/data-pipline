@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 import pytest
 
-from generalization.incremental_raw_confirmation import SyntheticIncrementalCapture
+from generalization.incremental_raw_confirmation import LocalIncrementalRunReport, SyntheticIncrementalCapture
 from generalization.source_v2.confirmed_incremental import confirm_replay_incremental_from_yaml
 from generalization.synthetic_source_replay import build_synthetic_incremental_replay, replay_after
 from lake_io.raw_reader import open_raw_container
@@ -59,8 +59,13 @@ def test_yaml_replay_reads_original_times_after_reopen(tmp_path):
         reopened = SyntheticIncrementalCapture.reopen(root)
         assert reopened.watermark_us == start
         assert (pointer.read_bytes(), read(reopened, first)) == starts[-1]
-        receipt = confirm_replay_incremental_from_yaml(reopened, yaml_bytes, table='app_events', visible=visible,
-                                                       cut_us=cut)
+        # Replay uses the same overlap counts, with original event time rather than delivery time.
+        reports: list[LocalIncrementalRunReport] = []
+        receipt = confirm_replay_incremental_from_yaml(
+            reopened, yaml_bytes, table='app_events', visible=visible, cut_us=cut, report=reports.append,
+        )
+        assert reports == [LocalIncrementalRunReport(3, 1, 2) if label == 'short'
+                           else LocalIncrementalRunReport(4, 2, 2)]
         reopened = SyntheticIncrementalCapture.reopen(root)
         assert reopened.watermark_us == cut
         results.append(json.loads(read(reopened, receipt))['rows'])

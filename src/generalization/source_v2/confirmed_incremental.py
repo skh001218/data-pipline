@@ -4,7 +4,9 @@ from datetime import date
 from pathlib import Path
 
 from ..incremental_overlap import EventRow, KeyComparison
-from ..incremental_raw_confirmation import IncrementalStoreBinding, LocalDayKeyAudit, SyntheticIncrementalCapture
+from ..incremental_raw_confirmation import (
+    IncrementalStoreBinding, LocalDayKeyAudit, LocalIncrementalRunReport, SyntheticIncrementalCapture,
+)
 from .column_change import SyntheticCDCColumnCheck, check_column_change
 from .confirmed_privacy import projection_dropped_columns, validated_projection_config
 
@@ -51,6 +53,7 @@ def confirm_incremental_from_yaml(
     capture: SyntheticIncrementalCapture, raw: bytes, *, table: str,
     visible: Iterable[Mapping[str, object]], cut_us: int,
     column_check: SyntheticCDCColumnCheck | None = None,
+    report: Callable[[LocalIncrementalRunReport], None] | None = None,
 ) -> tuple[str, str]:
     """Confirm a synthetic snapshot, checking caller-supplied column evidence when present."""
     binding, overlap = _incremental_settings(raw, table)
@@ -58,7 +61,8 @@ def confirm_incremental_from_yaml(
     # Check the declared key and event-time metadata before the collector can consume rows.
     if column_check is not None:
         check_column_change(table, (key, time), column_check)
-    return capture.confirm(_event_rows(visible, key, time), cut_us=cut_us, overlap_minutes=overlap, _binding=binding)
+    return capture.confirm(_event_rows(visible, key, time), cut_us=cut_us, overlap_minutes=overlap,
+                           _binding=binding, report=report)
 
 
 def audit_and_recover_incremental_day_from_yaml(
@@ -83,6 +87,7 @@ def confirm_replay_incremental_from_yaml(
     capture: SyntheticIncrementalCapture, raw: bytes, *, table: str,
     visible: Iterable[dict], cut_us: int,
     column_check: SyntheticCDCColumnCheck | None = None,
+    report: Callable[[LocalIncrementalRunReport], None] | None = None,
 ) -> tuple[str, str]:
     """Collect replay INSERTs through the existing #210 original-clock converter."""
     binding, overlap = _incremental_settings(raw, table)
@@ -92,7 +97,8 @@ def confirm_replay_incremental_from_yaml(
         raise ValueError('incremental_replay_declaration_unconfirmed')
     if column_check is not None:
         check_column_change(table, (key, time), column_check)
-    return capture.confirm_replay_inserts(visible, cut_us=cut_us, overlap_minutes=overlap, _binding=binding)
+    return capture.confirm_replay_inserts(visible, cut_us=cut_us, overlap_minutes=overlap,
+                                         _binding=binding, report=report)
 
 
 def confirmed_incremental_rows_from_yaml(
