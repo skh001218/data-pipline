@@ -27,6 +27,15 @@ _ORDER_ROWS = (
 )
 
 
+# A separate schedule keeps the original order fixture and its saved tokens unchanged.
+_KEYED_ORDER_ROWS = (
+    (0, "INSERT", "fixture-order-before",
+     (("customer_id", "fixture-customer"), ("paid_at", "2500-01-01T00:00:00.000000Z")), "replay"),
+    (4, "INSERT", "fixture-order-boundary",
+     (("customer_id", "fixture-customer"), ("paid_at", "2500-01-01T00:00:00.000001Z")), "replay"),
+)
+
+
 @dataclass(frozen=True)
 class SyntheticReplay:
     """Fixed scenario input; no file paths, real-data fields, sink or wall clock."""
@@ -35,11 +44,14 @@ class SyntheticReplay:
     num: int
     den: int
     table: str = "fixture_state"
+    keyed_orders: bool = False
 
 
 def _fixture(plan: SyntheticReplay) -> tuple[str, tuple]:
     # Keep the legacy namespace and rows unchanged so saved tokens remain valid.
-    if plan.table == "fixture_state":
+    if plan.keyed_orders and plan.table == "orders":
+        return "p2-synthetic-keyed-orders-replay-v1", _KEYED_ORDER_ROWS
+    if plan.table == "fixture_state" and not plan.keyed_orders:
         return "p2-synthetic-replay-v1", _ROWS
     if plan.table == "orders":
         return "p2-synthetic-orders-replay-v1", _ORDER_ROWS
@@ -62,6 +74,13 @@ def build_synthetic_order_replay(*, T0_us: int, num: int, den: int) -> Synthetic
     """Select the explicit synthetic orders fixture without changing the scalar scenario."""
     plan = SyntheticReplay(T0_us, num, den, table="orders")
     _schedule(plan, _ORDER_ROWS)
+    return plan
+
+
+def build_synthetic_keyed_order_replay(*, T0_us: int, num: int, den: int) -> SyntheticReplay:
+    """Select the explicitly keyed paid-order fixture on the existing orders table."""
+    plan = SyntheticReplay(T0_us, num, den, table="orders", keyed_orders=True)
+    _schedule(plan, _KEYED_ORDER_ROWS)
     return plan
 
 

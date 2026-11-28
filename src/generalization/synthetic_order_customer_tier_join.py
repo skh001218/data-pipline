@@ -1,11 +1,13 @@
 """Run the existing half-open SCD2 join on confirmed local customer history only."""
 from contextlib import closing
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import sqlite3
 
 from ingest.scd2_lab import as_of_sql
 
 from .cdc_offline import LocalCDCSession
+from .paid_event_extraction import parse_synthetic_paid_time
 from .source_v2.event_time_join import plan_synthetic_event_time_join
 from .synthetic_replay_customer_history import confirmed_customer_tier_versions
 
@@ -56,3 +58,23 @@ def join_confirmed_customer_tiers(
         raise ValueError(",".join(verdict.reasons))
     matched = {row[0]: tiers[row[1], row[3]] for row in rows}
     return tuple((order_id, matched[order_id]) for order_id in ids)
+
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def join_confirmed_paid_order_tiers(
+    orders: LocalCDCSession, customers: LocalCDCSession,
+) -> tuple[tuple[str, str], ...]:
+    """Join confirmed synthetic orders with explicit customer_id and non-null paid_at."""
+    facts = []
+    for row in orders.rows("orders"):
+        order_id, customer_id, paid_at = row.get("key"), row.get("customer_id"), row.get("paid_at")
+        if type(order_id) is not str or not order_id or type(customer_id) is not str or not customer_id or paid_at is None:
+            raise ValueError("explicit_synthetic_order_key_and_event_time_required")
+        # Convert the explicit UTC instant with integer arithmetic; float epochs lose precision.
+        delta = parse_synthetic_paid_time(paid_at) - _EPOCH
+        event_us = (delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds
+        facts.append(SyntheticOrder(order_id, customer_id, event_us))
+    # Validate the whole confirmed input before delegating; no partial joined rows escape.
+    return join_confirmed_customer_tiers(customers, tuple(facts))

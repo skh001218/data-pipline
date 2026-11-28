@@ -22,6 +22,16 @@ def _segment(value: object) -> bool:
     return type(value) is str and _SEGMENT.fullmatch(value) is not None
 
 
+def parse_synthetic_paid_time(paid_at: object) -> datetime:
+    """Parse only explicit UTC instants representable at microsecond precision."""
+    if not isinstance(paid_at, str) or not _UTC.fullmatch(paid_at):
+        raise ValueError('synthetic_paid_time_must_be_utc')
+    try:
+        return datetime.fromisoformat(paid_at)
+    except ValueError:
+        raise ValueError('synthetic_paid_time_must_be_utc') from None
+
+
 def project_paid_events(source_id: str, events_from: Mapping[str, str],
                         rows: Iterable[Mapping[str, object]]) -> tuple[PaidEvent, ...]:
     """Return the current paid-event projection; the caller supplies confirmed CDC rows.
@@ -52,12 +62,6 @@ def project_paid_events(source_id: str, events_from: Mapping[str, str],
         paid_at = row['paid_at']
         if paid_at is None:
             continue
-        # Parse only explicit UTC fixture instants, never assume a source timezone.
-        if not isinstance(paid_at, str) or not _UTC.fullmatch(paid_at):
-            raise ValueError('synthetic_paid_time_must_be_utc')
-        try:
-            timestamp = datetime.fromisoformat(paid_at)
-        except ValueError:
-            raise ValueError('synthetic_paid_time_must_be_utc') from None
+        timestamp = parse_synthetic_paid_time(paid_at)
         events.append(PaidEvent(f'{source_id}:orders:{key}:order_paid', timestamp, data_origin=origin))
     return tuple(sorted(events, key=lambda event: event.event_id))
