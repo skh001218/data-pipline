@@ -7,6 +7,7 @@ import pytest
 import yaml
 
 from generalization import cdc_offline
+from generalization.paid_event_extraction import project_paid_events
 from test_cdc_offline import capture
 
 
@@ -23,10 +24,14 @@ def test_only_confirmed_order_rows_change_paid_projection(tmp_path, capture, mon
     inserted, paid, _, removed, _ = deepcopy(capture['changes'])
     first, corrected_time = '2026-01-01T10:00:00Z', '2026-01-01T10:01:00Z'
     other_time = '2026-01-01T09:59:00Z'
+    # Keep the original synthetic payment while the other order enters by replay.
+    inserted['data_origin'] = inserted['after']['data_origin'] = 'replay'
     inserted['after']['paid_at'] = other_time
     paid['after']['paid_at'] = first
     corrected = deepcopy(paid)
     corrected['lsn'] = 45
+    corrected['data_origin'] = corrected['after']['data_origin'] = 'simulated_change'
+    removed['data_origin'] = 'simulated_change'
     corrected['after']['paid_at'] = corrected_time
 
     def project(session):
@@ -36,18 +41,22 @@ def test_only_confirmed_order_rows_change_paid_projection(tmp_path, capture, mon
         return [(event.event_id, event.event_ts_utc, event.action, event.data_origin) for event in events]
 
     id1, id2 = 'synthetic_shop:orders:o1:order_paid', 'synthetic_shop:orders:o2:order_paid'
-    def expected(event_id, timestamp):
-        return event_id, datetime.fromisoformat(timestamp), 'order_paid', 'synthetic'
+    def expected(event_id, timestamp, origin):
+        return event_id, datetime.fromisoformat(timestamp), 'order_paid', origin
 
     assert project(local) == ()
     local.capture_local([inserted, paid])
-    assert values(project(local)) == [expected(id1, first), expected(id2, other_time)]
+    assert values(project(local)) == [expected(id1, first, 'synthetic'), expected(id2, other_time, 'replay')]
     local.capture_local([corrected])
     previous = project(local)
-    assert values(previous) == [expected(id1, corrected_time), expected(id2, other_time)]
+    assert values(previous) == [expected(id1, corrected_time, 'simulated_change'), expected(id2, other_time, 'replay')]
     assert local.checkpoint == 45
     pointer = root / 'checkpoint.json'
     previous_pointer = pointer.read_bytes()
+
+    # Unsupported provenance cannot produce an event even with a valid paid_at.
+    with pytest.raises(ValueError, match='^synthetic_order_row_required$'):
+        project_paid_events('synthetic_shop', declaration, [dict(corrected['after'], data_origin='real')])
 
     # Refuse only the final replace: the candidate DELETE must never reach projection.
     attempted = []
@@ -68,4 +77,4 @@ def test_only_confirmed_order_rows_change_paid_projection(tmp_path, capture, mon
     # A separately invoked, confirmed DELETE removes only that order's event.
     restored.capture_local([removed])
     reopened = cdc_offline.OfflineCDC.reopen_local(root)
-    assert (reopened.checkpoint, values(project(reopened))) == (50, [expected(id2, other_time)])
+    assert (reopened.checkpoint, values(project(reopened))) == (50, [expected(id2, other_time, 'replay')])

@@ -37,7 +37,11 @@ def project_paid_events(source_id: str, events_from: Mapping[str, str],
     seen = set()
     events = []
     for row in rows:
-        if not isinstance(row, Mapping) or row.get('data_origin') != 'synthetic':
+        if not isinstance(row, Mapping):
+            raise ValueError('synthetic_order_row_required')
+        # Carry only supported synthetic provenance from the confirmed after-image.
+        origin = row.get('data_origin')
+        if not isinstance(origin, str) or origin not in ('synthetic', 'replay', 'simulated_change'):
             raise ValueError('synthetic_order_row_required')
         key = row.get('key')
         if not isinstance(key, str) or not _segment(key) or key in seen:
@@ -55,5 +59,5 @@ def project_paid_events(source_id: str, events_from: Mapping[str, str],
             timestamp = datetime.fromisoformat(paid_at)
         except ValueError:
             raise ValueError('synthetic_paid_time_must_be_utc') from None
-        events.append(PaidEvent(f'{source_id}:orders:{key}:order_paid', timestamp))
+        events.append(PaidEvent(f'{source_id}:orders:{key}:order_paid', timestamp, data_origin=origin))
     return tuple(sorted(events, key=lambda event: event.event_id))
