@@ -205,7 +205,7 @@ class OfflineCDC:
 
     @classmethod
     def start_local(cls, root: Path, *, snapshot, checkpoint: int) -> "LocalCDCSession":
-        """Initialize an isolated fixture; the first confirmed batch saves its position."""
+        """Confirm an isolated initial snapshot and its starting position before returning."""
         return LocalCDCSession(root, snapshot=snapshot, checkpoint=checkpoint)
 
     @classmethod
@@ -318,6 +318,20 @@ def _read_position(root: Path) -> bytes:
     return record
 
 
+def _prepare_local_history(backend: LocalBackend, encoded: str, position: int) -> tuple[str, str, bytes]:
+    """Verify history bytes and prepare the pointer without making them current."""
+    payload = encoded.encode("utf-8")
+    if len(payload) > _LOCAL_BATCH_BYTES:
+        raise ValueError("synthetic CDC history too large")
+    name = f"cdc-{uuid4().hex}.json"
+    version = sha256(payload).hexdigest()
+    pointer = _serial({"name": name, "version": version, "position": position}).encode("utf-8")
+    if len(pointer) > _POSITION_BYTES:
+        raise ValueError("synthetic CDC position record too large")
+    _store_verified_raw(backend, name, payload, version=version)
+    return name, version, pointer
+
+
 class LocalCDCSession:
     """Single-writer synthetic CDC session backed by one verified history per position."""
 
@@ -327,7 +341,10 @@ class LocalCDCSession:
         root = _local_root(root)
         root.mkdir(mode=0o700, exist_ok=False)
         self._backend = _local_backend(root)
-        self._state = storage, consumer, initial, None, None
+        _, _, pointer = _prepare_local_history(self._backend, initial, consumer.checkpoint)
+        # Even with zero changes, only the atomically selected raw version is restorable.
+        _write_position(root, pointer)
+        self._state = storage, consumer, initial, pointer, None
 
     @staticmethod
     def _replay(history):
@@ -335,12 +352,12 @@ class LocalCDCSession:
         keys = {"snapshot", "initial_position", "batches"}
         if type(history) is not dict or set(history) not in (keys, keys | {"replay_plan_sha256"}):
             raise ValueError("invalid CDC history")
-        if "replay_plan_sha256" in history:
-            plan = history["replay_plan_sha256"]
-            if type(plan) is not str or not _VERSION.fullmatch(plan):
-                raise ValueError("invalid CDC replay plan hash")
         if type(history["batches"]) is not list:
             raise ValueError("invalid CDC history batches")
+        if "replay_plan_sha256" in history:
+            plan = history["replay_plan_sha256"]
+            if type(plan) is not str or not _VERSION.fullmatch(plan) or not history["batches"]:
+                raise ValueError("invalid CDC replay plan hash")
         position = _position(history["initial_position"])
         storage = CDCStorage(snapshot=history["snapshot"], checkpoint=position)
         consumer = OfflineCDC(storage, checkpoint=position)
@@ -385,7 +402,7 @@ class LocalCDCSession:
             if encoded.encode("utf-8") != payload:
                 raise ValueError("invalid CDC history encoding")
             storage, consumer = cls._replay(history)
-            if not history["batches"] or consumer.checkpoint != position:
+            if consumer.checkpoint != position:
                 raise ValueError("checkpoint and raw positions differ")
         except (OSError, PathEscapeError, ValueError, TypeError, RecursionError):
             raise OSError("cdc_local_checkpoint_restore_failed") from None
@@ -410,11 +427,12 @@ class LocalCDCSession:
         return project_paid_events(source_id, events_from, self.rows("orders"))
 
     def require_replay_plan(self, replay_plan_sha256: str) -> None:
-        """Accept an existing verified plan or a fresh, never-confirmed session."""
+        """Accept an existing verified plan or a snapshot without a confirmed batch."""
         if type(replay_plan_sha256) is not str or not _VERSION.fullmatch(replay_plan_sha256):
             raise ValueError("invalid CDC replay plan hash")
-        _, _, _, previous, stored_plan = self._state
-        if previous is not None and stored_plan is None:
+        _, _, encoded, _, stored_plan = self._state
+        # Zero applied rows is not sufficient: even an empty confirmed batch is history.
+        if stored_plan is None and json.loads(encoded)["batches"]:
             raise ValueError("replay_cdc_plan_unbound")
         if stored_plan is not None and stored_plan != replay_plan_sha256:
             raise ValueError("replay_cdc_plan_mismatch")
@@ -448,15 +466,7 @@ class LocalCDCSession:
                                    "through_position": trial.checkpoint,
                                    "changes": json.loads(batch._events)})
         encoded = _serial(history)
-        payload = encoded.encode("utf-8")
-        if len(payload) > _LOCAL_BATCH_BYTES:
-            raise ValueError("synthetic CDC history too large")
-        name = f"cdc-{uuid4().hex}.json"
-        version = sha256(payload).hexdigest()
-        pointer = _serial({"name": name, "version": version, "position": trial.checkpoint}).encode("utf-8")
-        if len(pointer) > _POSITION_BYTES:
-            raise ValueError("synthetic CDC position record too large")
-        _store_verified_raw(self._backend, name, payload, version=version)
+        name, version, pointer = _prepare_local_history(self._backend, encoded, trial.checkpoint)
         confirmed = LocalCaptureConfirmation(name, version, trial.checkpoint, batch.replay_duplicates)
         new_state = trial_storage, trial, encoded, pointer, replay_plan_sha256
         _write_position(root, pointer)
