@@ -1,7 +1,9 @@
 """Connect the fixed customer-tier replay to the existing synthetic SCD2 projection."""
+from .cdc_offline import LocalCDCSession
 from .source_v2.scd2_commit_history import (
     SyntheticCommitHistory,
     SyntheticDimensionChange,
+    SyntheticDimensionVersion,
     build_commit_history,
 )
 from .synthetic_source_replay import SyntheticReplay, replay_after
@@ -32,3 +34,31 @@ def build_replayed_customer_tier_history(
         SyntheticDimensionChange(initial["key"], initial["op"], insert_commit_us, initial["value"]),
         SyntheticDimensionChange(update["key"], update["op"], update_commit_us, update["value"]),
     )
+
+
+def confirmed_customer_tier_versions(session: LocalCDCSession) -> tuple[SyntheticDimensionVersion, ...]:
+    """Project only the customer changes selected by the verified local checkpoint."""
+    return _customer_tier_versions(session.confirmed_changes("fixture_state", _CUSTOMER_KEY))
+
+
+def _customer_tier_versions(events: tuple[dict, ...]) -> tuple[SyntheticDimensionVersion, ...]:
+    # An empty prefix has no version; a confirmed insert alone opens the first one.
+    if not events:
+        return ()
+    expected = [("INSERT", "replay"), ("UPDATE", "simulated_change")]
+    if len(events) > len(expected) or [(e["op"], e["data_origin"]) for e in events] != expected[:len(events)]:
+        raise ValueError("unsupported_dimension_transition")
+    changes = []
+    for event in events:
+        value = event["after"].get("value")
+        if type(value) is not str:
+            raise ValueError("unsupported_dimension_transition")
+        when = event.get("commit_us")
+        if type(when) is not int or not -(2**63) <= when < 2**63:
+            raise ValueError("commit_time_unconfirmed")
+        changes.append(SyntheticDimensionChange(event["key"], event["op"], when, value))
+    if len(changes) == 1:
+        first = changes[0]
+        return (SyntheticDimensionVersion(first.key, first.value, first.commit_us, None),)
+    initial, update = changes
+    return build_commit_history(initial, update).versions

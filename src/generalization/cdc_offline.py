@@ -118,6 +118,11 @@ class CDCStorage:
         return [deepcopy(row) for (name, key), row in sorted(self._rows.items())
                 if name == table]
 
+    def _changes_for_key(self, table: str, key: str) -> tuple[dict, ...]:
+        # Decode the same canonical records used for change identity and deduplication.
+        return tuple(json.loads(payload) for (_, name, row_key), payload in self._seen.items()
+                     if name == table and row_key == key)
+
     def _evaluate(self, events):
         rows, seen = deepcopy(self._rows), self._seen.copy()
         high, previous, duplicates = self._high, None, 0
@@ -423,6 +428,10 @@ class LocalCDCSession:
 
     def rows(self, table):
         return self._state[0].rows(table)
+
+    def confirmed_changes(self, table: str, key: str) -> tuple[dict, ...]:
+        """Read detached, deduplicated changes from the selected history in position order."""
+        return self._state[0]._changes_for_key(table, key)
 
     def paid_events(self, source_id: str, events_from: Mapping[str, str]) -> tuple[PaidEvent, ...]:
         """Project only this session's confirmed synthetic orders, never trial rows."""
