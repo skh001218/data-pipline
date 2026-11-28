@@ -2,6 +2,7 @@
 from datetime import date
 
 from .grain_decision import decide_grain
+from .month_window_boundary import utc_month_start
 
 
 def count_synthetic_monthly_distinct(
@@ -15,9 +16,8 @@ def count_synthetic_monthly_distinct(
     # Deduplicate within the target month, not separately by day. Never emit raw keys.
     keys_by_month: dict[date, set[str]] = {}
     for utc_day, key in rows:
-        if type(utc_day) is not date:
-            raise ValueError('synthetic_utc_day_required')
+        month = utc_month_start(utc_day)
         if type(key) is not str or not key:
             raise ValueError('synthetic_distinct_key_required')
-        keys_by_month.setdefault(utc_day.replace(day=1), set()).add(key)
+        keys_by_month.setdefault(month, set()).add(key)
     return tuple((month, len(keys)) for month, keys in sorted(keys_by_month.items()))
