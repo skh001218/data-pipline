@@ -1,0 +1,98 @@
+"""Generate the pinned v19 first-payment recurrence for one synthetic SQLite input."""
+from collections.abc import Iterable
+from dataclasses import dataclass
+from datetime import date, timedelta
+
+from .aggregate_ratio import AggregateRatio, divide_aggregates
+from .validator import assess_safety
+
+
+@dataclass(frozen=True)
+class SyntheticRepurchase:
+    name: str
+    sql: str
+    params: tuple[int]
+    dialect: str = 'sqlite'
+    execution_ready: bool = False  # The caller attests fixture coverage only.
+
+
+_SPEC = {'op': 'recurrence', 'start': {'action': 'order_paid', 'first': True},
+         'again': {'action': 'order_paid'}, 'within_days': [30], 'cohort_grain': 'month'}
+
+
+def generate_repurchase(config, name: str, *, complete_through: date | None = None) -> SyntheticRepurchase:
+    """Generate SQL and a bound observation end, without inspecting any actual rows.
+
+    The caller supplies a synthetic last complete UTC day; the fixture must also
+    contain each actor's history from before their first paid event. Neither can
+    be discovered from a maximum event timestamp.
+    """
+    if not assess_safety(config)['configuration_valid']:
+        raise ValueError('invalid_recurrence_configuration')
+    matches = [mart for mart in config.get('marts', []) if mart['name'] == name]
+    # The exact supported shape also excludes filters, joins or alternative semantics.
+    if (matches != [{'name': name, **_SPEC}]
+            or matches[0]['start']['first'] is not True
+            or config.get('definitions', {}).get('timezone_for_calendar') != 'UTC'):
+        raise ValueError('unsupported_synthetic_recurrence')
+    if config['tables'].get('orders', {}).get('events_from', {}).get('order_paid') != 'paid_at':
+        raise ValueError('order_paid_declaration_unconfirmed')
+    if type(complete_through) is not date or complete_through == date.max:
+        raise ValueError('observation_end_unconfirmed')
+    midnight = complete_through + timedelta(days=1)
+    end_s = (midnight - date(1970, 1, 1)).days * 86400
+    return SyntheticRepurchase(name, _SQL, (end_s,))
+
+
+# Column order of the existing customer-level SELECT.
+_RecurrenceRow = tuple[str, str, int, int | None, str]
+
+
+def summarize_monthly_repurchase(rows: Iterable[_RecurrenceRow]) -> tuple[tuple[str, AggregateRatio], ...]:
+    """Summarize existing customer outcomes by cohort month without reading data."""
+    totals: dict[str, tuple[int, int]] = {}
+    seen: set[str] = set()
+    expected = {(0, None): 'observation_insufficient', (1, 0): 'not_repeated', (1, 1): 'repeated'}
+    for actor, month, eligible, repeated, status in rows:
+        # The generator emits exactly one outcome per customer, including insufficient history.
+        if actor in seen:
+            raise ValueError('duplicate_recurrence_customer')
+        seen.add(actor)
+        if type(eligible) is not int or (repeated is not None and type(repeated) is not int) or (
+                (eligible, repeated) not in expected or expected[(eligible, repeated)] != status):
+            raise ValueError('invalid_recurrence_outcome')
+        numerator, denominator = totals.get(month, (0, 0))
+        totals[month] = (numerator + (repeated or 0), denominator + eligible)
+    # Keep observed months with zero eligible customers; the shared rule yields None, not 0.
+    return tuple((month, divide_aggregates(numerator, denominator, proportion=True))
+                 for month, (numerator, denominator) in sorted(totals.items()))
+
+# Fixture timestamps are whole UTC Unix seconds. This query does not map source
+# records: only already-normalized order_paid events enter the cohort.
+_SQL = """-- Synthetic SQLite only. The observation end is bound and exclusive.
+with bounds(observation_end) as (values (?)),
+paid as (
+    select actor_id, event_epoch_s from temp."synthetic_recurrence_events"
+    where action = 'order_paid' and event_epoch_s < (select observation_end from bounds)
+), first_paid as (
+    select actor_id, min(event_epoch_s) as first_at
+    from paid group by actor_id
+), windows as (
+    select actor_id, first_at, first_at + 30 * 86400 as last_at from first_paid
+), outcomes as (
+    select w.actor_id, w.first_at,
+           case
+             -- The included last instant cannot equal the excluded observation end.
+             when w.last_at >= (select observation_end from bounds) then null
+             when exists (select 1 from paid p where p.actor_id = w.actor_id
+                          and p.event_epoch_s > w.first_at and p.event_epoch_s <= w.last_at) then 1
+             else 0
+           end as repeated
+    from windows w
+)
+select actor_id, strftime('%Y-%m', first_at, 'unixepoch') as cohort_month,
+       repeated is not null as denominator_eligible, repeated,
+       case when repeated is null then 'observation_insufficient'
+            when repeated = 1 then 'repeated' else 'not_repeated' end as recurrence_status
+from outcomes order by actor_id
+"""
