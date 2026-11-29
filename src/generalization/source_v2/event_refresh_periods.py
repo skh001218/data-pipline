@@ -40,6 +40,8 @@ class SyntheticEventRefreshPeriods:
     reasons: tuple[str, ...] = ()
     day_aggregate: tuple[Period, ...] = ()
     month_aggregate: tuple[Period, ...] = ()
+    month_window: tuple[Period, ...] | None = None
+    window_hold_reason: str | None = None
     execution_ready: Literal[False] = field(default=False, init=False)
 
 
@@ -48,6 +50,7 @@ def plan_synthetic_event_refresh_periods(
     changes: tuple[DirectEventChange, ...],
     confirmed_event_times: tuple[tuple[str, datetime], ...],
     changed_product_keys: tuple[str, ...], key_verified: bool,
+    window_dependency: Literal["previous_month"] | None = None,
 ) -> SyntheticEventRefreshPeriods:
     """Use explicit UTC images, never interpreting the join fixture's integer ticks as dates."""
     # Duplicate declarations cannot select one timestamp by input order.
@@ -97,4 +100,16 @@ def plan_synthetic_event_refresh_periods(
         monthly = tuple(_month(start) for start in starts)
     except OverflowError:
         return SyntheticEventRefreshPeriods("reject", ("unrepresentable_aggregate_period",))
-    return SyntheticEventRefreshPeriods("ready_offline", day_aggregate=daily, month_aggregate=monthly)
+    # Only the expressly selected previous-calendar-month dependency is expanded.
+    windows = None
+    reason = "window_dependency_unconfirmed"
+    if window_dependency == "previous_month":
+        try:
+            windows = tuple(sorted(set(monthly) | {_month(month.end_exclusive) for month in monthly}))
+            reason = None
+        except OverflowError:
+            reason = "unrepresentable_window_period"
+    return SyntheticEventRefreshPeriods(
+        "ready_offline", day_aggregate=daily, month_aggregate=monthly,
+        month_window=windows, window_hold_reason=reason,
+    )

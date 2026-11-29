@@ -1,5 +1,6 @@
 """Verify UTC aggregate impact without inferring missing event evidence."""
 from datetime import datetime
+from functools import partial
 
 import pytest
 
@@ -63,3 +64,47 @@ def test_missing_or_invalid_evidence_returns_neither_grain(changes, confirmed, v
     assert (result.status, result.reasons, result.day_aggregate, result.month_aggregate) == (status, (reason,), (), ())
     assert result.execution_ready is False
     print(f"{status}: {reason}; days={result.day_aggregate}; months={result.month_aggregate}")
+
+
+def test_previous_month_window_crosses_year_and_keeps_base_aggregates():
+    # November and December both change: December is both a base and a dependent month.
+    changes = (
+        DirectEventChange("moved", "modified", _utc("11-30T23:59:59"), _utc("12-01T00:00:00")),
+        DirectEventChange("gone", "deleted", _utc("12-31T23:59:59"), None),
+    )
+    plan = partial(
+        plan_synthetic_event_refresh_periods, _EVENTS, _VERSIONS,
+        changes=changes, confirmed_event_times=(), changed_product_keys=(), key_verified=True,
+    )
+    baseline = plan()
+    explicit = plan(window_dependency="previous_month")
+
+    def bounds(periods):
+        return tuple((p.start.isoformat(), p.end_exclusive.isoformat()) for p in periods)
+
+    assert explicit.status == baseline.status == "ready_offline"
+    assert bounds(explicit.day_aggregate) == bounds(baseline.day_aggregate) == (
+        ("2026-11-30", "2026-12-01"), ("2026-12-01", "2026-12-02"), ("2026-12-31", "2027-01-01"),
+    )
+    assert bounds(explicit.month_aggregate) == bounds(baseline.month_aggregate) == (
+        ("2026-11-01", "2026-12-01"), ("2026-12-01", "2027-01-01"),
+    )
+    assert explicit.month_window is not None
+    assert bounds(explicit.month_window) == (*bounds(baseline.month_aggregate), ("2027-01-01", "2027-02-01"))
+    assert explicit.window_hold_reason is None and explicit.execution_ready is False
+    assert (baseline.month_window, baseline.window_hold_reason) == (None, "window_dependency_unconfirmed")
+    unknown = plan(window_dependency=None)
+    assert unknown == baseline
+    print(f"base days={bounds(baseline.day_aggregate)}; base months={bounds(baseline.month_aggregate)}")
+    print(f"previous_month={bounds(explicit.month_window)}; unconfirmed={baseline.month_window}, {baseline.window_hold_reason}")
+
+
+def test_previous_month_window_does_not_bypass_missing_timestamp():
+    # An explicit dependency does not authorize partial periods when event evidence fails.
+    result = plan_synthetic_event_refresh_periods(
+        _EVENTS, _VERSIONS, changes=(_CHANGES[0], DirectEventChange("gone", "deleted", None, None)),
+        confirmed_event_times=(), changed_product_keys=(), key_verified=True, window_dependency="previous_month",
+    )
+    assert (result.status, result.reasons, result.day_aggregate, result.month_aggregate, result.month_window) == (
+        "unknown", ("missing_event_timestamp",), (), (), None,
+    )
