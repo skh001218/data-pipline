@@ -1,5 +1,5 @@
 """Connect locked synthetic repurchase refresh to a single read-only comparison."""
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import date
 from functools import cached_property
@@ -35,6 +35,10 @@ class SyntheticMonthlyRepurchaseReconciliation:
     candidates: _MonthlyRows
 
 
+# Explicit local memory receivers receive only UTC months and field names.
+_MismatchSink = Callable[[_Mismatches], None]
+
+
 class _RefreshedRows(Mapping[str, AggregateRatio]):
     """Index refreshed rows only once the comparator accepts definition and scope."""
 
@@ -65,12 +69,22 @@ def refresh_and_reconcile_synthetic_monthly_repurchase(
     full_definition: SyntheticRepurchaseDefinition | None,
     full_scope: UTCObservationRange | None, full_complete_through: date | None,
     complete_through: date | None = None, full_history_confirmed: bool = False,
+    on_mismatch: _MismatchSink | None = None,
 ) -> tuple[
     Literal['ran_offline', 'skipped_overlap'],
     LocalRepurchaseRefreshReceipt | None,
     SyntheticMonthlyRepurchaseReconciliation | None,
 ]:
-    """Preserve the refresh receipt and report only on affected UTC months after unlocking."""
+    """Preserve the refresh receipt and report on affected UTC months after unlocking.
+
+    on_mismatch is an explicitly supplied local memory sink (e.g. list.append).
+    After final return assembly, deliver one immutable tuple of actual numeric
+    differences using the existing UTC month and field order; missing rows alone
+    never notify. The default is silent. Comparison and notification stay outside
+    the existing refresh lock without extending or reacquiring it. Only receiver
+    Exception failures are isolated, with no retry, persistence or external send;
+    BaseException and existing calculation/validation/assembly errors propagate.
+    """
     status, receipt = refresh_synthetic_monthly_repurchase_once(
         config, name, prior_rows, changed_before, changed_after, updated_histories,
         scratch=scratch, mart_id=mart_id, complete_through=complete_through,
@@ -90,8 +104,17 @@ def refresh_and_reconcile_synthetic_monthly_repurchase(
         verified_complete_through=complete_through, full_complete_through=full_complete_through,
     )
     # A removed cohort is absent from the mapping, not a fabricated zero row.
-    return status, receipt, SyntheticMonthlyRepurchaseReconciliation(
-        _mismatch_fields(reports),
+    mismatches = _mismatch_fields(reports)
+    result = status, receipt, SyntheticMonthlyRepurchaseReconciliation(
+        mismatches,
         _replacement_rows(reports, compared_full.snapshot, verified_full, full_definition,
                           full_scope, full_complete_through),
     )
+    # Reuse the single summary after candidates and the final return are assembled.
+    # Keep the try boundary around only the explicit local memory receiver call.
+    if on_mismatch is not None and mismatches:
+        try:
+            on_mismatch(mismatches)
+        except Exception:
+            pass
+    return result
