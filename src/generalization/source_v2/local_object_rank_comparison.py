@@ -1,5 +1,6 @@
 """동일 UTC 범위의 전체 합성 원시 replay로 순위 진단만 반환한다."""
 from collections.abc import Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import timedelta
 import sqlite3
@@ -110,9 +111,30 @@ def _differences(actual, expected):
     return tuple(fields)
 
 
+# 호출 국소 수집기는 공개 반환을 확장하지 않으며 중첩 대조에 상속하지 않는다.
+_rank_capture = ContextVar('synthetic_rank_capture', default=None)
+
+
 def compare_synthetic_object_rank(
     incremental_config, full_config, name, incremental_rows, full_raw, *,
     incremental_metadata, full_metadata,
+) -> LocalObjectRankComparison:
+    """기존 진단 계약을 유지하며 당회 성공 replay만 내부 수집기에 전달한다."""
+    capture = _rank_capture.get()
+    token = _rank_capture.set(None)
+    try:
+        return _compare_synthetic_object_rank(
+            incremental_config, full_config, name, incremental_rows, full_raw,
+            incremental_metadata=incremental_metadata, full_metadata=full_metadata,
+            _capture=capture,
+        )
+    finally:
+        _rank_capture.reset(token)
+
+
+def _compare_synthetic_object_rank(
+    incremental_config, full_config, name, incremental_rows, full_raw, *,
+    incremental_metadata, full_metadata, _capture=None,
 ) -> LocalObjectRankComparison:
     """확인된 동일 snapshot의 기존 순위와 독립 전체 원시 replay를 대조한다.
 
@@ -173,11 +195,16 @@ def compare_synthetic_object_rank(
             partitioned[period].append(row)
             seen.add(row[0])
         differences = []
+        full_rows = [] if _capture is not None else None
         for period in periods:
             expected = _execute_rank(model, partitioned[period])
+            if full_rows is not None:
+                full_rows.append((period, expected))
             fields = _differences(selected[period], expected)
             if fields:
                 differences.append(RankPeriodDifference(period, fields))
+        if _capture is not None:
+            _capture.append(tuple(full_rows))
         return LocalObjectRankComparison(
             'mismatch_offline' if differences else 'matched_offline', tuple(differences))
     except (ValueError, TypeError, KeyError, OverflowError, sqlite3.Error):
