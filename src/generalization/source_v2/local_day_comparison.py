@@ -7,6 +7,7 @@ from .cumulative_sum import SyntheticCumulativeSum, summarize_synthetic_cumulati
 from .daily_aggregate_candidate import DailyAggregateCandidate
 from .event_refresh_periods import SyntheticEventRefreshPeriods
 from .event_time_join_local import _MAX_FIXTURE_ROWS
+from .month_window_boundary import UTCObservationRange
 from .moving_average import (
     SyntheticSevenDayAverage,
     _WINDOW_DAYS,
@@ -18,15 +19,18 @@ from .period_to_date import SyntheticMonthToDate, summarize_synthetic_month_to_d
 def compare_synthetic_refresh_days(
     plan: SyntheticEventRefreshPeriods, daily: DailyAggregateCandidate, *,
     window_dependency: Literal["trailing_7_days"] | None = None,
+    period: UTCObservationRange | None = None,
 ) -> tuple[SyntheticSevenDayAverage, ...] | None:
     """Return target-day evidence, or None if no comparison was confirmed."""
     if plan.status != "ready_offline" or window_dependency != "trailing_7_days":
         return None
 
     # A changed day belongs to trailing windows ending on that day or the next six.
-    # Deduplicate the overlapping target dates without changing the base plan.
-    targets = sorted({period.start + timedelta(days=offset)
-                      for period in plan.day_aggregate for offset in range(_WINDOW_DAYS)})
+    # Deduplicate overlapping dates and limit optional scopes before calculating any windows.
+    bounds = None if period is None else (period.start.toordinal(), period.end.toordinal())
+    targets = sorted({change.start + timedelta(days=offset)
+                      for change in plan.day_aggregate for offset in range(_WINDOW_DAYS)
+                      if bounds is None or bounds[0] <= change.start.toordinal() + offset < bounds[1]})
     return tuple(summarize_synthetic_seven_day_average(daily, as_of_utc=day) for day in targets)
 
 

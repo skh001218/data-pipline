@@ -34,17 +34,8 @@ def compare_synthetic_seven_day_average(
     The half-open observation scopes must match and cover the trailing context.
     Dates inside an attested range can still lack a daily observation.
     """
-    if type(period) is not UTCObservationRange:
-        raise ValueError('moving_average_period_unconfirmed')
-    if type(incremental_scope) is not UTCObservationRange or type(full_scope) is not UTCObservationRange:
-        raise ValueError('moving_average_observation_unconfirmed')
-    if incremental_scope != full_scope:
-        raise ValueError('moving_average_observation_mismatch')
-    start, end = period.start.toordinal(), period.end.toordinal()
-    if start - (_WINDOW_DAYS - 1) < full_scope.start.toordinal() or period.end > full_scope.end:
-        raise ValueError('moving_average_window_outside_observation')
-    if end - start > _MAX_FIXTURE_ROWS:
-        raise ValueError('synthetic_fixture_limit')
+    start, end = _require_comparable_period(period, incremental_scope, full_scope)
+    assert full_scope is not None  # The shared evidence gate checks its exact type.
 
     # Validate and rebuild daily buckets from the raw snapshot, never from incremental output.
     daily = prepare_daily_aggregate(config, name, updated_events)
@@ -73,3 +64,22 @@ def compare_synthetic_seven_day_average(
         reports.append(SyntheticSevenDayComparison(day, 'mismatch_offline' if differences else 'matched_offline',
                                                   differences))
     return tuple(reports)
+
+
+def _require_comparable_period(
+    period: UTCObservationRange | None, incremental_scope: UTCObservationRange | None,
+    full_scope: UTCObservationRange | None,
+) -> tuple[int, int]:
+    """Validate shared observation evidence before either calculation reads inputs."""
+    if type(period) is not UTCObservationRange:
+        raise ValueError('moving_average_period_unconfirmed')
+    if type(incremental_scope) is not UTCObservationRange or type(full_scope) is not UTCObservationRange:
+        raise ValueError('moving_average_observation_unconfirmed')
+    if incremental_scope != full_scope:
+        raise ValueError('moving_average_observation_mismatch')
+    start, end = period.start.toordinal(), period.end.toordinal()
+    if start - (_WINDOW_DAYS - 1) < full_scope.start.toordinal() or period.end > full_scope.end:
+        raise ValueError('moving_average_window_outside_observation')
+    if end - start > _MAX_FIXTURE_ROWS:
+        raise ValueError('synthetic_fixture_limit')
+    return start, end
