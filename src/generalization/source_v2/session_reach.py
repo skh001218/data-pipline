@@ -49,15 +49,21 @@ def calculate_synthetic_session_reach(
     )
 
 
-def summarize_synthetic_session_reach(
-    events: Iterable[tuple[str, str]], *, steps: tuple[str, ...],
-) -> dict[str, SyntheticSessionStepReach]:
-    """Return each observed session's flags for the requested action names."""
+def _validate_reach_steps(steps: tuple[str, ...]) -> frozenset[str]:
+    """Share the requested-step contract between Python and SQL generation."""
     if not steps or any(type(step) is not str or not step for step in steps):
         raise ValueError('synthetic_reach_steps_required')
     required = frozenset(steps)
     if len(required) != len(steps):
         raise ValueError('duplicate_synthetic_reach_step')
+    return required
+
+
+def summarize_synthetic_session_reach(
+    events: Iterable[tuple[str, str]], *, steps: tuple[str, ...],
+) -> dict[str, SyntheticSessionStepReach]:
+    """Return each observed session's flags for the requested action names."""
+    required = _validate_reach_steps(steps)
 
     def checked_events():
         # Keep #193's strict input contract on the opt-in path only.
