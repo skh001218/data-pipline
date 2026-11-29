@@ -13,7 +13,10 @@ def _generate_model():
     return generate_actor_sequence(_load(_example()), 'view_to_paid_funnel')
 
 
-def _run_reach_check(model, counts):
+def test_generated_reach_check_rejects_increasing_counts():
+    model = _generate_model()
+    # Inject invalid counts here only: coherent per-actor rows cannot produce them.
+    counts = [(4, 4, 4), (4, 3, 4), (4, 5, 5)]
     with duckdb.connect(':memory:', config={
         'threads': '1', 'enable_external_access': 'false',
         'autoinstall_known_extensions': 'false', 'autoload_known_extensions': 'false',
@@ -22,7 +25,7 @@ def _run_reach_check(model, counts):
         db.execute('create table synthetic_actor_stage_reach ('
                    'view_reach bigint not null, cart_reach bigint not null, order_paid_reach bigint not null)')
         db.executemany('insert into synthetic_actor_stage_reach values (?, ?, ?)', counts)
-        return sorted(db.execute(model.reach_check_sql).fetchall())
+        assert sorted(db.execute(model.reach_check_sql).fetchall()) == [(4, 3, 4), (4, 5, 5)]
 
 
 def _run_generated_funnel(model, events):
@@ -35,8 +38,17 @@ def _run_generated_funnel(model, events):
         db.execute('create table synthetic_common_events '
                    '(actor_id varchar, event_id varchar, action varchar, event_ts_utc timestamptz)')
         db.executemany('insert into synthetic_common_events values (?, ?, ?, ?)', events)
-        # Do not wrap, translate, or sort the SQL; sort fetched rows for comparison only.
-        return sorted(db.execute(model.sql).fetchall(), key=lambda row: row[0])
+        # Materialize the unmodified generated SELECT; no counts cross into DuckDB from Python.
+        db.sql(model.sql).create('synthetic_actor_sequence_result')
+        db.execute("""create temp table synthetic_actor_stage_reach as
+            select count(start_event_id) as view_reach,
+                   count(cart_event_id) as cart_reach,
+                   count(*) filter (where sequence_status = 'reached') as order_paid_reach
+            from synthetic_actor_sequence_result""")
+        violations = db.execute(model.reach_check_sql).fetchall()
+        counts = db.execute('select * from synthetic_actor_stage_reach').fetchall()
+        rows = db.execute('select * from synthetic_actor_sequence_result order by actor_id').fetchall()
+        return rows, counts, violations
 
 
 def test_actor_sequence_sql_matches_hand_counted_reach():
@@ -65,20 +77,11 @@ def test_actor_sequence_sql_matches_hand_counted_reach():
         ('tie_in_order', '01', '02', '03', 'reached'),
         ('tie_out_of_order', '01', '03', None, 'not_reached'),
     ]
-    actual = _run_generated_funnel(model, events)
-
-    counts = (sum(row[1] is not None for row in actual),
-              sum(row[2] is not None for row in actual),
-              sum(row[4] == 'reached' for row in actual))
-    print(f'view/cart/order_paid expected={(4, 3, 2)} actual={counts}')
+    actual, counts, violations = _run_generated_funnel(model, events)
+    print(f'event-only pipeline: counts={counts}, violations={violations}')
     assert actual == expected
-    assert counts == (4, 3, 2)
-
-    # The shared invariant allows equality and rejects an increase at either step.
-    cases = [counts, (4, 4, 4), (4, 3, 4), (4, 5, 5)]
-    violations = _run_reach_check(model, cases)
-    print(f'generated reach check: inputs={cases}, violations={violations}')
-    assert violations == [(4, 3, 4), (4, 5, 5)]
+    assert counts == [(4, 3, 2)]
+    assert violations == []
 
 
 def test_actor_sequence_sql_observes_168_hour_boundary():
@@ -99,8 +102,11 @@ def test_actor_sequence_sql_observes_168_hour_boundary():
         events.extend([(actor, '01', 'view', start), (actor, '02', 'cart', cart),
                        (actor, '03', 'order_paid', paid)])
 
-    actual = _run_generated_funnel(model, events)
+    actual, counts, violations = _run_generated_funnel(model, events)
     # Record the current HOLD at equality without giving it a business interpretation.
     expected = sorted((actor, '01', '02', '03', status) for actor, _, status in cases)
-    print(f'{duckdb.__version__}: boundary={boundary.isoformat()} actual={actual}')
+    print(f'{duckdb.__version__}: boundary={boundary.isoformat()} actual={actual} counts={counts}')
     assert actual == expected
+    # Only the actor immediately before the boundary contributes to paid reach.
+    assert counts == [(3, 3, 1)]
+    assert violations == []
