@@ -3,6 +3,7 @@ from calendar import monthrange
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import date
+from typing import Literal
 
 
 def utc_month_start(utc_day: date) -> date:
@@ -35,3 +36,10 @@ class UTCObservationRange:
         start = month.toordinal()
         end = start + monthrange(month.year, month.month)[1]
         return not (self.start.toordinal() <= start and end <= self.end.toordinal())
+
+
+def period_coverage(start: int, end: int, low: int, high: int) -> Literal['outside', 'partial', 'complete']:
+    """Classify half-open bounds by ordinal; this does not attest interior days."""
+    if end <= low or high <= start:
+        return 'outside'
+    return 'complete' if low <= start and end <= high else 'partial'

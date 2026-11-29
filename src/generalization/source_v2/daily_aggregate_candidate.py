@@ -7,6 +7,7 @@ from typing import Literal
 
 from .daily_aggregate import _generate_daily_fixture_for_monthly_rollup, generate_daily_aggregate
 from .mart_candidate_gate import FailedMartCandidate, gate_candidate_grain
+from .object_rank import MartDefinitionIdentity
 
 
 _Event = tuple[str, str, int]
@@ -18,6 +19,7 @@ class DailyAggregateCandidate:
     status: Literal["ready_offline", "failed_candidate"]
     reason: str | None = None
     rows: tuple[_DailyRow, ...] = ()
+    definition_identity: MartDefinitionIdentity | None = None
     publication_allowed: Literal[False] = field(init=False, default=False)
 
 
@@ -77,7 +79,8 @@ def prepare_daily_aggregate(
         # This continuation is only the oracle check, never a publish adapter.
         if rows != expected:
             return DailyAggregateCandidate("failed_candidate", "independent_aggregate_mismatch")
-        return DailyAggregateCandidate("ready_offline", rows=rows)
+        return DailyAggregateCandidate("ready_offline", rows=rows,
+                                       definition_identity=model.definition_identity)
 
     verdict = gate_candidate_grain(tuple((day,) for day, _, _ in rows), on_unique=compare)
     if isinstance(verdict, FailedMartCandidate):
