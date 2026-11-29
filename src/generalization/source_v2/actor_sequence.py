@@ -14,6 +14,7 @@ class SyntheticSequenceModel:
     exact_window_boundary: str = 'unconfirmed'
     reach_check_sql: str = field(kw_only=True)
     stage_reach_sql: str = field(kw_only=True)
+    actor_grain_check_sql: str = field(kw_only=True)
 
 
 def generate_actor_sequence(config, name: str) -> SyntheticSequenceModel:
@@ -35,7 +36,16 @@ def generate_actor_sequence(config, name: str) -> SyntheticSequenceModel:
     if config['tables'].get('orders', {}).get('events_from', {}).get('order_paid') != 'paid_at':
         raise ValueError('order_paid_declaration_unconfirmed')
     return SyntheticSequenceModel(name, _SQL, reach_check_sql=_REACH_CHECK_SQL,
-                                  stage_reach_sql=_STAGE_REACH_SQL)
+                                  stage_reach_sql=_STAGE_REACH_SQL,
+                                  actor_grain_check_sql=_ACTOR_GRAIN_CHECK_SQL)
+
+
+# Return only actor IDs that violate the synthetic result's one-row-per-actor grain.
+_ACTOR_GRAIN_CHECK_SQL = """select actor_id, count(*) as actor_row_count
+from synthetic_actor_sequence_result
+group by actor_id
+having count(*) > 1
+"""
 
 
 # Aggregate the fixture's one-row-per-actor sequence output into one cohort row.

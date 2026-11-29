@@ -48,6 +48,8 @@ def test_v19_example_has_declarative_aggregate_and_synthetic_sequence_preview(tm
         'execution_ready': False, 'join_path': None, 'generated_sql': model.sql,
         'stage_reach_sql': model.stage_reach_sql,
         'reach_check_name': 'ordered_stage_reach_nonincreasing', 'reach_check_sql': model.reach_check_sql,
+        'actor_grain_check_name': 'ordered_actor_grain_unique',
+        'actor_grain_check_sql': model.actor_grain_check_sql,
         'clock_scope': 'synthetic_utc_elapsed_from_first_view', 'exact_window_boundary': 'unconfirmed',
     }
     assert "then 'boundary_unconfirmed'" in sequence['generated_sql']
@@ -63,7 +65,7 @@ def test_preview_requires_validation_bound_to_the_full_config():
     assert unchanged is not config
     model = generate_actor_sequence(config, 'view_to_paid_funnel')
     expected = {'generated_sql': model.sql, 'stage_reach_sql': model.stage_reach_sql,
-                'reach_check_sql': model.reach_check_sql}
+                'reach_check_sql': model.reach_check_sql, 'actor_grain_check_sql': model.actor_grain_check_sql}
     sequence = preview_marts(unchanged, validation)['marts'][1]
     assert {key: sequence[key] for key in expected} == expected
 

@@ -28,7 +28,7 @@ def test_generated_reach_check_rejects_increasing_counts():
         assert sorted(db.execute(model.reach_check_sql).fetchall()) == [(4, 3, 4), (4, 5, 5)]
 
 
-def _run_generated_funnel(model, events):
+def _run_generated_funnel(model, events, *, duplicate_actor=None):
     # Share only the isolated SQL execution setup, not the test expectations.
     assert model.execution_ready is False
     with duckdb.connect(':memory:', config={
@@ -45,7 +45,14 @@ def _run_generated_funnel(model, events):
         violations = db.execute(model.reach_check_sql).fetchall()
         counts = db.table('synthetic_actor_stage_reach').fetchall()
         rows = db.table('synthetic_actor_sequence_result').order('actor_id').fetchall()
-        return rows, counts, violations
+        duplicates = db.execute(model.actor_grain_check_sql).fetchall()
+        repeated = None
+        if duplicate_actor is not None:
+            # Duplicate a materialized output row, not an input event the funnel would deduplicate.
+            db.execute('insert into synthetic_actor_sequence_result '
+                       'select * from synthetic_actor_sequence_result where actor_id = ?', [duplicate_actor])
+            repeated = db.execute(model.actor_grain_check_sql).fetchall()
+        return rows, counts, violations, duplicates, repeated
 
 
 def test_actor_sequence_sql_matches_hand_counted_reach():
@@ -74,8 +81,13 @@ def test_actor_sequence_sql_matches_hand_counted_reach():
         ('tie_in_order', '01', '02', '03', 'reached'),
         ('tie_out_of_order', '01', '03', None, 'not_reached'),
     ]
-    actual, counts, violations = _run_generated_funnel(model, events)
-    print(f'event-only pipeline: counts={counts}, violations={violations}')
+    actual, counts, violations, duplicates, repeated = _run_generated_funnel(
+        model, events, duplicate_actor='complete',
+    )
+    print(f'event-only pipeline: counts={counts}, violations={violations}; '
+          f'actor grain normal={duplicates}, after duplicate={repeated}')
+    assert duplicates == []
+    assert repeated == [('complete', 2)]
     assert actual == expected
     assert counts == [(4, 3, 2)]
     assert violations == []
@@ -99,7 +111,8 @@ def test_actor_sequence_sql_observes_168_hour_boundary():
         events.extend([(actor, '01', 'view', start), (actor, '02', 'cart', cart),
                        (actor, '03', 'order_paid', paid)])
 
-    actual, counts, violations = _run_generated_funnel(model, events)
+    actual, counts, violations, duplicates, _ = _run_generated_funnel(model, events)
+    assert duplicates == []
     # Record the current HOLD at equality without giving it a business interpretation.
     expected = sorted((actor, '01', '02', '03', status) for actor, _, status in cases)
     print(f'{duckdb.__version__}: boundary={boundary.isoformat()} actual={actual} counts={counts}')

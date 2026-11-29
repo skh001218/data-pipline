@@ -49,6 +49,8 @@ def preview_marts(config, validation):
                          stage_reach_sql=model.stage_reach_sql,
                          reach_check_name='ordered_stage_reach_nonincreasing',
                          reach_check_sql=model.reach_check_sql,
+                         actor_grain_check_name='ordered_actor_grain_unique',
+                         actor_grain_check_sql=model.actor_grain_check_sql,
                          clock_scope=model.clock_scope, exact_window_boundary=model.exact_window_boundary)
             continue
         if mart['op'] != 'aggregate':
