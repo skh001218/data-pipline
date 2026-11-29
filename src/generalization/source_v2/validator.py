@@ -76,6 +76,20 @@ def _check(value, schema, path):
     return errors
 
 
+# §18.6.1: check a flat list of predicates, without assigning AND/OR precedence
+# or binding column names. Limit operands to bare names and example-style integers.
+_FILTER_PREDICATE = (
+    r'(?!(?:and|or|in|is|null)\b)[A-Za-z_][A-Za-z_0-9]*'
+    r'(?:[ \t]*(?:<=|>=|<>|=|<|>)[ \t]*[0-9]+'
+    r'|[ \t]+in[ \t]*\([ \t]*[0-9]+(?:[ \t]*,[ \t]*[0-9]+)*[ \t]*\)'
+    r'|[ \t]+is[ \t]+null)'
+)
+_MART_FILTER = re.compile(
+    rf'[ \t]*{_FILTER_PREDICATE}(?:[ \t]+(?:and|or)[ \t]+{_FILTER_PREDICATE})*[ \t]*',
+    re.ASCII | re.IGNORECASE,
+)
+
+
 def _mart_period_error(value: str) -> str | None:
     # Validate the wire format and calendar order only, without choosing query boundaries.
     match = re.fullmatch(r'([0-9]{4}-[0-9]{2}-[0-9]{2})\.\.([0-9]{4}-[0-9]{2}-[0-9]{2})', value)
@@ -108,6 +122,8 @@ def validate(config):
     for i, mart in enumerate(config.get('marts', [])):
         if 'period' in mart and (reason := _mart_period_error(mart['period'])) is not None:
             errors.append({'path': f'marts[{i}].period', 'reason': reason})
+        if 'filter' in mart and _MART_FILTER.fullmatch(mart['filter']) is None:
+            errors.append({'path': f'marts[{i}].filter', 'reason': 'invalid_mart_filter_syntax'})
         for j, dimension in enumerate(mart.get('by', [])):
             if dimension in kept:
                 errors.append({'path': f'marts[{i}].by[{j}]',

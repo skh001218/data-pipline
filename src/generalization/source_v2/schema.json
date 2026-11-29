@@ -317,6 +317,9 @@
           "period": {
             "type": "string"
           },
+          "filter": {
+            "type": "string"
+          },
           "by": {
             "type": "array",
             "items": {

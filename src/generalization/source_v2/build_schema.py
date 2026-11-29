@@ -56,6 +56,7 @@ mart = obj({
     'grains': {'type': 'array', 'items': {'enum': ['day', 'week', 'month']}},
     # Section 18.6 declares a date-span string; validate its calendar dates separately.
     'period': {'type': 'string'},
+    'filter': {'type': 'string'},
     'by': names(), 'as_of': {'enum': ['event_time', 'current']},
     'steps': names(),
     'within': {},
