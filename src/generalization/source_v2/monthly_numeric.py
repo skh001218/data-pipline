@@ -4,7 +4,7 @@ from datetime import date
 from fractions import Fraction
 
 from .grain_decision import decide_grain
-from .month_window_boundary import utc_month_start
+from .month_window_boundary import UTCObservationRange, utc_month_start
 
 
 @dataclass(frozen=True)
@@ -33,3 +33,19 @@ def summarize_synthetic_monthly_numeric(
         values_by_month.setdefault(month, []).append(value)
     return tuple(MonthlyNumeric(month, Fraction(sum(values), len(values)), min(values), max(values))
                  for month, values in sorted(values_by_month.items()))
+
+
+@dataclass(frozen=True)
+class MonthlyNumericCoverage(MonthlyNumeric):
+    partial_period: bool
+
+
+def summarize_synthetic_monthly_numeric_with_coverage(
+    rows: tuple[tuple[date, int], ...], *, observed_from: date, observed_until: date,
+) -> tuple[MonthlyNumericCoverage, ...]:
+    """Check the source days, then annotate the unchanged raw numeric calculation."""
+    observation = UTCObservationRange(observed_from, observed_until)
+    observation.require_days((day for day, _ in rows), reason='raw_row_outside_observation')
+    return tuple(MonthlyNumericCoverage(row.month, row.average, row.minimum, row.maximum,
+                                        observation.is_partial(row.month))
+                 for row in summarize_synthetic_monthly_numeric(rows))
