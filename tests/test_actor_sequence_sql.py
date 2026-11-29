@@ -2,35 +2,31 @@
 from datetime import datetime, timedelta, timezone
 
 import duckdb
-from jinja2 import Environment, StrictUndefined
 
 from generalization.cli import _load
 from generalization.source_v2.actor_sequence import generate_actor_sequence
-from test_elp_source_validate import ROOT, _example
+from test_elp_source_validate import _example
 
 
-def _run_reach_check(cases):
-    # Reuse the dbt predicate verbatim; only bind ref() to an in-memory fixture.
-    path = ROOT / 'dbt/stage2/tests/mart_funnel_ordered_monotonic.sql'
-    query = Environment(undefined=StrictUndefined).from_string(path.read_text(encoding='utf-8')).render(
-        config=lambda **_: '', ref={'mart_funnel_ordered': 'synthetic_stage_reach'}.__getitem__,
-    )
+def _generate_model():
+    # Both generated queries come from the same validated actor-funnel declaration.
+    return generate_actor_sequence(_load(_example()), 'view_to_paid_funnel')
+
+
+def _run_reach_check(model, counts):
     with duckdb.connect(':memory:', config={
         'threads': '1', 'enable_external_access': 'false',
         'autoinstall_known_extensions': 'false', 'autoload_known_extensions': 'false',
     }) as db:
-        # Session-mart columns are fixture adapters only, not the actor funnel's grain.
-        db.execute('create table synthetic_stage_reach ('
-                   'session_start_date date, category_key varchar, session_scope varchar, '
-                   'view_reach bigint, cart_reach bigint, purchase_reach bigint)')
-        db.executemany("insert into synthetic_stage_reach values (date '2026-01-01', ?, 'synthetic', ?, ?, ?)",
-                       [(label, *counts) for label, counts in cases])
-        return [(label, view, cart, paid) for _, label, _, view, cart, paid in db.execute(query).fetchall()]
+        # Supply actor reach totals, not session or category rows from the legacy mart.
+        db.execute('create table synthetic_actor_stage_reach ('
+                   'view_reach bigint not null, cart_reach bigint not null, order_paid_reach bigint not null)')
+        db.executemany('insert into synthetic_actor_stage_reach values (?, ?, ?)', counts)
+        return sorted(db.execute(model.reach_check_sql).fetchall())
 
 
-def _run_generated_funnel(events):
+def _run_generated_funnel(model, events):
     # Share only the isolated SQL execution setup, not the test expectations.
-    model = generate_actor_sequence(_load(_example()), 'view_to_paid_funnel')
     assert model.execution_ready is False
     with duckdb.connect(':memory:', config={
         'threads': '1', 'enable_external_access': 'false',
@@ -44,6 +40,7 @@ def _run_generated_funnel(events):
 
 
 def test_actor_sequence_sql_matches_hand_counted_reach():
+    model = _generate_model()
     start = datetime(2026, 1, 1, tzinfo=timezone.utc)
     later = start + timedelta(minutes=1)
     last = later + timedelta(minutes=1)
@@ -68,7 +65,7 @@ def test_actor_sequence_sql_matches_hand_counted_reach():
         ('tie_in_order', '01', '02', '03', 'reached'),
         ('tie_out_of_order', '01', '03', None, 'not_reached'),
     ]
-    actual = _run_generated_funnel(events)
+    actual = _run_generated_funnel(model, events)
 
     counts = (sum(row[1] is not None for row in actual),
               sum(row[2] is not None for row in actual),
@@ -77,15 +74,15 @@ def test_actor_sequence_sql_matches_hand_counted_reach():
     assert actual == expected
     assert counts == (4, 3, 2)
 
-    # Check the observed counts, an equality case, and a deliberately inflated paid count together.
-    cases = [('observed', counts), ('equal', (4, 4, 4)), ('inflated_paid', (4, 3, 4))]
-    violations = _run_reach_check(cases)
-    print(f'dbt monotonic check: inputs={cases}, violations={violations}')
-    assert violations == [('inflated_paid', 4, 3, 4)]
-
+    # The shared invariant allows equality and rejects an increase at either step.
+    cases = [counts, (4, 4, 4), (4, 3, 4), (4, 5, 5)]
+    violations = _run_reach_check(model, cases)
+    print(f'generated reach check: inputs={cases}, violations={violations}')
+    assert violations == [(4, 3, 4), (4, 5, 5)]
 
 
 def test_actor_sequence_sql_observes_168_hour_boundary():
+    model = _generate_model()
     # TIMESTAMPTZ has microsecond precision in DuckDB; all inputs are UTC instants.
     start = datetime(2026, 1, 1, tzinfo=timezone.utc)
     cart = start + timedelta(minutes=1)
@@ -102,7 +99,7 @@ def test_actor_sequence_sql_observes_168_hour_boundary():
         events.extend([(actor, '01', 'view', start), (actor, '02', 'cart', cart),
                        (actor, '03', 'order_paid', paid)])
 
-    actual = _run_generated_funnel(events)
+    actual = _run_generated_funnel(model, events)
     # Record the current HOLD at equality without giving it a business interpretation.
     expected = sorted((actor, '01', '02', '03', status) for actor, _, status in cases)
     print(f'{duckdb.__version__}: boundary={boundary.isoformat()} actual={actual}')

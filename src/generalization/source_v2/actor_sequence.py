@@ -1,5 +1,5 @@
 """Generate a read-only v19 actor-sequence model for fixed synthetic inputs only."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from .validator import assess_safety
 
@@ -12,6 +12,7 @@ class SyntheticSequenceModel:
     # These are fixture semantics, not a calendar or production period decision.
     clock_scope: str = 'synthetic_utc_elapsed_from_first_view'
     exact_window_boundary: str = 'unconfirmed'
+    reach_check_sql: str = field(kw_only=True)
 
 
 def generate_actor_sequence(config, name: str) -> SyntheticSequenceModel:
@@ -32,7 +33,16 @@ def generate_actor_sequence(config, name: str) -> SyntheticSequenceModel:
         raise ValueError('unsupported_synthetic_sequence')
     if config['tables'].get('orders', {}).get('events_from', {}).get('order_paid') != 'paid_at':
         raise ValueError('order_paid_declaration_unconfirmed')
-    return SyntheticSequenceModel(name, _SQL)
+    return SyntheticSequenceModel(name, _SQL, reach_check_sql=_REACH_CHECK_SQL)
+
+
+# Apply the existing ordered-funnel invariant to same-cohort synthetic actor counts.
+# Inputs are non-null totals, with order_paid_reach counting only status 'reached'.
+# One row per compared cohort is sufficient; only violations are returned.
+_REACH_CHECK_SQL = """select view_reach, cart_reach, order_paid_reach
+from synthetic_actor_stage_reach
+where order_paid_reach > cart_reach or cart_reach > view_reach
+"""
 
 
 # Only the test-supplied relation is referenced. Its IDs are nonempty ASCII, unique
