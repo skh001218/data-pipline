@@ -54,3 +54,30 @@ def test_monthly_distinct_rejects_a_local_excess_even_if_global_total_fits(monke
     with pytest.raises(ValueError, match='^monthly_distinct_exceeds_raw_count$') as coverage_error:
         monthly_distinct.count_synthetic_monthly_distinct_with_coverage(rows, **range_args)
     print(f'plain={plain_error.value}; coverage={coverage_error.value}; no monthly result')
+
+
+def test_monthly_distinct_rejects_duplicate_month_within_raw_count_limits(monkeypatch):
+    jan, feb = date(2026, 1, 1), date(2026, 2, 1)
+    jan30, jan31 = date(2026, 1, 30), date(2026, 1, 31)
+    rows = ((jan30, 'a'), (jan31, 'a'), (jan31, 'b'), (feb, 'a'))
+    bounds = {'observed_from': jan30, 'observed_until': date(2026, 2, 2)}
+    plain = count_synthetic_monthly_distinct(rows)
+    covered = monthly_distinct.count_synthetic_monthly_distinct_with_coverage(rows, **bounds)
+    assert plain == ((jan, 2), (feb, 1))
+    coverage = [(row.month.isoformat(), row.distinct_count, row.partial_period) for row in covered]
+    assert coverage == [('2026-01-01', 2, True), ('2026-02-01', 1, True)]
+    print(f'normal plain={[(m.isoformat(), n) for m, n in plain]}; coverage={coverage}')
+
+    # Insert one duplicate month without changing either existing row or exceeding any bound.
+    mutated = (plain[0], (jan, 1), plain[1])
+    raw_counts = Counter(day.replace(day=1) for day, _ in rows)
+    assert all(0 < count <= raw_counts[month] for month, count in mutated)
+    assert sum(count for _, count in mutated) == len(rows)
+    monkeypatch.setattr(monthly_distinct, '_monthly_counts', lambda _keys: mutated)
+    print(f'duplicate UTC month: {[(m.isoformat(), n) for m, n in mutated]}; '
+          f'raw={[(m.isoformat(), n) for m, n in raw_counts.items()]}')
+    with pytest.raises(ValueError, match='^duplicate_grain_key$') as plain_error:
+        count_synthetic_monthly_distinct(rows)
+    with pytest.raises(ValueError, match='^duplicate_grain_key$') as coverage_error:
+        monthly_distinct.count_synthetic_monthly_distinct_with_coverage(rows, **bounds)
+    print(f'plain={plain_error.value}; coverage={coverage_error.value}; no monthly result')

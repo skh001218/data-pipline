@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from datetime import date
 
 from .grain_decision import decide_grain
+from .mart_candidate_gate import FailedMartCandidate, gate_candidate_grain
 from .month_window_boundary import UTCObservationRange, utc_month_start
 
 
@@ -29,7 +30,14 @@ def count_synthetic_monthly_distinct(
     result = _monthly_counts(keys_by_month)
     if any(count > raw_counts[month] for month, count in result):
         raise ValueError('monthly_distinct_exceeds_raw_count')
-    return result
+
+    # Validate the output grain before either public path can return a result.
+    verdict = gate_candidate_grain(
+        tuple((month.isoformat(),) for month, _ in result), on_unique=lambda _keys: result,
+    )
+    if isinstance(verdict, FailedMartCandidate):
+        raise ValueError(verdict.reason)
+    return verdict
 
 
 def _monthly_counts(keys_by_month: dict[date, set[str]]) -> tuple[tuple[date, int], ...]:
