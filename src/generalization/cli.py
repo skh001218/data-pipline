@@ -47,7 +47,10 @@ def _assess_file(path):
 
 
 def _validate_file(path):
-    return _assess_file(path)[2]
+    report = _assess_file(path)[2]
+    # Preserve the public validation payload; the parsed hash is internal to planning.
+    report.pop('validated_config_sha256', None)
+    return report
 
 
 def _plan_file(path):

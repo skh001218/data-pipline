@@ -1,5 +1,6 @@
 """Preview v19 declarations and supported synthetic SQL without authorizing execution."""
 from .actor_sequence import generate_actor_sequence
+from .validator import canonical_config_sha256
 
 
 def _measure(config, name, path):
@@ -16,10 +17,19 @@ def _measure(config, name, path):
 
 def preview_marts(config, validation):
     """Use already validated declarations and leave all runtime questions open."""
-    result = {**validation, 'execution_ready': False, 'plan_status': 'invalid_config',
+    # Keep the parsed-content binding internal, separate from the CLI's raw-file digest.
+    report = dict(validation) if isinstance(validation, dict) else {}
+    claimed = report.pop('validated_config_sha256', None)
+    result = {**report, 'execution_ready': False, 'plan_status': 'invalid_config',
               'declared_tables': [], 'marts': []}
-    if not validation['configuration_valid']:
+    if report.get('configuration_valid') is False:
         return result
+    # Refuse before traversing declarations or using diagnostics from another config.
+    digest = canonical_config_sha256(config)
+    if report.get('configuration_valid') is not True or digest is None or claimed != digest:
+        return {'configuration_valid': False, 'execution_ready': False, 'plan_status': 'invalid_config',
+                'declared_tables': [], 'marts': [], 'confirmed': [], 'unresolved': [],
+                'errors': [{'path': '$', 'reason': 'validation_config_unbound'}]}
     result['plan_status'] = 'offline_preview'
     result['declared_tables'] = sorted(config['tables'])
     for i, mart in enumerate(config.get('marts', [])):

@@ -1,4 +1,5 @@
 """Exercise the offline mart CLI using the unchanged v19 contract and refusal cases."""
+from copy import deepcopy
 from hashlib import sha256
 import json
 import os
@@ -7,6 +8,8 @@ import sys
 
 from generalization.cli import _load
 from generalization.source_v2.actor_sequence import generate_actor_sequence
+from generalization.source_v2.mart_plan import preview_marts
+from generalization.source_v2.validator import assess_safety
 from test_elp_source_validate import ROOT, _example
 
 
@@ -49,6 +52,36 @@ def test_v19_example_has_declarative_aggregate_and_synthetic_sequence_preview(tm
     assert recurrence['op'] == 'recurrence' and recurrence['status'] == 'operator_not_planned'
     assert recurrence['generated_sql'] is None
     assert 'SHOP_DEMO_RO_DSN' not in json.dumps(report)
+
+
+def test_preview_requires_validation_bound_to_the_full_config():
+    config = _load(_example())
+    validation = assess_safety(config)
+    unchanged = deepcopy(config)
+    assert unchanged is not config
+    expected = generate_actor_sequence(config, 'view_to_paid_funnel').sql
+    assert preview_marts(unchanged, validation)['marts'][1]['generated_sql'] == expected
+
+    # Changing the source or another mart's expression still leaves the sequence renderable.
+    other_source = deepcopy(config)
+    other_source['source_id'] = 'other_demo'
+    changed_definition = deepcopy(config)
+    changed_definition['definitions']['revenue']['expr'] = 'order_items.unit_price'
+    changed_sequence = deepcopy(config)
+    changed_sequence['marts'][1]['within']['days'] = 8
+    for changed in (other_source, changed_definition):
+        assert generate_actor_sequence(changed, 'view_to_paid_funnel').sql == expected
+    assert assess_safety(changed_sequence)['configuration_valid'] is True
+
+    # A legacy diagnostic mapping has no evidence that this exact config was validated.
+    unbound = {key: validation[key] for key in (
+        'configuration_valid', 'execution_ready', 'errors', 'unresolved', 'confirmed')}
+    for supplied, report in ((other_source, validation), (changed_definition, validation),
+                             (changed_sequence, validation), (unchanged, unbound)):
+        rejected = preview_marts(supplied, report)
+        assert rejected['execution_ready'] is False
+        assert rejected['marts'] == []
+        assert rejected['errors'] == [{'path': '$', 'reason': 'validation_config_unbound'}]
 
 
 def test_unsupported_sequence_remains_unplanned_without_sql(tmp_path):

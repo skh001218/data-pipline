@@ -1,4 +1,5 @@
 """오프라인 계약 조각 검증기. validate는 입력 변경과 외부 입출력을 하지 않는다."""
+from hashlib import sha256
 import json
 import math
 import re
@@ -103,6 +104,16 @@ def validate(config):
     return errors
 
 
+def canonical_config_sha256(config):
+    """Identify parsed content using the existing internal evidence encoding."""
+    try:
+        raw = json.dumps(config, ensure_ascii=False, sort_keys=True,
+                         separators=(',', ':'), allow_nan=False).encode()
+    except (TypeError, ValueError, RecursionError):
+        return None
+    return sha256(raw).hexdigest()
+
+
 def assess_safety(config, evidence=None):
     """기존 설정 검사 뒤 내부 계획 증거만으로 집계·조인 안전을 분리 판정한다.
 
@@ -112,7 +123,6 @@ def assess_safety(config, evidence=None):
     """
     from .grain_decision import decide_grain
     from .fanout import decide_fanout
-    import hashlib
 
     errors = validate(config)
     report = {'configuration_valid': not errors, 'execution_ready': False,
@@ -120,17 +130,11 @@ def assess_safety(config, evidence=None):
     if errors:
         return report
     # 설정 파일에서 증거를 받지 않고 현재 설정과 같은 내부 증거만 사용한다.
-    if not isinstance(evidence, dict):
+    digest = canonical_config_sha256(config)
+    report['validated_config_sha256'] = digest
+    if (not isinstance(evidence, dict) or digest is None
+            or evidence.get('config_sha256') != digest):
         evidence = {}
-    if evidence:
-        try:
-            raw = json.dumps(config, ensure_ascii=False, sort_keys=True,
-                             separators=(',', ':'), allow_nan=False).encode()
-            digest = hashlib.sha256(raw).hexdigest()
-        except (TypeError, ValueError, RecursionError):
-            digest = None
-        if digest is None or evidence.get('config_sha256') != digest:
-            evidence = {}
     grain_proofs = evidence.get('grain')
     join_proofs = evidence.get('joins')
     grain_proofs = grain_proofs if isinstance(grain_proofs, dict) else {}
