@@ -1,4 +1,7 @@
 """Preview v19 declarations and supported synthetic SQL without authorizing execution."""
+from dataclasses import asdict
+
+from . import object_rank
 from .actor_sequence import generate_actor_sequence
 from .recurrence import generate_repurchase_preview
 from .validator import canonical_config_sha256
@@ -74,6 +77,27 @@ def preview_marts(config, validation):
                          checks_required=['recurrence_customer_unique',
                                           'recurrence_insufficient_observation_excluded',
                                           'recurrence_monthly_repeat_count_lte_eligible_count'])
+            continue
+        if mart['op'] == 'rank':
+            # Use the already validated digest rather than importing the donor's identity subsystem.
+            identity = object_rank.MartDefinitionIdentity(config['source_id'], mart['name'],
+                                                          config['contract_version'], digest)
+            # Only the existing generator may admit the fixed no-join fixture binding.
+            try:
+                rank = object_rank.generate_object_rank(config, mart['name'])
+            except ValueError:
+                continue
+            if (rank.name != mart['name'] or rank.definition_identity != identity
+                    or rank.dialect != 'sqlite' or rank.execution_ready is not False
+                    or rank.params != (mart.get('top_n'),)):
+                entry['unresolved'] = [{'path': path, 'reason': 'generated_definition_mismatch'}]
+                continue
+            # Publish text and parameters, never execute the fixture query.
+            entry.update(status='rank_preview', generated_sql=rank.sql,
+                         definition_identity=asdict(identity), generated_sql_params=list(rank.params),
+                         generated_sql_dialect=rank.dialect, generated_sql_scope='synthetic_only',
+                         unresolved=[item for item in validation['unresolved']
+                                     if item['path'].startswith(path + '.')])
             continue
         if mart['op'] != 'aggregate':
             continue
