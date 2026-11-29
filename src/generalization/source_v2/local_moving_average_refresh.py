@@ -1,5 +1,5 @@
 """Build a local trailing-average candidate only after a full UTC replay agrees."""
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -9,10 +9,12 @@ from .daily_aggregate_candidate import prepare_daily_aggregate
 from .event_refresh_periods import SyntheticEventRefreshPeriods
 from .local_day_comparison import compare_synthetic_refresh_days
 from .local_moving_average_comparison import (
-    SyntheticSevenDayComparison, _require_comparable_period, compare_synthetic_seven_day_average,
+    SyntheticSevenDayComparison, _capture_full_replay, _require_comparable_period,
+    compare_synthetic_seven_day_average,
 )
 from .month_window_boundary import UTCObservationRange
 from .moving_average import SyntheticSevenDayAverage
+from .object_rank import MartDefinitionIdentity
 from .refresh_overlap import run_synthetic_refresh_once
 
 _Rows = tuple[tuple[date, SyntheticSevenDayAverage], ...]
@@ -135,5 +137,89 @@ def refresh_verified_synthetic_seven_day_average_with_differences_once(
     status = run_synthetic_refresh_once(scratch, mart_id, refresh)
     if status == 'skipped_overlap':
         return SyntheticSevenDayRefreshResult('skipped_overlap')
+    assert result is not None
+    return result
+
+
+@dataclass(frozen=True)
+class SyntheticSevenDayReplacementEvidence:
+    """신뢰하는 로컬 독립 오라클이 검증을 끝낸 정확한 전체 tuple의 근거다.
+
+    정의는 실제 대조의 daily.definition_identity다. 이 경로의 의미는 UTC 기준
+    당일 포함 직전 7일 COUNT/SUM의 7분의 1이며 월 경계에서 초기화하지 않는다.
+    관측 결손은 averages=None으로 유지한다. 정의 식별자 자체는 이 고정된
+    trailing-7 계산의 독립 검증이나 적용 승인을 대신하지 않는다.
+    """
+
+    definition_identity: MartDefinitionIdentity
+    period: UTCObservationRange
+    observation_scope: UTCObservationRange
+    full_rows: _Rows
+
+
+@dataclass(frozen=True)
+class SyntheticSevenDayReplacementResult:
+    """기존 진단과 독립 검증된 전체 교체 제안을 분리하며 저장/적용하지 않는다."""
+
+    diagnostics: SyntheticSevenDayRefreshResult
+    replacement_candidate: _Rows | None = None
+
+
+_FullVerifier = Callable[
+    [MartDefinitionIdentity, UTCObservationRange, UTCObservationRange, _Rows],
+    SyntheticSevenDayReplacementEvidence | None,
+]
+
+
+def refresh_verified_synthetic_seven_day_average_with_replacement_once(
+    config, name: str, plan: SyntheticEventRefreshPeriods,
+    prior: Mapping[date, SyntheticSevenDayAverage], updated_events: tuple[tuple[str, str, int], ...], *,
+    scratch: Path, mart_id: str,
+    period: UTCObservationRange | None, incremental_scope: UTCObservationRange | None,
+    full_scope: UTCObservationRange | None,
+    verify_full: _FullVerifier | None,
+) -> SyntheticSevenDayReplacementResult:
+    """동일 마트 잠금 안에서 한 번 대조한 전체 행만 독립 검증에 전달한다.
+
+    verify_full은 호출자가 신뢰하는 로컬 검증 코드다. 정의/명시 UTC 출력 기간/
+    관측 범위/정확한 full tuple을 독립 원본 오라클로 검사한 후 근거 또는 None을
+    반환해야 한다. 대조 판정을 검증 근거로 사용해서는 안 된다. API는 임의 코드의
+    독립성을 판별할 수 없으므로 신뢰 경계는 이 콜백이며, 복제 tuple은 거부한다.
+    단순 누락이나 일치는 검증을 시작하지 않는다. 실제 필드 차이와 누락이 섞여도
+    전체 tuple 검증이 필요하다. 콜백 예외를 포함한 기존 예외는 그대로 전파한다.
+    """
+    result: SyntheticSevenDayReplacementResult | None = None
+
+    def refresh() -> None:
+        nonlocal result
+        with _capture_full_replay() as captured:
+            diagnostics = _refresh_verified_synthetic_seven_day_average(
+                config, name, plan, prior, updated_events,
+                period=period, incremental_scope=incremental_scope, full_scope=full_scope,
+            )
+        candidate: _Rows | None = None
+        # 실제 필드 불일치가 먼저 확인되어야 독립 오라클을 호출할 수 있다.
+        if (verify_full is not None and len(captured) == 1
+                and any(row.status == 'mismatch_offline' and row.differing_fields
+                        for row in diagnostics.differences)):
+            replay = captured[0]
+            if type(replay.definition_identity) is MartDefinitionIdentity:
+                evidence = verify_full(replay.definition_identity, replay.period,
+                                       replay.observation_scope, replay.rows)
+                if (type(evidence) is SyntheticSevenDayReplacementEvidence
+                        and type(evidence.definition_identity) is MartDefinitionIdentity
+                        and evidence.definition_identity == replay.definition_identity
+                        and type(evidence.period) is UTCObservationRange
+                        and evidence.period == replay.period
+                        and type(evidence.observation_scope) is UTCObservationRange
+                        and evidence.observation_scope == replay.observation_scope
+                        and evidence.full_rows is replay.rows):
+                    candidate = replay.rows
+        # 차이 필터링, 독립 검증, 최종 후보와 반환 객체 조립까지 잠금을 유지한다.
+        result = SyntheticSevenDayReplacementResult(diagnostics, candidate)
+
+    status = run_synthetic_refresh_once(scratch, mart_id, refresh)
+    if status == 'skipped_overlap':
+        return SyntheticSevenDayReplacementResult(SyntheticSevenDayRefreshResult('skipped_overlap'))
     assert result is not None
     return result
