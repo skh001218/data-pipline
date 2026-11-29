@@ -1,6 +1,8 @@
 """Verify additive monthly refresh against a full local rebuild of raw events."""
 from dataclasses import replace
 from datetime import datetime
+import multiprocessing
+import os
 
 import pytest
 
@@ -22,11 +24,11 @@ _MOVE = DirectEventChange("moved", "modified", datetime.fromisoformat(_BEFORE[1]
 _DELETE = DirectEventChange("gone", "deleted", datetime.fromisoformat(_DELETED[1]), None)
 
 
-def _refresh(config, prior, *, changes=(_MOVE, _DELETE), changed_keys=(), key_verified=True):
+def _refresh(config, prior, *, changes=(_MOVE, _DELETE), changed_keys=(), key_verified=True, name=_NAME, **lock_options):
     return local.refresh_synthetic_monthly_additive(
-        config, _NAME, _UPDATED, prior, events=tuple((row[0], "p", 1) for row in _UPDATED),
+        config, name, _UPDATED, prior, events=tuple((row[0], "p", 1) for row in _UPDATED),
         versions=(("p", 1, None),), changes=changes, confirmed_event_times=(),
-        changed_product_keys=changed_keys, key_verified=key_verified,
+        changed_product_keys=changed_keys, key_verified=key_verified, **lock_options,
     )
 
 
@@ -79,3 +81,86 @@ def test_plan_failure_skips_both_monthly_aggregates(monkeypatch, kwargs, reason)
         "failed_offline", (reason,), (), (),
     )
     print(f"plan failure: {reason}; aggregate calls=0; rows={receipt.rows}")
+
+
+
+def _contend_monthly(channel, scratch, prior):
+    # Count calls to the real monthly aggregate in a distinct spawned interpreter.
+    summarize = local.summarize_synthetic_monthly_additive
+    calls = []
+
+    def counted(*args):
+        calls.append(1)
+        return summarize(*args)
+
+    local.summarize_synthetic_monthly_additive = counted
+    with channel:
+        for _ in range(2):
+            assert channel.poll(10) and channel.recv() == "run"
+            calls.clear()
+            result = _refresh(_load(_MONTHLY), prior, scratch=scratch)
+            channel.send((os.getpid(), result.status, result.reasons, len(calls), _values(result.rows)))
+
+
+def test_monthly_overlap_skips_before_aggregate_and_reacquires(tmp_path, monkeypatch):
+    scratch = tmp_path / "private"
+    scratch.mkdir(mode=0o700)
+    config = _load(_MONTHLY)
+    summarize = local.summarize_synthetic_monthly_additive
+    prior = summarize(config, _NAME, (_BEFORE, _JAN, _FEB, _DELETED, _KEEP))
+    ctx = multiprocessing.get_context("spawn")
+    parent, child = ctx.Pipe()
+    contender = ctx.Process(target=_contend_monthly, args=(child, scratch, prior))
+    contender.start()
+    child.close()
+    calls = []
+
+    def run_contender():
+        parent.send("run")
+        assert parent.poll(10)
+        pid, *result = parent.recv()
+        assert pid == contender.pid and pid != os.getpid()
+        print(f"contender pid={pid}: {result}")
+        return result
+
+    def observed(*args):
+        calls.append(1)
+        # Hold the first refresh inside its real aggregate while the contender attempts entry.
+        if len(calls) == 1:
+            assert run_contender() == ["skipped_overlap", ("same_mart_busy",), 0, ()]
+        return summarize(*args)
+
+    monkeypatch.setattr(local, "summarize_synthetic_monthly_additive", observed)
+    try:
+        first = _refresh(config, prior, scratch=scratch)
+        assert first.status == "matched_offline" and len(calls) == 2
+        print(f"owner pid={os.getpid()}: {first.status}; aggregate calls={len(calls)}; rows={_values(first.rows)}")
+        (lock,) = scratch.iterdir()
+        inode = lock.stat().st_ino
+        assert run_contender() == ["matched_offline", (), 2, _values(first.rows)]
+        assert lock.stat().st_ino == inode
+        contender.join(10)
+        assert contender.exitcode == 0
+    finally:
+        parent.close()
+        if contender.is_alive():
+            contender.terminate()
+            contender.join(5)
+
+
+def test_lock_name_uses_existing_declaration_without_treating_it_as_a_path(tmp_path):
+    scratch = tmp_path / "private"
+    scratch.mkdir(mode=0o700)
+    config = _load(_MONTHLY)
+    name = "월별-합계"
+    config["marts"][0]["name"] = name
+    prior = local.summarize_synthetic_monthly_additive(config, name, (_BEFORE, _JAN, _FEB, _DELETED, _KEEP))
+    rejected = _refresh(config, prior, name="undeclared", scratch=scratch)
+    assert (rejected.status, rejected.reasons, rejected.rows) == (
+        "failed_offline", ("aggregate_configuration_refused",), (),
+    )
+    assert not tuple(scratch.iterdir())
+    accepted = _refresh(config, prior, name=name, scratch=scratch)
+    assert accepted.status == "matched_offline"
+    (lock,) = scratch.iterdir()
+    assert name not in lock.name

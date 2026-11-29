@@ -1,18 +1,24 @@
 """Refresh only planned UTC months of a bounded synthetic COUNT/SUM fixture."""
+from base64 import b32encode
 from dataclasses import dataclass, field
 from datetime import date, datetime
+from hashlib import sha256
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Literal
 
+from .daily_aggregate import _generate_daily_fixture_for_monthly_rollup
 from .daily_aggregate_candidate import _Event
 from .event_refresh_periods import DirectEventChange, _utc_day, plan_synthetic_event_refresh_periods
 from .event_time_join_local import Event, Version, _MAX_FIXTURE_ROWS
 from .month_window_boundary import utc_month_start
 from .monthly_additive import SyntheticMonthlyAdditive, summarize_synthetic_monthly_additive
+from .refresh_overlap import run_synthetic_refresh_once
 
 
 @dataclass(frozen=True)
 class LocalMonthlyRefreshReceipt:
-    status: Literal["matched_offline", "mismatch_offline", "failed_offline"]
+    status: Literal["matched_offline", "mismatch_offline", "failed_offline", "skipped_overlap"]
     reasons: tuple[str, ...] = ()
     affected_months: tuple[date, ...] = ()
     rows: tuple[SyntheticMonthlyAdditive, ...] = ()
@@ -20,6 +26,51 @@ class LocalMonthlyRefreshReceipt:
 
 
 def refresh_synthetic_monthly_additive(
+    config, name: str, updated_events: tuple[_Event, ...],
+    prior_rows: tuple[SyntheticMonthlyAdditive, ...], *,
+    events: tuple[Event, ...], versions: tuple[Version, ...],
+    changes: tuple[DirectEventChange, ...], confirmed_event_times: tuple[tuple[str, datetime], ...],
+    changed_product_keys: tuple[str, ...], key_verified: bool, scratch: Path | None = None,
+) -> LocalMonthlyRefreshReceipt:
+    """Refresh once; cooperating monthly callers share a private local scratch."""
+    # Validate the existing COUNT/SUM declaration before deriving any local lock name.
+    try:
+        if type(name) is not str:
+            raise ValueError
+        model = _generate_daily_fixture_for_monthly_rollup(config, name)
+        # Encode the validated name without narrowing its schema or using it as a path.
+        digest = sha256(model.name.encode("utf-8")).digest()
+        mart_id = "monthly_" + b32encode(digest).decode("ascii").rstrip("=").lower()
+    except ValueError:
+        return LocalMonthlyRefreshReceipt("failed_offline", ("aggregate_configuration_refused",))
+
+    receipt = LocalMonthlyRefreshReceipt("skipped_overlap", ("same_mart_busy",))
+    entered = False
+
+    def refresh() -> None:
+        nonlocal receipt, entered
+        entered = True
+        receipt = _refresh_synthetic_monthly_additive(
+            config, name, updated_events, prior_rows, events=events, versions=versions,
+            changes=changes, confirmed_event_times=confirmed_event_times,
+            changed_product_keys=changed_product_keys, key_verified=key_verified,
+        )
+
+    try:
+        if scratch is None:
+            # Standalone calls retain isolation; there is no shared default lock directory.
+            with TemporaryDirectory(prefix="synthetic-monthly-refresh-") as private:
+                run_synthetic_refresh_once(Path(private), mart_id, refresh)
+        else:
+            run_synthetic_refresh_once(scratch, mart_id, refresh)
+    except (OSError, ValueError):
+        if entered:
+            raise
+        return LocalMonthlyRefreshReceipt("failed_offline", ("synthetic_refresh_lock_unavailable",))
+    return receipt
+
+
+def _refresh_synthetic_monthly_additive(
     config, name: str, updated_events: tuple[_Event, ...],
     prior_rows: tuple[SyntheticMonthlyAdditive, ...], *,
     events: tuple[Event, ...], versions: tuple[Version, ...],
