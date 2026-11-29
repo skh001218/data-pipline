@@ -65,7 +65,10 @@ def test_v19_example_has_declarative_aggregate_and_synthetic_sequence_preview(tm
         'execution_ready': False, 'join_path': None, 'generated_sql': executable.sql,
         'dialect': 'sqlite', 'within_days': [30], 'complete_through': None,
         'observation_end_status': 'unconfirmed', 'checks_status': 'not_run',
-        'checks_required': ['recurrence_customer_unique', 'recurrence_insufficient_observation_excluded'],
+        'checks_required': [
+            'recurrence_customer_unique', 'recurrence_insufficient_observation_excluded',
+            'recurrence_monthly_repeat_count_lte_eligible_count',
+        ],
     }
     print(f'canonical exit={code}; status={recurrence["status"]}; within_days={recurrence["within_days"]}; '
           f'complete_through={recurrence["complete_through"]}; '
@@ -189,4 +192,5 @@ def test_mart_plan_renders_configured_repurchase_without_sqlite_connection(tmp_p
     assert entry['checks_status'] == 'not_run'
     assert entry['checks_required'] == [
         'recurrence_customer_unique', 'recurrence_insufficient_observation_excluded',
+        'recurrence_monthly_repeat_count_lte_eligible_count',
     ]

@@ -63,13 +63,16 @@ def preview_marts(config, validation):
             # These are existing summarize_monthly_repurchase row guards, not
             # executed checks: duplicate_recurrence_customer and invalid_recurrence_outcome
             # for observation-insufficient rows claiming denominator eligibility.
-            # Render SQL and period only, without a cutoff or a bind tuple.
+            # The monthly count bound is already enforced by
+            # _monthly_repurchase_ratio via its zero-denominator guard and divide_aggregates.
+            # Render SQL and period without a cutoff or a bind tuple.
             entry.update(status='synthetic_repurchase_preview', generated_sql=model.sql,
                          dialect=model.dialect, within_days=[model.window_days],
                          complete_through=None, observation_end_status='unconfirmed',
                          checks_status='not_run',
                          checks_required=['recurrence_customer_unique',
-                                          'recurrence_insufficient_observation_excluded'])
+                                          'recurrence_insufficient_observation_excluded',
+                                          'recurrence_monthly_repeat_count_lte_eligible_count'])
             continue
         if mart['op'] != 'aggregate':
             continue
