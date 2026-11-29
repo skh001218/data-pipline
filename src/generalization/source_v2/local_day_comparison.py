@@ -1,5 +1,6 @@
-"""Evaluate explicit trailing seven-day comparisons from confirmed UTC changes."""
-from datetime import timedelta
+"""Evaluate explicit day-level windows from confirmed UTC changes."""
+from calendar import monthrange
+from datetime import date, timedelta
 from typing import Literal
 
 from .daily_aggregate_candidate import DailyAggregateCandidate
@@ -9,6 +10,7 @@ from .moving_average import (
     _WINDOW_DAYS,
     summarize_synthetic_seven_day_average,
 )
+from .period_to_date import SyntheticMonthToDate, summarize_synthetic_month_to_date
 
 
 def compare_synthetic_refresh_days(
@@ -24,3 +26,26 @@ def compare_synthetic_refresh_days(
     targets = sorted({period.start + timedelta(days=offset)
                       for period in plan.day_aggregate for offset in range(_WINDOW_DAYS)})
     return tuple(summarize_synthetic_seven_day_average(daily, as_of_utc=day) for day in targets)
+
+
+def refresh_synthetic_month_to_date(
+    plan: SyntheticEventRefreshPeriods, daily: DailyAggregateCandidate, *,
+    window_dependency: Literal["month_to_date"] | None = None,
+) -> tuple[SyntheticMonthToDate, ...] | None:
+    """Recalculate affected UTC prefixes only for an explicitly selected window."""
+    if plan.status != "ready_offline" or window_dependency != "month_to_date":
+        return None
+
+    # A month prefix can only depend on changes in that same calendar month.
+    # Record the earliest change in each month so overlapping suffixes run once.
+    first_changed: dict[date, date] = {}
+    for period in plan.day_aggregate:
+        day = period.start
+        month = day.replace(day=1)
+        first_changed[month] = min(day, first_changed.get(month, day))
+
+    return tuple(
+        summarize_synthetic_month_to_date(daily, as_of_utc=month.replace(day=day_of_month))
+        for month, first in sorted(first_changed.items())
+        for day_of_month in range(first.day, monthrange(month.year, month.month)[1] + 1)
+    )
