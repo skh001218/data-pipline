@@ -29,6 +29,30 @@ class SyntheticMonthComparisonRefreshResult:
     diagnostics: tuple[SyntheticMonthComparisonReplay, ...] = ()
 
 
+# 로컬 수신 payload는 값·식별자·원본·경로 없이 월과 필드 이름만 담는다.
+_MonthMismatches = tuple[tuple[date, tuple[str, ...]], ...]
+_MismatchSink = Callable[[_MonthMismatches], None]
+
+
+def _notify_month_mismatches(
+    result: SyntheticMonthComparisonRefreshResult, sink: _MismatchSink | None,
+) -> None:
+    """기존 공통 대조 결과를 소비하고 실제 차이 여러 월을 한 번에 전달한다."""
+    if sink is None or result.status != 'mismatch_offline':
+        return
+    mismatches = tuple(
+        (report.month_utc, report.differing_fields) for report in result.diagnostics
+        if report.status == 'mismatch_offline' and report.differing_fields
+    )
+    if not mismatches:
+        return
+    # 수신 실패만 격리한다. 계산·검증·조립 예외나 BaseException은 삼키지 않는다.
+    try:
+        sink(mismatches)
+    except Exception:
+        pass
+
+
 def refresh_verified_synthetic_month_comparison_once(
     config, name: str, plan: SyntheticEventRefreshPeriods,
     daily: DailyAggregateCandidate, prior: Mapping[date, SyntheticMonthChange],
@@ -37,6 +61,7 @@ def refresh_verified_synthetic_month_comparison_once(
     observed_from: date | None = None, observed_until: date | None = None,
     full_result_from: date | None = None, full_result_until: date | None = None,
     full_observed_from: date | None = None, full_observed_until: date | None = None,
+    on_mismatch: _MismatchSink | None = None,
 ) -> SyntheticMonthComparisonRefreshResult:
     """부분 갱신 → 독립 전체 replay → 반환 조립을 한 번의 잠금으로 수행한다.
 
@@ -52,6 +77,11 @@ def refresh_verified_synthetic_month_comparison_once(
     거부와 불일치에서는 부분 행을 노출하지 않는다. 기존 예외는 전파하며 원본과
     prior를 수정하거나 후보를 저장·반영하지 않는다. 모든 호출은 같은 비공개
     scratch와 mart_id를 공유해야 기존 단독 래퍼와도 경합한다.
+
+    on_mismatch는 호출자가 명시 연결하는 로컬 메모리 수신기(예: list.append)다.
+    기본은 무알림이며 실제 차이가 있는 월과 필드 이름 tuple만 잠금 안에서 한 번
+    전달한다. 수신기의 Exception은 정상 반환에 영향을 주지 않는다. 파일이나
+    외부 전송 수신기를 제공하지 않으며 재시도·저장도 하지 않는다.
     """
     result: SyntheticMonthComparisonRefreshResult | None = None
 
@@ -64,6 +94,7 @@ def refresh_verified_synthetic_month_comparison_once(
             full_result_from=full_result_from, full_result_until=full_result_until,
             full_observed_from=full_observed_from, full_observed_until=full_observed_until,
         )
+        _notify_month_mismatches(result, on_mismatch)
 
     status = run_synthetic_refresh_once(scratch, mart_id, refresh)
     if status == 'skipped_overlap':
@@ -151,6 +182,7 @@ def refresh_verified_synthetic_month_comparison_with_replacement_once(
     observed_from: date | None = None, observed_until: date | None = None,
     full_result_from: date | None = None, full_result_until: date | None = None,
     full_observed_from: date | None = None, full_observed_until: date | None = None,
+    on_mismatch: _MismatchSink | None = None,
 ) -> SyntheticMonthComparisonReplacementResult:
     """동일 마트 잠금 안에서 단 한 번 대조한 전체 행만 독립 검증한다.
 
@@ -160,6 +192,8 @@ def refresh_verified_synthetic_month_comparison_with_replacement_once(
     실제 필드 차이가 있어야 한 번 호출하며 누락 단독·일치·거부에는 호출하지
     않는다. 진짜 차이와 누락이 섞여도 전체 tuple 검증이 필요하다. equal copy나
     이전 실행의 tuple은 거부한다. 기존 예외를 전파하며 저장·반영하지 않는다.
+    on_mismatch의 로컬 메모리 수신 계약은 일반 API와 같다. 교체 근거가 없어도
+    실제 차이는 알리며, 검증과 최종 조립이 성공한 뒤 같은 잠금에서 한 번 전달한다.
     """
     result: SyntheticMonthComparisonReplacementResult | None = None
 
@@ -193,6 +227,7 @@ def refresh_verified_synthetic_month_comparison_with_replacement_once(
                     candidate = replay.rows
         # 독립 검증과 최종 결과 조립까지 동일 잠금을 유지한다.
         result = SyntheticMonthComparisonReplacementResult(diagnostics, candidate)
+        _notify_month_mismatches(diagnostics, on_mismatch)
 
     status = run_synthetic_refresh_once(scratch, mart_id, refresh)
     if status == 'skipped_overlap':
