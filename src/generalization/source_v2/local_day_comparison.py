@@ -3,8 +3,10 @@ from calendar import monthrange
 from datetime import date, timedelta
 from typing import Literal
 
+from .cumulative_sum import SyntheticCumulativeSum, summarize_synthetic_cumulative_sum
 from .daily_aggregate_candidate import DailyAggregateCandidate
 from .event_refresh_periods import SyntheticEventRefreshPeriods
+from .event_time_join_local import _MAX_FIXTURE_ROWS
 from .moving_average import (
     SyntheticSevenDayAverage,
     _WINDOW_DAYS,
@@ -49,3 +51,27 @@ def refresh_synthetic_month_to_date(
         for month, first in sorted(first_changed.items())
         for day_of_month in range(first.day, monthrange(month.year, month.month)[1] + 1)
     )
+
+
+def refresh_synthetic_cumulative_sum(
+    plan: SyntheticEventRefreshPeriods, daily: DailyAggregateCandidate, *, start_utc: date, end_utc: date,
+    window_dependency: Literal["cumulative_sum"] | None = None,
+) -> tuple[SyntheticCumulativeSum, ...] | None:
+    """Recalculate affected prefixes through the caller's inclusive UTC end."""
+    if plan.status != "ready_offline" or window_dependency != "cumulative_sum":
+        return None
+    if type(start_utc) is not date or type(end_utc) is not date or start_utc > end_utc:
+        raise ValueError("invalid_explicit_utc_date_range")
+
+    # Every in-range change affects the suffix through the same end. The first
+    # change therefore defines their union; all prefixes retain the original start.
+    first = min((period.start for period in plan.day_aggregate if start_utc <= period.start <= end_utc),
+                default=None)
+    if first is None:
+        return ()
+    start, stop = first.toordinal(), end_utc.toordinal() + 1
+    # Bound materialized results by the existing synthetic fixture row budget.
+    if stop - start > _MAX_FIXTURE_ROWS:
+        raise ValueError("synthetic_fixture_limit")
+    return tuple(summarize_synthetic_cumulative_sum(daily, start_utc=start_utc, as_of_utc=date.fromordinal(day))
+                 for day in range(start, stop))
