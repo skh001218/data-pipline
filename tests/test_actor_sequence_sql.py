@@ -2,10 +2,30 @@
 from datetime import datetime, timedelta, timezone
 
 import duckdb
+from jinja2 import Environment, StrictUndefined
 
 from generalization.cli import _load
 from generalization.source_v2.actor_sequence import generate_actor_sequence
-from test_elp_source_validate import _example
+from test_elp_source_validate import ROOT, _example
+
+
+def _run_reach_check(cases):
+    # Reuse the dbt predicate verbatim; only bind ref() to an in-memory fixture.
+    path = ROOT / 'dbt/stage2/tests/mart_funnel_ordered_monotonic.sql'
+    query = Environment(undefined=StrictUndefined).from_string(path.read_text(encoding='utf-8')).render(
+        config=lambda **_: '', ref={'mart_funnel_ordered': 'synthetic_stage_reach'}.__getitem__,
+    )
+    with duckdb.connect(':memory:', config={
+        'threads': '1', 'enable_external_access': 'false',
+        'autoinstall_known_extensions': 'false', 'autoload_known_extensions': 'false',
+    }) as db:
+        # Session-mart columns are fixture adapters only, not the actor funnel's grain.
+        db.execute('create table synthetic_stage_reach ('
+                   'session_start_date date, category_key varchar, session_scope varchar, '
+                   'view_reach bigint, cart_reach bigint, purchase_reach bigint)')
+        db.executemany("insert into synthetic_stage_reach values (date '2026-01-01', ?, 'synthetic', ?, ?, ?)",
+                       [(label, *counts) for label, counts in cases])
+        return [(label, view, cart, paid) for _, label, _, view, cart, paid in db.execute(query).fetchall()]
 
 
 def _run_generated_funnel(events):
@@ -56,6 +76,12 @@ def test_actor_sequence_sql_matches_hand_counted_reach():
     print(f'view/cart/order_paid expected={(4, 3, 2)} actual={counts}')
     assert actual == expected
     assert counts == (4, 3, 2)
+
+    # Check the observed counts, an equality case, and a deliberately inflated paid count together.
+    cases = [('observed', counts), ('equal', (4, 4, 4)), ('inflated_paid', (4, 3, 4))]
+    violations = _run_reach_check(cases)
+    print(f'dbt monotonic check: inputs={cases}, violations={violations}')
+    assert violations == [('inflated_paid', 4, 3, 4)]
 
 
 
