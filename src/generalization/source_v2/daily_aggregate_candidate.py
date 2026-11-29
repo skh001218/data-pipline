@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 import sqlite3
 from typing import Literal
 
-from .daily_aggregate import generate_daily_aggregate
+from .daily_aggregate import _generate_daily_fixture_for_monthly_rollup, generate_daily_aggregate
 from .mart_candidate_gate import FailedMartCandidate, gate_candidate_grain
 
 
@@ -38,10 +38,14 @@ def _expected_rows(events: tuple[_Event, ...]) -> tuple[_DailyRow, ...]:
     return tuple((day, count, total) for day, (count, total) in sorted(totals.items()))
 
 
-def prepare_daily_aggregate(config, name: str, events: tuple[_Event, ...]) -> DailyAggregateCandidate:
+def prepare_daily_aggregate(
+    config, name: str, events: tuple[_Event, ...], *, for_monthly_rollup: bool = False,
+) -> DailyAggregateCandidate:
     """Generate, execute and validate one bounded synthetic daily COUNT/SUM candidate."""
     try:
-        model = generate_daily_aggregate(config, name)
+        # Only the local monthly caller can opt into its validated single-grain declaration.
+        generator = _generate_daily_fixture_for_monthly_rollup if for_monthly_rollup else generate_daily_aggregate
+        model = generator(config, name)
     except ValueError:
         return DailyAggregateCandidate("failed_candidate", "aggregate_configuration_refused")
     if type(events) is not tuple or len(events) > 256:

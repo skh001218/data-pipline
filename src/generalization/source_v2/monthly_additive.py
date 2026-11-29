@@ -31,7 +31,7 @@ def summarize_synthetic_monthly_additive(
 
 def _checked_daily_rows(config, name: str, events: tuple[_Event, ...]) -> tuple[_DailyRow, ...]:
     # Accept raw events only; caller-supplied rows or readiness flags cannot skip the daily oracle.
-    daily = prepare_daily_aggregate(config, name, events)
+    daily = prepare_daily_aggregate(config, name, events, for_monthly_rollup=True)
     if daily.status != 'ready_offline':
         raise ValueError(daily.reason or 'daily_candidate_not_ready')
 

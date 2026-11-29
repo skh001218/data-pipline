@@ -34,6 +34,16 @@ order by "event_day"
 
 def generate_daily_aggregate(config, name: str) -> SyntheticDailyAggregate:
     """Validate existing v2 settings, then select only the fixed one-table model."""
+    return _generate_daily_fixture(config, name, allowed_grains=('day',))
+
+
+def _generate_daily_fixture_for_monthly_rollup(config, name: str) -> SyntheticDailyAggregate:
+    """Bind the internal daily query to a validated day or month declaration."""
+    return _generate_daily_fixture(config, name, allowed_grains=('day', 'month'))
+
+
+def _generate_daily_fixture(config, name: str, *, allowed_grains: tuple[str, ...]) -> SyntheticDailyAggregate:
+    # Validate and bind the actual caller config, never a rewritten day declaration.
     validation = assess_safety(config)
     digest = validation.get('validated_config_sha256')
     if not validation['configuration_valid'] or not isinstance(digest, str):
@@ -45,7 +55,8 @@ def generate_daily_aggregate(config, name: str) -> SyntheticDailyAggregate:
             or config['tables'] != {_TABLE: _TABLE_CONTRACT}
             or config.get('definitions') != {'timezone_for_calendar': 'UTC'}
             or config.get('relationships') or config.get('identity_links')
-            or matches != [{'name': name, 'op': 'aggregate', 'grains': ['day'], 'measures': _MEASURES}]):
+            or not any(matches == [{'name': name, 'op': 'aggregate', 'grains': [grain], 'measures': _MEASURES}]
+                       for grain in allowed_grains)):
         raise ValueError('unsupported_synthetic_aggregate')
     identity = MartDefinitionIdentity(config['source_id'], name, config['contract_version'], digest)
     return SyntheticDailyAggregate(name, _SQL, definition_identity=identity)
