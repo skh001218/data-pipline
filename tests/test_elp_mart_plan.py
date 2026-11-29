@@ -10,6 +10,7 @@ import subprocess
 import sys
 
 from generalization.cli import _load, main
+from generalization.source_v2 import recurrence as recurrence_model
 from generalization.source_v2.recurrence import generate_repurchase
 from generalization.source_v2.actor_sequence import generate_actor_sequence
 from generalization.source_v2.mart_plan import preview_marts
@@ -63,10 +64,12 @@ def test_v19_example_has_declarative_aggregate_and_synthetic_sequence_preview(tm
         'name': 'repurchase_30d', 'op': 'recurrence', 'status': 'synthetic_repurchase_preview',
         'execution_ready': False, 'join_path': None, 'generated_sql': executable.sql,
         'dialect': 'sqlite', 'within_days': [30], 'complete_through': None,
-        'observation_end_status': 'unconfirmed',
+        'observation_end_status': 'unconfirmed', 'checks_status': 'not_run',
+        'checks_required': ['recurrence_customer_unique', 'recurrence_insufficient_observation_excluded'],
     }
     print(f'canonical exit={code}; status={recurrence["status"]}; within_days={recurrence["within_days"]}; '
-          f'complete_through={recurrence["complete_through"]}; SQL matches generator byte-for-byte')
+          f'complete_through={recurrence["complete_through"]}; '
+          f'checks_status={recurrence["checks_status"]}; checks_required={recurrence["checks_required"]}')
     assert 'SHOP_DEMO_RO_DSN' not in json.dumps(report)
 
 
@@ -105,6 +108,7 @@ def test_preview_requires_validation_bound_to_the_full_config():
         assert rejected['execution_ready'] is False
         assert rejected['marts'] == []
         assert expected.keys().isdisjoint(rejected)
+        assert {'checks_required', 'checks_status'}.isdisjoint(rejected)
         assert rejected['errors'] == [{'path': '$', 'reason': 'validation_config_unbound'}]
 
 
@@ -166,6 +170,13 @@ def test_mart_plan_renders_configured_repurchase_without_sqlite_connection(tmp_p
 
     monkeypatch.setattr(sqlite3, 'connect', forbid_connect)
     monkeypatch.setattr(dbapi2, 'connect', forbid_connect)
+    # Fail if planning calls the real runtime summarizer or either execution entry point.
+    def forbid_checks(*args, **kwargs):
+        raise AssertionError('offline plan attempted runtime recurrence checks')
+
+    for name in ('summarize_monthly_repurchase', 'run_local_monthly_repurchase',
+                 'run_local_monthly_repurchase_with_coverage'):
+        monkeypatch.setattr(recurrence_model, name, forbid_checks)
     config = tmp_path / 'seven.yaml'
     config.write_bytes(_example().replace(b'within_days: [30]', b'within_days: [7]', 1))
     assert main(['mart', 'plan', str(config)]) == 3
@@ -175,3 +186,7 @@ def test_mart_plan_renders_configured_repurchase_without_sqlite_connection(tmp_p
     assert entry['within_days'] == [7] and entry['complete_through'] is None
     assert entry['observation_end_status'] == 'unconfirmed' and 'params' not in entry
     assert entry['generated_sql'].count('?') == 2
+    assert entry['checks_status'] == 'not_run'
+    assert entry['checks_required'] == [
+        'recurrence_customer_unique', 'recurrence_insufficient_observation_excluded',
+    ]

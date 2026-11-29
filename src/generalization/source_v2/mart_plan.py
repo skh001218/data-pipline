@@ -60,10 +60,16 @@ def preview_marts(config, validation):
             except ValueError:
                 # Unsupported declarations stay unplanned with no SQL in the report.
                 continue
-            # Publish SQL text and declared period, never a guessed cutoff or a bind tuple.
+            # These are existing summarize_monthly_repurchase row guards, not
+            # executed checks: duplicate_recurrence_customer and invalid_recurrence_outcome
+            # for observation-insufficient rows claiming denominator eligibility.
+            # Render SQL and period only, without a cutoff or a bind tuple.
             entry.update(status='synthetic_repurchase_preview', generated_sql=model.sql,
                          dialect=model.dialect, within_days=[model.window_days],
-                         complete_through=None, observation_end_status='unconfirmed')
+                         complete_through=None, observation_end_status='unconfirmed',
+                         checks_status='not_run',
+                         checks_required=['recurrence_customer_unique',
+                                          'recurrence_insufficient_observation_excluded'])
             continue
         if mart['op'] != 'aggregate':
             continue
