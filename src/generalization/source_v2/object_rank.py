@@ -72,6 +72,7 @@ limit ?
 
 # Return independent violations over the caller's materialized synthetic rank rows.
 # Distinct integer ranks with endpoints 1 and row_count must fill that interval.
+# Use the same explicit BINARY comparison as the ranking query for product keys.
 _RANK_CHECK_SQL = """-- Synthetic SQLite only; bind the same top_n as the rank query.
 with stats as (
     select count(*) as row_count, count(distinct "object_rank") as distinct_ranks,
@@ -84,4 +85,10 @@ where row_count > 0 and (integer_ranks <> row_count or distinct_ranks <> row_cou
                         or first_rank <> 1 or last_rank <> row_count)
 union all
 select 'rank_limit_exceeded' from stats where row_count > ?
+union all
+select 'rank_duplicate_object_id'
+where exists (
+    select 1 from temp."synthetic_rank_results"
+    group by "object_id" collate binary having count(*) > 1
+)
 """
