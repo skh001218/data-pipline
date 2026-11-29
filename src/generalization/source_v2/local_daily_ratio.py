@@ -2,10 +2,11 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date
+from decimal import Decimal
 from fractions import Fraction
 from typing import Literal
 
-from .aggregate_ratio import divide_aggregates
+from .aggregate_ratio import _ratio_fraction, divide_aggregates
 from .event_refresh_periods import SyntheticEventRefreshPeriods
 
 
@@ -43,24 +44,25 @@ def refresh_synthetic_daily_ratio(
 class SyntheticMonthlyRatio:
     month_utc: date
     status: _RatioStatus
-    numerator: int | None
+    numerator: int | Decimal | None
     denominator: int | None
     value: Fraction | None
 
 
 def refresh_synthetic_monthly_ratio(
     plan: SyntheticEventRefreshPeriods,
-    numerators: Mapping[date, int | None], denominators: Mapping[date, int | None], *,
+    numerators: Mapping[date, int | Decimal | None], denominators: Mapping[date, int | None], *,
     proportion: bool,
 ) -> tuple[SyntheticMonthlyRatio, ...] | None:
-    """Divide independent whole-month totals keyed by the first date of each UTC month."""
+    """Divide whole-month totals keyed by UTC month start; only here allow finite Decimal numerators."""
     if plan.status != "ready_offline":
         return None
 
     # Use base monthly impact only, not months added by comparison dependencies.
     return tuple(
-        SyntheticMonthlyRatio(month, *_ratio_values(numerators.get(month), denominators.get(month),
-                                                    proportion=proportion))
+        SyntheticMonthlyRatio(month, *_monthly_ratio_values(
+            numerators.get(month), denominators.get(month), proportion=proportion,
+        ))
         for month in (period.start for period in plan.month_aggregate)
     )
 
@@ -68,9 +70,27 @@ def refresh_synthetic_monthly_ratio(
 def _ratio_values(
     numerator: int | None, denominator: int | None, *, proportion: bool,
 ) -> tuple[_RatioStatus, int | None, int | None, Fraction | None]:
-    # Share the daily and monthly distinction between missing and observed zero totals.
+    # Preserve the integer path and distinguish missing from observed zero totals.
     if numerator is None or denominator is None:
         return "missing_aggregates", numerator, denominator, None
     ratio = divide_aggregates(numerator, denominator, proportion=proportion)
     status = "zero_denominator" if ratio.denominator == 0 else "computed"
     return status, ratio.numerator, ratio.denominator, ratio.value
+
+
+def _monthly_ratio_values(
+    numerator: int | Decimal | None, denominator: int | None, *, proportion: bool,
+) -> tuple[_RatioStatus, int | Decimal | None, int | None, Fraction | None]:
+    # Invalid supplied values are not missing evidence, even if the other side is absent.
+    if denominator is not None and type(denominator) is not int:
+        raise ValueError("invalid_ratio_aggregates")
+    if numerator is None or type(numerator) is int:
+        return _ratio_values(numerator, denominator, proportion=proportion)
+    if type(numerator) is not Decimal or not numerator.is_finite():
+        raise ValueError("invalid_ratio_aggregates")
+    if denominator is None:
+        return "missing_aggregates", numerator, None, None
+    if type(proportion) is not bool:
+        raise ValueError("invalid_ratio_aggregates")
+    value = _ratio_fraction(numerator, denominator, proportion=proportion)
+    return ("zero_denominator" if denominator == 0 else "computed"), numerator, denominator, value
