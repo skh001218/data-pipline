@@ -7,6 +7,7 @@ import sqlite3
 import pytest
 
 from generalization.cli import _load
+from generalization.source_v2 import recurrence
 from generalization.source_v2.aggregate_ratio import AggregateRatio
 from generalization.source_v2.recurrence import generate_repurchase, summarize_monthly_repurchase
 from test_elp_source_validate import _example
@@ -16,7 +17,9 @@ def _epoch(text):
     return int(datetime.fromisoformat(text).replace(tzinfo=timezone.utc).timestamp())
 
 
-def test_approved_first_payment_recurrence():
+@pytest.fixture
+def recurrence_rows():
+    """Run the original generated SQL for normal and independent mutation checks."""
     cfg = _load(_example())
     with pytest.raises(ValueError, match='^observation_end_unconfirmed$'):
         generate_repurchase(cfg, 'repurchase_30d')
@@ -48,6 +51,11 @@ def test_approved_first_payment_recurrence():
         rows = db.execute(model.sql, model.params).fetchall()
     finally:
         db.close()
+    return rows
+
+
+def test_approved_first_payment_recurrence(recurrence_rows):
+    rows = recurrence_rows
     assert rows == [
         ('exact', '2026-01', 1, 1, 'repeated'),
         ('late', '2026-01', 1, 0, 'not_repeated'),
@@ -74,6 +82,28 @@ def test_approved_first_payment_recurrence():
         summarize_monthly_repurchase([rows[0], rows[0]])
     with pytest.raises(ValueError, match='^invalid_recurrence_outcome$'):
         summarize_monthly_repurchase([('short', '2026-01', 0, 1, 'observation_insufficient')])
+    cfg = _load(_example())
     cfg['marts'][2]['within_days'] = [7]
     with pytest.raises(ValueError, match='^unsupported_synthetic_recurrence$'):
         generate_repurchase(cfg, 'repurchase_30d', complete_through=date(2026, 2, 1))
+
+
+@pytest.mark.parametrize('zero_eligible', [False, True])
+def test_monthly_repurchase_rejects_excess_repeat_count(recurrence_rows, zero_eligible):
+    # Mutate only the monthly numerator; keep the SQL customer rows untouched.
+    rows = [row for row in recurrence_rows if row[0] == 'short'] if zero_eligible else recurrence_rows
+    ((month, normal),) = summarize_monthly_repurchase(rows)
+    with pytest.raises(ValueError, match='^proportion_out_of_range$') as exc:
+        recurrence._monthly_repurchase_ratio(normal.denominator + 1, normal.denominator)
+    print(f'{month}: normal={normal.numerator}/{normal.denominator} ({normal.value}); '
+          f'mutated={normal.denominator + 1}/{normal.denominator}: {exc.value}')
+
+
+def test_insufficient_observation_rejects_denominator_eligibility(recurrence_rows):
+    # Flip only the denominator flag in the real SQL row. The resulting 1/4
+    # would be a valid proportion, so the customer outcome must be rejected first.
+    mutated = [(actor, month, 1 if status == 'observation_insufficient' else eligible, repeated, status)
+               for actor, month, eligible, repeated, status in recurrence_rows]
+    with pytest.raises(ValueError, match='^invalid_recurrence_outcome$') as exc:
+        summarize_monthly_repurchase(mutated)
+    print(f'customer mutation: {mutated[-1]!r}: {exc.value}')

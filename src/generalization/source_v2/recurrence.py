@@ -48,6 +48,13 @@ def generate_repurchase(config, name: str, *, complete_through: date | None = No
 _RecurrenceRow = tuple[str, str, int, int | None, str]
 
 
+def _monthly_repurchase_ratio(numerator: int, denominator: int) -> AggregateRatio:
+    # The shared ratio guard covers positive denominators; 0/0 stays undefined.
+    if denominator == 0 and numerator > 0:
+        raise ValueError('proportion_out_of_range')
+    return divide_aggregates(numerator, denominator, proportion=True)
+
+
 def summarize_monthly_repurchase(rows: Iterable[_RecurrenceRow]) -> tuple[tuple[str, AggregateRatio], ...]:
     """Summarize existing customer outcomes by cohort month without reading data."""
     totals: dict[str, tuple[int, int]] = {}
@@ -64,7 +71,7 @@ def summarize_monthly_repurchase(rows: Iterable[_RecurrenceRow]) -> tuple[tuple[
         numerator, denominator = totals.get(month, (0, 0))
         totals[month] = (numerator + (repeated or 0), denominator + eligible)
     # Keep observed months with zero eligible customers; the shared rule yields None, not 0.
-    return tuple((month, divide_aggregates(numerator, denominator, proportion=True))
+    return tuple((month, _monthly_repurchase_ratio(numerator, denominator))
                  for month, (numerator, denominator) in sorted(totals.items()))
 
 # Fixture timestamps are whole UTC Unix seconds. This query does not map source
