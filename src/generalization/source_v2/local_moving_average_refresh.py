@@ -33,6 +33,31 @@ class SyntheticSevenDayRefreshResult:
     differences: tuple[SyntheticSevenDayComparison, ...] = ()
 
 
+# 로컬 메모리 payload는 값·식별자·원본·경로 없이 UTC 날짜와 필드 이름만 담는다.
+_DayMismatches = tuple[tuple[date, tuple[str, ...]], ...]
+_MismatchSink = Callable[[_DayMismatches], None]
+
+
+def _notify_day_mismatches(
+    result: SyntheticSevenDayRefreshResult, sink: _MismatchSink | None,
+) -> None:
+    """기존 실제 대조를 재사용하여 여러 날짜의 필드 차이를 한 번에 전달한다."""
+    if sink is None or result.status != 'mismatch_offline':
+        return
+    mismatches = tuple(
+        (report.day_utc, report.differing_fields)
+        for report in sorted(result.differences, key=lambda row: row.day_utc)
+        if report.status == 'mismatch_offline' and report.differing_fields
+    )
+    if not mismatches:
+        return
+    # 수신기의 Exception만 격리한다. 계산·검증 예외와 BaseException은 전파한다.
+    try:
+        sink(mismatches)
+    except Exception:
+        pass
+
+
 def _refresh_verified_synthetic_seven_day_average(
     config, name: str, plan: SyntheticEventRefreshPeriods,
     prior: Mapping[date, SyntheticSevenDayAverage], updated_events: tuple[tuple[str, str, int], ...], *,
@@ -78,12 +103,20 @@ def refresh_verified_synthetic_seven_day_average(
     prior: Mapping[date, SyntheticSevenDayAverage], updated_events: tuple[tuple[str, str, int], ...], *,
     period: UTCObservationRange | None, incremental_scope: UTCObservationRange | None,
     full_scope: UTCObservationRange | None,
+    on_mismatch: _MismatchSink | None = None,
 ) -> _Rows | None:
-    """기존 단독 계약대로 완전 일치 후보 또는 None을 반환하며 예외를 그대로 전파한다."""
-    return _refresh_verified_synthetic_seven_day_average(
+    """기존 단독 계약대로 완전 일치 후보 또는 None을 반환하며 예외를 전파한다.
+
+    on_mismatch는 호출자가 명시하는 로컬 메모리 수신기(예: list.append)다.
+    기본 None은 무알림이며 날짜 오름차순 실제 필드 차이 tuple만 한 번 전달한다.
+    수신기의 Exception만 격리하고 파일/외부 전송·재시도·저장은 제공하지 않는다.
+    """
+    result = _refresh_verified_synthetic_seven_day_average(
         config, name, plan, prior, updated_events,
         period=period, incremental_scope=incremental_scope, full_scope=full_scope,
-    ).candidate
+    )
+    _notify_day_mismatches(result, on_mismatch)
+    return result.candidate
 
 
 def refresh_verified_synthetic_seven_day_average_once(
@@ -92,21 +125,27 @@ def refresh_verified_synthetic_seven_day_average_once(
     scratch: Path, mart_id: str,
     period: UTCObservationRange | None, incremental_scope: UTCObservationRange | None,
     full_scope: UTCObservationRange | None,
+    on_mismatch: _MismatchSink | None = None,
 ) -> tuple[Literal['ran_offline', 'skipped_overlap'], _Rows | None]:
     """호출자 지정 마트 잠금 안에서만 검증 후보를 만들고 적용은 호출자에게 맡긴다.
 
     같은 비공개 디렉터리와 마트 ID는 기간과 관계없이 경합한다.
     경합 시 후보 없이 반환하고 기존 실행의 예외는 그대로 전파한다.
+    on_mismatch의 로컬 메모리 수신 계약은 단독 API와 같으며 최종 조립 뒤
+    동일 잠금 안에서 한 번 전달한다. 경합·거부·일치·누락 단독은 알리지 않는다.
     """
     candidate: _Rows | None = None
 
     def refresh() -> None:
         nonlocal candidate
         # 입력 조회부터 후보 조립과 전체 대조까지 모두 잠금 획득 뒤에 수행한다.
-        candidate = refresh_verified_synthetic_seven_day_average(
+        result = _refresh_verified_synthetic_seven_day_average(
             config, name, plan, prior, updated_events,
             period=period, incremental_scope=incremental_scope, full_scope=full_scope,
         )
+        candidate = result.candidate
+        # 중첩 공개 API로 포워딩하지 않고 최종 후보 조립 뒤 같은 잠금에서 전달한다.
+        _notify_day_mismatches(result, on_mismatch)
 
     status = run_synthetic_refresh_once(scratch, mart_id, refresh)
     return status, candidate
@@ -118,11 +157,14 @@ def refresh_verified_synthetic_seven_day_average_with_differences_once(
     scratch: Path, mart_id: str,
     period: UTCObservationRange | None, incremental_scope: UTCObservationRange | None,
     full_scope: UTCObservationRange | None,
+    on_mismatch: _MismatchSink | None = None,
 ) -> SyntheticSevenDayRefreshResult:
     """동일 비공개 scratch/마트 잠금 안에서 후보 또는 일치 제외 차이를 조립한다.
 
     행의 평균 None은 관측 누락이며 행 누락이 아니다. 경합에서는 입력 조회와
     계산/대조를 수행하지 않는다. 잠금/입력/범위 오류는 정확히 그대로 전파한다.
+    on_mismatch는 단독 API와 같은 로컬 메모리 수신기로, 누락을 제외한 실제
+    필드 차이만 최종 결과 조립 뒤 같은 잠금 안에서 한 번 전달한다.
     """
     result: SyntheticSevenDayRefreshResult | None = None
 
@@ -133,6 +175,7 @@ def refresh_verified_synthetic_seven_day_average_with_differences_once(
             config, name, plan, prior, updated_events,
             period=period, incremental_scope=incremental_scope, full_scope=full_scope,
         )
+        _notify_day_mismatches(result, on_mismatch)
 
     status = run_synthetic_refresh_once(scratch, mart_id, refresh)
     if status == 'skipped_overlap':
@@ -178,6 +221,7 @@ def refresh_verified_synthetic_seven_day_average_with_replacement_once(
     period: UTCObservationRange | None, incremental_scope: UTCObservationRange | None,
     full_scope: UTCObservationRange | None,
     verify_full: _FullVerifier | None,
+    on_mismatch: _MismatchSink | None = None,
 ) -> SyntheticSevenDayReplacementResult:
     """동일 마트 잠금 안에서 한 번 대조한 전체 행만 독립 검증에 전달한다.
 
@@ -187,6 +231,8 @@ def refresh_verified_synthetic_seven_day_average_with_replacement_once(
     독립성을 판별할 수 없으므로 신뢰 경계는 이 콜백이며, 복제 tuple은 거부한다.
     단순 누락이나 일치는 검증을 시작하지 않는다. 실제 필드 차이와 누락이 섞여도
     전체 tuple 검증이 필요하다. 콜백 예외를 포함한 기존 예외는 그대로 전파한다.
+    on_mismatch의 로컬 메모리 수신 계약은 단독 API와 같다. 교체 근거가 없어도
+    실제 차이는 알리며 검증과 최종 조립이 성공한 뒤 동일 잠금에서 한 번 전달한다.
     """
     result: SyntheticSevenDayReplacementResult | None = None
 
@@ -217,6 +263,7 @@ def refresh_verified_synthetic_seven_day_average_with_replacement_once(
                     candidate = replay.rows
         # 차이 필터링, 독립 검증, 최종 후보와 반환 객체 조립까지 잠금을 유지한다.
         result = SyntheticSevenDayReplacementResult(diagnostics, candidate)
+        _notify_day_mismatches(diagnostics, on_mismatch)
 
     status = run_synthetic_refresh_once(scratch, mart_id, refresh)
     if status == 'skipped_overlap':
