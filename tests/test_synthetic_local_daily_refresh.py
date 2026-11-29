@@ -1,5 +1,7 @@
 """Verify the real daily splice, its independent rebuild, and the plan gate."""
 from datetime import datetime
+import multiprocessing
+import os
 
 import pytest
 
@@ -21,10 +23,10 @@ _CHANGES = (
 )
 
 
-def _refresh(config, prior, *, changes=_CHANGES, versions=(("p", 20, None),), key_verified=True):
+def _refresh(config, prior, *, changes=_CHANGES, versions=(("p", 20, None),), key_verified=True, **lock_options):
     return local.refresh_synthetic_daily(
         config, _UPDATED, prior, events=_EVENTS, versions=versions, changes=changes,
-        confirmed_event_times=(), changed_product_keys=("p",), key_verified=key_verified,
+        confirmed_event_times=(), changed_product_keys=("p",), key_verified=key_verified, **lock_options,
     )
 
 
@@ -74,3 +76,83 @@ def test_failed_plan_never_calls_aggregate(monkeypatch, options, reason):
         "failed_offline", (reason,), (), (),
     )
     print(f"plan failure: {reason}; aggregate calls=0; rows={result.rows}")
+
+
+
+def _contender(channel, scratch, prior):
+    # Count real aggregate entries in a fresh interpreter, not in a forked mock.
+    prepare = local.prepare_daily_aggregate
+    calls = []
+
+    def counted(*args):
+        calls.append(1)
+        return prepare(*args)
+
+    local.prepare_daily_aggregate = counted
+    with channel:
+        for _ in range(2):
+            assert channel.poll(10) and channel.recv() == "run"
+            calls.clear()
+            result = _refresh(_load(SYNTHETIC), prior, scratch=scratch)
+            channel.send((os.getpid(), result.status, len(calls), result.rows))
+
+
+def test_daily_refresh_skips_other_process_then_reacquires(tmp_path, monkeypatch):
+    config = _load(SYNTHETIC)
+    prepare = local.prepare_daily_aggregate
+    prior = prepare(config, "daily_event_totals", (_DELETED, _OLD, _UNTOUCHED)).rows
+    ctx = multiprocessing.get_context("spawn")
+    parent, child = ctx.Pipe()
+    process = ctx.Process(target=_contender, args=(child, tmp_path, prior))
+    process.start()
+    child.close()
+    calls = []
+
+    def observed(*args):
+        calls.append(1)
+        if len(calls) == 1:
+            # This callback runs inside the first refresh's held lock.
+            parent.send("run")
+            assert parent.poll(10)
+            pid, status, count, rows = parent.recv()
+            assert pid != os.getpid()
+            assert (status, count, rows) == ("skipped_overlap", 0, ())
+            print(f"contender pid={pid}: {status}; aggregate calls={count}; rows={rows}")
+        return prepare(*args)
+
+    monkeypatch.setattr(local, "prepare_daily_aggregate", observed)
+    try:
+        first = _refresh(config, prior, scratch=tmp_path)
+        assert first.status == "matched_offline" and len(calls) == 2
+        print(f"owner pid={os.getpid()}: {first.status}; aggregate calls={len(calls)}")
+        lock = tmp_path / "daily_event_totals.lock"
+        initial = lock.stat()
+        parent.send("run")
+        assert parent.poll(10)
+        pid, status, count, rows = parent.recv()
+        assert pid == process.pid
+        assert (status, count, rows) == ("matched_offline", 2, first.rows)
+        assert lock.stat().st_ino == initial.st_ino
+        print(f"after release pid={pid}: {status}; aggregate calls={count}; same lock inode")
+        process.join(10)
+        assert process.exitcode == 0
+    finally:
+        parent.close()
+        if process.is_alive():
+            process.terminate()
+            process.join(5)
+
+
+def test_nonprivate_lock_root_fails_closed(tmp_path, monkeypatch):
+    def forbidden(*args):
+        pytest.fail("invalid lock scope reached aggregation")
+
+    scope = tmp_path / "nonprivate"
+    scope.mkdir()
+    scope.chmod(0o755)
+    monkeypatch.setattr(local, "prepare_daily_aggregate", forbidden)
+    receipt = _refresh(_load(SYNTHETIC), (), scratch=scope)
+    assert (receipt.status, receipt.reasons, receipt.rows) == (
+        "failed_offline", ("synthetic_refresh_lock_unavailable",), (),
+    )
+    assert not tuple(scope.iterdir())

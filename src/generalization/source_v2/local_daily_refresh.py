@@ -1,11 +1,14 @@
 """Refresh the fixed synthetic daily aggregate without publishing anything."""
 from dataclasses import dataclass, field
 from datetime import datetime
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Literal
 
 from .daily_aggregate_candidate import prepare_daily_aggregate
 from .event_refresh_periods import DirectEventChange, _utc_day, plan_synthetic_event_refresh_periods
 from .event_time_join_local import Event, Version, _MAX_FIXTURE_ROWS
+from .refresh_overlap import run_synthetic_refresh_once
 
 
 _MART = "daily_event_totals"
@@ -15,7 +18,7 @@ _AggregateEvent = tuple[str, str, int]
 
 @dataclass(frozen=True)
 class LocalRefreshReceipt:
-    status: Literal["matched_offline", "mismatch_offline", "failed_offline"]
+    status: Literal["matched_offline", "mismatch_offline", "failed_offline", "skipped_overlap"]
     reasons: tuple[str, ...] = ()
     affected_days: tuple[str, ...] = ()
     rows: tuple[_DailyRow, ...] = ()
@@ -24,6 +27,39 @@ class LocalRefreshReceipt:
 
 
 def refresh_synthetic_daily(
+    config, updated_events: tuple[_AggregateEvent, ...], prior_rows: tuple[_DailyRow, ...], *,
+    events: tuple[Event, ...], versions: tuple[Version, ...], changes: tuple[DirectEventChange, ...],
+    confirmed_event_times: tuple[tuple[str, datetime], ...], changed_product_keys: tuple[str, ...],
+    key_verified: bool, scratch: Path | None = None,
+) -> LocalRefreshReceipt:
+    """Refresh once; cooperating synthetic callers pass the same private local scope."""
+    receipt = LocalRefreshReceipt("skipped_overlap", ("same_mart_busy",))
+    entered = False
+
+    def refresh() -> None:
+        nonlocal receipt, entered
+        entered = True
+        receipt = _refresh_synthetic_daily(
+            config, updated_events, prior_rows, events=events, versions=versions, changes=changes,
+            confirmed_event_times=confirmed_event_times, changed_product_keys=changed_product_keys,
+            key_verified=key_verified,
+        )
+
+    try:
+        if scratch is None:
+            # Preserve standalone calls without introducing a shared default lock namespace.
+            with TemporaryDirectory(prefix="synthetic-daily-refresh-") as private:
+                run_synthetic_refresh_once(Path(private), _MART, refresh)
+        else:
+            run_synthetic_refresh_once(scratch, _MART, refresh)
+    except (OSError, ValueError):
+        if entered:
+            raise
+        return LocalRefreshReceipt("failed_offline", ("synthetic_refresh_lock_unavailable",))
+    return receipt
+
+
+def _refresh_synthetic_daily(
     config, updated_events: tuple[_AggregateEvent, ...], prior_rows: tuple[_DailyRow, ...], *,
     events: tuple[Event, ...], versions: tuple[Version, ...], changes: tuple[DirectEventChange, ...],
     confirmed_event_times: tuple[tuple[str, datetime], ...], changed_product_keys: tuple[str, ...],
