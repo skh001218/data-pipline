@@ -9,7 +9,7 @@ from test_elp_source_validate import _example
 
 
 def _generate_model():
-    # Both generated queries come from the same validated actor-funnel declaration.
+    # All three SQL artifacts come from the same validated actor-funnel declaration.
     return generate_actor_sequence(_load(_example()), 'view_to_paid_funnel')
 
 
@@ -40,14 +40,11 @@ def _run_generated_funnel(model, events):
         db.executemany('insert into synthetic_common_events values (?, ?, ?, ?)', events)
         # Materialize the unmodified generated SELECT; no counts cross into DuckDB from Python.
         db.sql(model.sql).create('synthetic_actor_sequence_result')
-        db.execute("""create temp table synthetic_actor_stage_reach as
-            select count(start_event_id) as view_reach,
-                   count(cart_event_id) as cart_reach,
-                   count(*) filter (where sequence_status = 'reached') as order_paid_reach
-            from synthetic_actor_sequence_result""")
+        # Materialize generated totals directly under the generated check's input name.
+        db.sql(model.stage_reach_sql).create('synthetic_actor_stage_reach')
         violations = db.execute(model.reach_check_sql).fetchall()
-        counts = db.execute('select * from synthetic_actor_stage_reach').fetchall()
-        rows = db.execute('select * from synthetic_actor_sequence_result order by actor_id').fetchall()
+        counts = db.table('synthetic_actor_stage_reach').fetchall()
+        rows = db.table('synthetic_actor_sequence_result').order('actor_id').fetchall()
         return rows, counts, violations
 
 

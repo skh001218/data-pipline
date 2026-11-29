@@ -13,6 +13,7 @@ class SyntheticSequenceModel:
     clock_scope: str = 'synthetic_utc_elapsed_from_first_view'
     exact_window_boundary: str = 'unconfirmed'
     reach_check_sql: str = field(kw_only=True)
+    stage_reach_sql: str = field(kw_only=True)
 
 
 def generate_actor_sequence(config, name: str) -> SyntheticSequenceModel:
@@ -33,7 +34,17 @@ def generate_actor_sequence(config, name: str) -> SyntheticSequenceModel:
         raise ValueError('unsupported_synthetic_sequence')
     if config['tables'].get('orders', {}).get('events_from', {}).get('order_paid') != 'paid_at':
         raise ValueError('order_paid_declaration_unconfirmed')
-    return SyntheticSequenceModel(name, _SQL, reach_check_sql=_REACH_CHECK_SQL)
+    return SyntheticSequenceModel(name, _SQL, reach_check_sql=_REACH_CHECK_SQL,
+                                  stage_reach_sql=_STAGE_REACH_SQL)
+
+
+# Aggregate the fixture's one-row-per-actor sequence output into one cohort row.
+# A paid event ID can be present for an unresolved boundary or an outside-window event.
+_STAGE_REACH_SQL = """select count(start_event_id) as view_reach,
+       count(cart_event_id) as cart_reach,
+       count(*) filter (where sequence_status = 'reached') as order_paid_reach
+from synthetic_actor_sequence_result
+"""
 
 
 # Apply the existing ordered-funnel invariant to same-cohort synthetic actor counts.
