@@ -46,6 +46,8 @@ def test_v19_example_has_declarative_aggregate_and_synthetic_sequence_preview(tm
     assert sequence == {
         'name': model.name, 'op': 'sequence', 'status': 'synthetic_sequence_preview',
         'execution_ready': False, 'join_path': None, 'generated_sql': model.sql,
+        'stage_reach_sql': model.stage_reach_sql,
+        'reach_check_name': 'ordered_stage_reach_nonincreasing', 'reach_check_sql': model.reach_check_sql,
         'clock_scope': 'synthetic_utc_elapsed_from_first_view', 'exact_window_boundary': 'unconfirmed',
     }
     assert "then 'boundary_unconfirmed'" in sequence['generated_sql']
@@ -59,8 +61,11 @@ def test_preview_requires_validation_bound_to_the_full_config():
     validation = assess_safety(config)
     unchanged = deepcopy(config)
     assert unchanged is not config
-    expected = generate_actor_sequence(config, 'view_to_paid_funnel').sql
-    assert preview_marts(unchanged, validation)['marts'][1]['generated_sql'] == expected
+    model = generate_actor_sequence(config, 'view_to_paid_funnel')
+    expected = {'generated_sql': model.sql, 'stage_reach_sql': model.stage_reach_sql,
+                'reach_check_sql': model.reach_check_sql}
+    sequence = preview_marts(unchanged, validation)['marts'][1]
+    assert {key: sequence[key] for key in expected} == expected
 
     # Changing the source or another mart's expression still leaves the sequence renderable.
     other_source = deepcopy(config)
@@ -70,7 +75,7 @@ def test_preview_requires_validation_bound_to_the_full_config():
     changed_sequence = deepcopy(config)
     changed_sequence['marts'][1]['within']['days'] = 8
     for changed in (other_source, changed_definition):
-        assert generate_actor_sequence(changed, 'view_to_paid_funnel').sql == expected
+        assert generate_actor_sequence(changed, 'view_to_paid_funnel').sql == expected['generated_sql']
     assert assess_safety(changed_sequence)['configuration_valid'] is True
 
     # A legacy diagnostic mapping has no evidence that this exact config was validated.
@@ -81,6 +86,7 @@ def test_preview_requires_validation_bound_to_the_full_config():
         rejected = preview_marts(supplied, report)
         assert rejected['execution_ready'] is False
         assert rejected['marts'] == []
+        assert expected.keys().isdisjoint(rejected)
         assert rejected['errors'] == [{'path': '$', 'reason': 'validation_config_unbound'}]
 
 

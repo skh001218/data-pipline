@@ -44,7 +44,11 @@ def preview_marts(config, validation):
             except ValueError:
                 # Leave unsupported sequence entries unplanned and do not expose exception text.
                 continue
+            # Expose generated SQL as text only; planning does not run any of these queries.
             entry.update(status='synthetic_sequence_preview', generated_sql=model.sql,
+                         stage_reach_sql=model.stage_reach_sql,
+                         reach_check_name='ordered_stage_reach_nonincreasing',
+                         reach_check_sql=model.reach_check_sql,
                          clock_scope=model.clock_scope, exact_window_boundary=model.exact_window_boundary)
             continue
         if mart['op'] != 'aggregate':
