@@ -1,0 +1,75 @@
+"""Compare synthetic incremental trailing averages to a raw-input full replay."""
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import date
+from fractions import Fraction
+from typing import Literal
+
+from .daily_aggregate_candidate import prepare_daily_aggregate
+from .event_time_join_local import _MAX_FIXTURE_ROWS
+from .month_window_boundary import UTCObservationRange
+from .moving_average import SyntheticSevenDayAverage, _WINDOW_DAYS, summarize_synthetic_seven_day_average
+
+_Status = Literal['matched_offline', 'mismatch_offline', 'missing_incremental']
+_FIELDS = ('window_start', 'averages', 'observed_days', 'missing_days', 'partial_period')
+
+
+@dataclass(frozen=True)
+class SyntheticSevenDayComparison:
+    """Per-day comparison only; no action is taken on a difference."""
+
+    day_utc: date
+    status: _Status
+    differing_fields: tuple[str, ...] = ()
+
+
+def compare_synthetic_seven_day_average(
+    config, name: str, incremental: Mapping[date, SyntheticSevenDayAverage],
+    updated_events: tuple[tuple[str, str, int], ...], *,
+    period: UTCObservationRange | None, incremental_scope: UTCObservationRange | None,
+    full_scope: UTCObservationRange | None,
+) -> tuple[SyntheticSevenDayComparison, ...]:
+    """Replay every date in the shared explicit output period from raw synthetic events.
+
+    The half-open observation scopes must match and cover the trailing context.
+    Dates inside an attested range can still lack a daily observation.
+    """
+    if type(period) is not UTCObservationRange:
+        raise ValueError('moving_average_period_unconfirmed')
+    if type(incremental_scope) is not UTCObservationRange or type(full_scope) is not UTCObservationRange:
+        raise ValueError('moving_average_observation_unconfirmed')
+    if incremental_scope != full_scope:
+        raise ValueError('moving_average_observation_mismatch')
+    start, end = period.start.toordinal(), period.end.toordinal()
+    if start - (_WINDOW_DAYS - 1) < full_scope.start.toordinal() or period.end > full_scope.end:
+        raise ValueError('moving_average_window_outside_observation')
+    if end - start > _MAX_FIXTURE_ROWS:
+        raise ValueError('synthetic_fixture_limit')
+
+    # Validate and rebuild daily buckets from the raw snapshot, never from incremental output.
+    daily = prepare_daily_aggregate(config, name, updated_events)
+    if daily.status != 'ready_offline':
+        raise ValueError(daily.reason or 'moving_average_daily_rebuild_failed')
+    full_scope.require_days((date.fromisoformat(day) for day, _, _ in daily.rows),
+                            reason='moving_average_event_outside_observation')
+
+    reports: list[SyntheticSevenDayComparison] = []
+    for ordinal in range(start, end):
+        day = date.fromordinal(ordinal)
+        expected = summarize_synthetic_seven_day_average(daily, as_of_utc=day)
+        actual = incremental.get(day)
+        if actual is None:
+            # The full replay still produced a record for this day, even if its average is undefined.
+            reports.append(SyntheticSevenDayComparison(day, 'missing_incremental'))
+            continue
+        if type(actual) is not SyntheticSevenDayAverage or actual.as_of_utc != day:
+            raise ValueError('invalid_incremental_moving_average_row')
+        if actual.averages is not None and (
+            type(actual.averages) is not tuple or len(actual.averages) != 2
+            or any(type(value) is not Fraction for value in actual.averages)
+        ):
+            raise ValueError('invalid_incremental_moving_average_row')
+        differences = tuple(field for field in _FIELDS if getattr(actual, field) != getattr(expected, field))
+        reports.append(SyntheticSevenDayComparison(day, 'mismatch_offline' if differences else 'matched_offline',
+                                                  differences))
+    return tuple(reports)
