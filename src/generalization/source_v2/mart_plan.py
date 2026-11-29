@@ -1,5 +1,6 @@
 """Preview v19 declarations and supported synthetic SQL without authorizing execution."""
 from .actor_sequence import generate_actor_sequence
+from .recurrence import generate_repurchase_preview
 from .validator import canonical_config_sha256
 
 
@@ -52,6 +53,17 @@ def preview_marts(config, validation):
                          actor_grain_check_name='ordered_actor_grain_unique',
                          actor_grain_check_sql=model.actor_grain_check_sql,
                          clock_scope=model.clock_scope, exact_window_boundary=model.exact_window_boundary)
+            continue
+        if mart['op'] == 'recurrence':
+            try:
+                model = generate_repurchase_preview(config, mart['name'])
+            except ValueError:
+                # Unsupported declarations stay unplanned with no SQL in the report.
+                continue
+            # Publish SQL text and declared period, never a guessed cutoff or a bind tuple.
+            entry.update(status='synthetic_repurchase_preview', generated_sql=model.sql,
+                         dialect=model.dialect, within_days=[model.window_days],
+                         complete_through=None, observation_end_status='unconfirmed')
             continue
         if mart['op'] != 'aggregate':
             continue

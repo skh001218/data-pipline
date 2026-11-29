@@ -1,12 +1,16 @@
 """Exercise the offline mart CLI using the unchanged v19 contract and refusal cases."""
 from copy import deepcopy
+from datetime import date
 from hashlib import sha256
 import json
 import os
+import sqlite3
+from sqlite3 import dbapi2
 import subprocess
 import sys
 
-from generalization.cli import _load
+from generalization.cli import _load, main
+from generalization.source_v2.recurrence import generate_repurchase
 from generalization.source_v2.actor_sequence import generate_actor_sequence
 from generalization.source_v2.mart_plan import preview_marts
 from generalization.source_v2.validator import assess_safety
@@ -53,8 +57,16 @@ def test_v19_example_has_declarative_aggregate_and_synthetic_sequence_preview(tm
         'clock_scope': 'synthetic_utc_elapsed_from_first_view', 'exact_window_boundary': 'unconfirmed',
     }
     assert "then 'boundary_unconfirmed'" in sequence['generated_sql']
-    assert recurrence['op'] == 'recurrence' and recurrence['status'] == 'operator_not_planned'
-    assert recurrence['generated_sql'] is None
+    executable = generate_repurchase(_load(raw), 'repurchase_30d', complete_through=date(2026, 2, 1))
+    # The rendered SQL is byte-for-byte identical, but there is no executable binding.
+    assert recurrence == {
+        'name': 'repurchase_30d', 'op': 'recurrence', 'status': 'synthetic_repurchase_preview',
+        'execution_ready': False, 'join_path': None, 'generated_sql': executable.sql,
+        'dialect': 'sqlite', 'within_days': [30], 'complete_through': None,
+        'observation_end_status': 'unconfirmed',
+    }
+    print(f'canonical exit={code}; status={recurrence["status"]}; within_days={recurrence["within_days"]}; '
+          f'complete_through={recurrence["complete_through"]}; SQL matches generator byte-for-byte')
     assert 'SHOP_DEMO_RO_DSN' not in json.dumps(report)
 
 
@@ -83,7 +95,11 @@ def test_preview_requires_validation_bound_to_the_full_config():
     # A legacy diagnostic mapping has no evidence that this exact config was validated.
     unbound = {key: validation[key] for key in (
         'configuration_valid', 'execution_ready', 'errors', 'unresolved', 'confirmed')}
+    changed_repurchase = deepcopy(config)
+    changed_repurchase['marts'][2]['within_days'] = [7]
+    assert assess_safety(changed_repurchase)['configuration_valid'] is True
     for supplied, report in ((other_source, validation), (changed_definition, validation),
+                             (changed_repurchase, validation),
                              (changed_sequence, validation), (unchanged, unbound)):
         rejected = preview_marts(supplied, report)
         assert rejected['execution_ready'] is False
@@ -128,3 +144,34 @@ def test_unspecified_ratio_payload_is_held_by_existing_validator(tmp_path):
     assert code == 2 and not report['execution_ready'] and report['marts'] == []
     assert {item['path'] for item in report['errors'] if item['reason'].startswith('unresolved:')} == {
         'marts[0].numerator', 'marts[0].denominator'}
+
+
+def test_valid_but_unsupported_repurchase_remains_unplanned(tmp_path):
+    # Multiple periods are valid declarations but not supported by this generator.
+    raw = _example().replace(b'within_days: [30]', b'within_days: [7, 30]', 1)
+    assert raw != _example()
+    code, report = _plan(tmp_path, raw)
+    assert code == 3 and report['configuration_valid'] is True and report['execution_ready'] is False
+    assert report['marts'][2] == {
+        'name': 'repurchase_30d', 'op': 'recurrence', 'status': 'operator_not_planned',
+        'execution_ready': False, 'join_path': None, 'generated_sql': None,
+    }
+    print(f'unsupported exit={code}; recurrence={report["marts"][2]!r}')
+
+
+def test_mart_plan_renders_configured_repurchase_without_sqlite_connection(tmp_path, monkeypatch, capsys):
+    # Run the same CLI handler with SQLite connection creation forbidden.
+    def forbid_connect(*args, **kwargs):
+        raise AssertionError('offline plan attempted a SQLite connection')
+
+    monkeypatch.setattr(sqlite3, 'connect', forbid_connect)
+    monkeypatch.setattr(dbapi2, 'connect', forbid_connect)
+    config = tmp_path / 'seven.yaml'
+    config.write_bytes(_example().replace(b'within_days: [30]', b'within_days: [7]', 1))
+    assert main(['mart', 'plan', str(config)]) == 3
+    report = json.loads(capsys.readouterr().out)
+    entry = report['marts'][2]
+    assert report['execution_ready'] is False and entry['execution_ready'] is False
+    assert entry['within_days'] == [7] and entry['complete_through'] is None
+    assert entry['observation_end_status'] == 'unconfirmed' and 'params' not in entry
+    assert entry['generated_sql'].count('?') == 2

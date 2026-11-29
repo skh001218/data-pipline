@@ -30,13 +30,16 @@ _LAST_UTC_SECOND = (1 + (date.max - _EPOCH).days) * _SECONDS_PER_DAY - 1
 _MAX_WINDOW_DAYS = ((1 << 63) - 1 - _LAST_UTC_SECOND) // _SECONDS_PER_DAY
 
 
-def generate_repurchase(config, name: str, *, complete_through: date | None = None) -> SyntheticRepurchase:
-    """Generate SQL with a bound observation end and recurrence window, without inspecting any actual rows.
+@dataclass(frozen=True)
+class SyntheticRepurchasePreview:
+    name: str
+    sql: str
+    window_days: int
+    dialect: str = 'sqlite'
 
-    The caller supplies a synthetic last complete UTC day; the fixture must also
-    contain each actor's history from before their first paid event. Neither can
-    be discovered from a maximum event timestamp.
-    """
+
+def generate_repurchase_preview(config, name: str) -> SyntheticRepurchasePreview:
+    """Render checked synthetic SQL without constructing executable parameters."""
     if not assess_safety(config)['configuration_valid']:
         raise ValueError('invalid_recurrence_configuration')
     matches = [mart for mart in config.get('marts', []) if mart['name'] == name]
@@ -54,11 +57,21 @@ def generate_repurchase(config, name: str, *, complete_through: date | None = No
         raise ValueError('invalid_repurchase_within_days')
     if config['tables'].get('orders', {}).get('events_from', {}).get('order_paid') != 'paid_at':
         raise ValueError('order_paid_declaration_unconfirmed')
+    return SyntheticRepurchasePreview(name, _SQL, days[0])
+
+
+def generate_repurchase(config, name: str, *, complete_through: date | None = None) -> SyntheticRepurchase:
+    """Bind the validated template for a caller-owned synthetic fixture.
+
+    The caller attests a last complete UTC day and full pre-first-payment
+    history. The executable binding never infers either from event timestamps.
+    """
+    model = generate_repurchase_preview(config, name)
     if type(complete_through) is not date or complete_through == date.max:
         raise ValueError('observation_end_unconfirmed')
     midnight = complete_through + timedelta(days=1)
     end_s = (midnight - _EPOCH).days * _SECONDS_PER_DAY
-    return SyntheticRepurchase(name, _SQL, (end_s, days[0]))
+    return SyntheticRepurchase(model.name, model.sql, (end_s, model.window_days), dialect=model.dialect)
 
 
 # Column order of the existing customer-level SELECT.
