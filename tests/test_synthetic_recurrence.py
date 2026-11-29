@@ -1,6 +1,7 @@
 """Execute one recurrence fixture against the generated SQLite SELECT only."""
-from collections import Counter
-from datetime import date, datetime, timezone
+from collections import Counter, defaultdict
+from contextlib import contextmanager
+from datetime import date, datetime, timedelta, timezone
 from fractions import Fraction
 import sqlite3
 
@@ -35,12 +36,19 @@ def recurrence_db():
         ('short', 'order_paid', '2026-02-02T00:00:00'),  # The closed +30d endpoint is unobserved.
         ('outside', 'order_paid', '2026-02-02T00:00:00'),  # Not a start in the covered slice.
     ]
+    with _synthetic_recurrence_db(fixture) as db:
+        yield db
+
+
+@contextmanager
+def _synthetic_recurrence_db(events):
+    # Bind only original events to a private SQLite memory fixture.
     db = sqlite3.connect(':memory:')
     try:
         db.execute('create temp table synthetic_recurrence_events '
                    '(actor_id text not null, action text not null, event_epoch_s integer not null) strict')
         db.executemany('insert into temp.synthetic_recurrence_events values (?, ?, ?)',
-                       [(a, action, _epoch(at)) for a, action, at in fixture])
+                       [(a, action, _epoch(at)) for a, action, at in events])
         db.execute('pragma query_only = on')
         yield db
     finally:
@@ -171,3 +179,55 @@ def test_local_repurchase_does_not_trust_invalid_coverage(recurrence_db):
             recurrence.run_local_monthly_repurchase_with_coverage(
                 recurrence_db, _load(_example()), 'repurchase_30d',
                 complete_through=date(2026, 2, 1), confirmed_utc_range=bounds)
+
+
+def test_local_repurchase_matches_independent_raw_payments_across_months():
+    # Repeats cross month boundaries; deliberately do not order the input.
+    payments = (
+        ('jan-exact', '2026-02-19T12:00:00'),  # Exactly 30 days after first payment.
+        ('feb-short', '2026-02-03T00:00:00'),  # A repeat exists, but the window is incomplete.
+        ('feb-repeat', '2026-03-03T00:00:00'),
+        ('jan-exact', '2026-01-20T12:00:00'),
+        ('jan-late', '2026-01-20T12:00:00'),
+        ('jan-late', '2026-02-19T12:00:01'),  # One second outside the window.
+        ('feb-repeat', '2026-02-01T00:00:00'),
+        ('feb-repeat', '2026-02-02T00:00:00'),  # Two repeats still count as one customer.
+        ('feb-early', '2026-02-01T10:00:00'),
+        ('feb-early', '2026-02-07T10:00:00'),
+        ('feb-single', '2026-02-01T00:00:00'),
+        ('feb-short', '2026-02-02T00:00:00'),  # Day 30 ends at the exclusive observation cut.
+    )
+    complete_through = date(2026, 3, 3)
+
+    # Compute the oracle from raw UTC datetime histories, before executing any SQL.
+    history = defaultdict(list)
+    for actor, timestamp in payments:
+        instant = datetime.fromisoformat(timestamp).replace(tzinfo=timezone.utc)
+        if instant.date() <= complete_through:
+            history[actor].append(instant)
+    eligible: dict[str, set[str]] = defaultdict(set)
+    repeated: dict[str, set[str]] = defaultdict(set)
+    for actor, instants in history.items():
+        first, *later = sorted(instants)
+        month = first.strftime('%Y-%m')
+        eligible_actors = eligible[month]  # Retain months with no eligible customers.
+        if (first + timedelta(days=30)).date() <= complete_through:
+            eligible_actors.add(actor)
+            if any(timedelta(0) < paid_at - first <= timedelta(days=30) for paid_at in later):
+                repeated[month].add(actor)
+    expected = tuple(
+        (month, len(repeated[month]), len(actors), Fraction(len(repeated[month]), len(actors)) if actors else None)
+        for month, actors in sorted(eligible.items())
+    )
+    # Anchor both independently counted cohorts, including the boundary actors.
+    assert expected == (('2026-01', 1, 2, Fraction(1, 2)), ('2026-02', 2, 3, Fraction(2, 3)))
+    assert repeated['2026-01'] == {'jan-exact'} and 'feb-short' not in eligible['2026-02']
+
+    # Run the existing end-to-end SQL and summarizer on those same original payments.
+    with _synthetic_recurrence_db((actor, 'order_paid', timestamp) for actor, timestamp in payments) as db:
+        monthly = recurrence.run_local_monthly_repurchase(
+            db, _load(_example()), 'repurchase_30d', complete_through=complete_through)
+    actual = tuple((month, ratio.numerator, ratio.denominator, ratio.value) for month, ratio in monthly)
+    assert actual == expected
+    assert all(type(value) is Fraction for _, _, _, value in actual)
+    print(f'independent expected={expected!r}; actual={actual!r}')
