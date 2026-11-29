@@ -1,4 +1,5 @@
 """Roll up only independently checked synthetic UTC daily COUNT/SUM rows."""
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import date
 from typing import Literal
@@ -25,7 +26,7 @@ def summarize_synthetic_monthly_additive(
     config, name: str, events: tuple[_Event, ...],
 ) -> tuple[SyntheticMonthlyAdditive, ...]:
     """Validate raw synthetic events before returning additive monthly totals."""
-    return _roll_up(_checked_daily_rows(config, name, events))
+    return _checked_roll_up(_checked_daily_rows(config, name, events))
 
 
 def _checked_daily_rows(config, name: str, events: tuple[_Event, ...]) -> tuple[_DailyRow, ...]:
@@ -54,6 +55,23 @@ def _roll_up(rows: tuple[_DailyRow, ...]) -> tuple[SyntheticMonthlyAdditive, ...
                  for month, rows in sorted(by_month.items()))
 
 
+def _checked_roll_up(rows: tuple[_DailyRow, ...]) -> tuple[SyntheticMonthlyAdditive, ...]:
+    # Accumulate the expected measures directly from validated ISO UTC day keys.
+    # Do not use the rollup's month buckets or any returned value as an expectation.
+    counts: Counter[str] = Counter()
+    amounts: Counter[str] = Counter()
+    for day, count, amount in rows:
+        month = day[:7]
+        counts[month] += count
+        amounts[month] += amount
+    expected = tuple((month + '-01', counts[month], amounts[month]) for month in sorted(counts))
+    result = _roll_up(rows)
+    actual = tuple((row.month.isoformat(), row.event_count, row.amount_minor_sum) for row in result)
+    if actual != expected:
+        raise ValueError('monthly_additive_daily_totals_mismatch')
+    return result
+
+
 def summarize_synthetic_monthly_additive_with_coverage(
     config, name: str, events: tuple[_Event, ...], *, observed_from: date, observed_until: date,
 ) -> tuple[SyntheticMonthlyAdditiveCoverage, ...]:
@@ -65,4 +83,4 @@ def summarize_synthetic_monthly_additive_with_coverage(
                              reason='daily_row_outside_observation')
     return tuple(SyntheticMonthlyAdditiveCoverage(
         row.month, row.event_count, row.amount_minor_sum, observation.is_partial(row.month),
-    ) for row in _roll_up(rows))
+    ) for row in _checked_roll_up(rows))

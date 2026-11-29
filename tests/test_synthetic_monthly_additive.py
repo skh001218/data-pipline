@@ -6,7 +6,7 @@ from datetime import date
 import pytest
 
 from generalization.cli import _load
-from generalization.source_v2 import daily_aggregate_candidate
+from generalization.source_v2 import daily_aggregate_candidate, monthly_additive
 from generalization.source_v2.monthly_additive import (
     summarize_synthetic_monthly_additive,
     summarize_synthetic_monthly_additive_with_coverage,
@@ -93,3 +93,38 @@ def test_out_of_range_events_are_rejected_not_clipped(start, end):
             _load(SYNTHETIC), 'daily_event_totals', _EVENTS, observed_from=start, observed_until=end,
         )
     print(f'[{start}, {end}): {error.value}; no monthly result')
+
+
+@pytest.mark.parametrize(('count_move', 'amount_move'), [(1, 25), (1, 0), (0, 25)])
+def test_monthly_rollup_rejects_cross_month_transfers(monkeypatch, count_move, amount_move):
+    config = _load(SYNTHETIC)
+    name = 'daily_event_totals'
+    bounds = {'observed_from': date(2026, 1, 31), 'observed_until': date(2026, 2, 4)}
+    plain = summarize_synthetic_monthly_additive(config, name, _EVENTS)
+    partial = summarize_synthetic_monthly_additive_with_coverage(config, name, _EVENTS, **bounds)
+    normal = [(row.event_count, row.amount_minor_sum) for row in plain]
+    assert normal == [(2, 100), (2, 0)]
+    assert [(row.month, row.event_count, row.amount_minor_sum) for row in plain] == [
+        (row.month, row.event_count, row.amount_minor_sum) for row in partial
+    ]
+    assert [row.partial_period for row in partial] == [True, True]
+    original_roll_up = monthly_additive._roll_up
+
+    def shifted(rows):
+        # Only the computed monthly output is changed; leave validated daily rows intact.
+        jan, feb = original_roll_up(rows)
+        mutated = (
+            replace(jan, event_count=jan.event_count - count_move, amount_minor_sum=jan.amount_minor_sum - amount_move),
+            replace(feb, event_count=feb.event_count + count_move, amount_minor_sum=feb.amount_minor_sum + amount_move),
+        )
+        shifted_values = [(row.event_count, row.amount_minor_sum) for row in mutated]
+        assert tuple(map(sum, zip(*shifted_values))) == tuple(map(sum, zip(*normal))) == (4, 100)
+        print(f'normal={normal}; shifted={shifted_values}; unchanged global totals=(4, 100)')
+        return mutated
+
+    monkeypatch.setattr(monthly_additive, '_roll_up', shifted)
+    with pytest.raises(ValueError, match='^monthly_additive_daily_totals_mismatch$') as plain_error:
+        summarize_synthetic_monthly_additive(config, name, _EVENTS)
+    with pytest.raises(ValueError, match='^monthly_additive_daily_totals_mismatch$') as partial_error:
+        summarize_synthetic_monthly_additive_with_coverage(config, name, _EVENTS, **bounds)
+    print(f'plain={plain_error.value}; partial={partial_error.value}; no monthly result')
