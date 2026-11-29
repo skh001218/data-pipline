@@ -47,6 +47,22 @@ def _period_in_scope(period, grain, scope):
         raise ValueError('rank_period_outside_scope_or_grain')
 
 
+def _execute_rank(model, rows):
+    """검증된 합성 원시만 메모리에서 기존 SQL·params·검사로 실행한다."""
+    with closing(sqlite3.connect(':memory:')) as db:
+        db.execute('create temp table synthetic_rank_events '
+                   '(event_id text primary key, object_id text not null)')
+        db.executemany('insert into temp.synthetic_rank_events values (?, ?)',
+                       ((event_id, object_id) for event_id, object_id, _ in rows))
+        ranked = tuple(db.execute(model.sql, model.params).fetchall())
+        db.execute('create temp table synthetic_rank_results '
+                   '(object_id text, event_count integer, object_rank)')
+        db.executemany('insert into temp.synthetic_rank_results values (?, ?, ?)', ranked)
+        if db.execute(model.rank_check_sql, model.params).fetchall():
+            raise ValueError('synthetic_rank_check_failed')
+        return ranked
+
+
 def refresh_synthetic_object_rank(
     config, name, period_inputs, prior_rows, *, grain, scope, scope_confirmed,
     events, versions, changes, confirmed_event_times, changed_product_keys, key_verified,
@@ -142,18 +158,7 @@ def refresh_synthetic_object_rank(
         refreshed = {}
         for period, rows in selected.items():
             # 기간마다 별도 메모리 연결을 열고 원본 SQL·params·검사를 그대로 사용한다.
-            with closing(sqlite3.connect(':memory:')) as db:
-                db.execute('create temp table synthetic_rank_events '
-                           '(event_id text primary key, object_id text not null)')
-                db.executemany('insert into temp.synthetic_rank_events values (?, ?)',
-                               ((event_id, object_id) for event_id, object_id, _ in rows))
-                ranked = tuple(db.execute(model.sql, model.params).fetchall())
-                db.execute('create temp table synthetic_rank_results '
-                           '(object_id text, event_count integer, object_rank)')
-                db.executemany('insert into temp.synthetic_rank_results values (?, ?, ?)', ranked)
-                if db.execute(model.rank_check_sql, model.params).fetchall():
-                    raise ValueError('synthetic_rank_check_failed')
-                refreshed[period] = ranked
+            refreshed[period] = _execute_rank(model, rows)
         # 모든 기간이 성공한 뒤에만 전체 후보를 조립한다.
         candidate = dict(prior_rows)
         candidate.update(refreshed)
