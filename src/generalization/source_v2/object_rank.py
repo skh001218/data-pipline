@@ -23,6 +23,11 @@ class SyntheticObjectRank:
     execution_ready: bool = False
     definition_identity: MartDefinitionIdentity | None = None
 
+    @property
+    def rank_check_sql(self) -> str:
+        """Return a check for caller-materialized rows; bind it with the same params."""
+        return _RANK_CHECK_SQL
+
 
 _TABLE = 'synthetic_rank_events'
 _TABLE_CONTRACT = {'role': 'event_stream', 'key': 'event_id', 'time': 'event_ts_utc',
@@ -62,4 +67,21 @@ from temp."synthetic_rank_events"
 group by "object_id" collate binary
 order by "object_rank"
 limit ?
+"""
+
+
+# Return independent violations over the caller's materialized synthetic rank rows.
+# Distinct integer ranks with endpoints 1 and row_count must fill that interval.
+_RANK_CHECK_SQL = """-- Synthetic SQLite only; bind the same top_n as the rank query.
+with stats as (
+    select count(*) as row_count, count(distinct "object_rank") as distinct_ranks,
+           min("object_rank") as first_rank, max("object_rank") as last_rank,
+           count(case when typeof("object_rank") = 'integer' then 1 end) as integer_ranks
+    from temp."synthetic_rank_results"
+)
+select 'rank_not_contiguous' as violation from stats
+where row_count > 0 and (integer_ranks <> row_count or distinct_ranks <> row_count
+                        or first_rank <> 1 or last_rank <> row_count)
+union all
+select 'rank_limit_exceeded' from stats where row_count > ?
 """
