@@ -1,11 +1,13 @@
 """Generate the pinned v19 first-payment recurrence for one synthetic SQLite input."""
 from calendar import monthrange
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
+from sqlite3 import connect
 from typing import TYPE_CHECKING
 
 from .aggregate_ratio import AggregateRatio, divide_aggregates
+from .event_time_join_local import _MAX_FIXTURE_ROWS
 from .validator import assess_safety
 
 if TYPE_CHECKING:
@@ -67,11 +69,16 @@ def generate_repurchase(config, name: str, *, complete_through: date | None = No
     history. The executable binding never infers either from event timestamps.
     """
     model = generate_repurchase_preview(config, name)
+    end_s = _repurchase_observation_end(complete_through)
+    return SyntheticRepurchase(model.name, model.sql, (end_s, model.window_days), dialect=model.dialect)
+
+
+def _repurchase_observation_end(complete_through: date | None) -> int:
+    """Bind the exclusive UTC midnight after the caller's last complete day."""
     if type(complete_through) is not date or complete_through == date.max:
         raise ValueError('observation_end_unconfirmed')
     midnight = complete_through + timedelta(days=1)
-    end_s = (midnight - _EPOCH).days * _SECONDS_PER_DAY
-    return SyntheticRepurchase(model.name, model.sql, (end_s, model.window_days), dialect=model.dialect)
+    return (midnight - _EPOCH).days * _SECONDS_PER_DAY
 
 
 # Column order of the existing customer-level SELECT.
@@ -160,17 +167,97 @@ def _partial_cohort_month(month: str, bounds: tuple[datetime, datetime] | None) 
     return start > first or end.date() <= last_day
 
 
-# Fixture timestamps are whole UTC Unix seconds. This query does not map source
-# records: only already-normalized order_paid events enter the cohort.
-_SQL = """-- Synthetic SQLite only. The observation end is bound and exclusive.
-with bounds(observation_end, window_days) as (values (?, ?)),
-paid as (
-    select actor_id, event_epoch_s from temp."synthetic_recurrence_events"
+# Both local entry points use the same paid-event filter, first-payment minimum and UTC month expression.
+_RECURRENCE_TABLE = 'temp."synthetic_recurrence_events"'
+_COHORT_MONTH = "strftime('%Y-%m', first_at, 'unixepoch')"
+_FIRST_PAID_CTES = """paid as (
+    select actor_id, event_epoch_s from {source}
     where action = 'order_paid' and event_epoch_s < (select observation_end from bounds)
 ), first_paid as (
     select actor_id, min(event_epoch_s) as first_at
     from paid group by actor_id
-), windows as (
+)"""
+
+
+def select_synthetic_repurchase_refresh_months(
+    before: Mapping[str, tuple[int, ...] | None],
+    after: Mapping[str, tuple[int, ...] | None],
+    *,
+    complete_through: date | None = None,
+) -> tuple[str, ...]:
+    """Return cohort months affected by confirmed changes to normalized order_paid histories.
+
+    Each supplied actor needs complete history on both sides through the same
+    caller-attested UTC day, including pre-first history. An explicit empty
+    tuple attests absence; a missing key or None does not. Nothing is written.
+    """
+    end_s = _repurchase_observation_end(complete_through)
+    if len(before) > _MAX_FIXTURE_ROWS or len(after) > _MAX_FIXTURE_ROWS:
+        raise ValueError('synthetic_fixture_limit')
+    if before.keys() != after.keys():
+        raise ValueError('repurchase_history_unconfirmed')
+    earlier_events = _payment_fixture(before)
+    later_events = _payment_fixture(after)
+
+    # Read only from bound VALUES in private synthetic SQLite; no ratio or repeat window is evaluated.
+    connection = connect(':memory:')
+    try:
+        earlier = _observed_payments(connection, end_s, earlier_events)
+        later = _observed_payments(connection, end_s, later_events)
+    finally:
+        connection.close()
+    targets: set[str] = set()
+    for actor in earlier.keys() | later.keys():
+        old, new = earlier.get(actor), later.get(actor)
+        # Repeat-payment changes can affect the old cohort even when first payment stays put.
+        if old != new:
+            targets.update(item[0] for item in (old, new) if item is not None)
+    return tuple(sorted(targets))
+
+
+def _payment_fixture(histories: Mapping[str, tuple[int, ...] | None]) -> list[tuple[str, int]]:
+    """Validate explicit synthetic whole-second histories before selecting any targets."""
+    rows: list[tuple[str, int]] = []
+    first_second = (date.min - _EPOCH).days * _SECONDS_PER_DAY
+    for actor, history in histories.items():
+        if history is None:
+            raise ValueError('repurchase_history_unconfirmed')
+        if type(actor) is not str or not actor or type(history) is not tuple:
+            raise ValueError('invalid_repurchase_history')
+        if len(rows) + len(history) > _MAX_FIXTURE_ROWS:
+            raise ValueError('synthetic_fixture_limit')
+        for second in history:
+            if type(second) is not int or not first_second <= second <= _LAST_UTC_SECOND:
+                raise ValueError('invalid_repurchase_history')
+            rows.append((actor, second))
+    return rows
+
+
+def _observed_payments(
+    connection: 'Connection', end_s: int, events: list[tuple[str, int]],
+) -> dict[str, tuple[str, set[int]]]:
+    """Pair the shared first-payment cohort with each actor's observed timestamps."""
+    if not events:
+        return {}
+    # Only placeholder count is interpolated; actor IDs and times remain bound parameters.
+    slots = ', '.join("(?, 'order_paid', ?)" for _ in events)
+    sql = f"""with bounds(observation_end) as (values (?)),
+fixture(actor_id, action, event_epoch_s) as (values {slots}),
+{_FIRST_PAID_CTES.format(source='fixture')}
+select paid.actor_id, {_COHORT_MONTH}, paid.event_epoch_s
+from paid join first_paid using (actor_id)"""
+    params = (end_s, *(value for event in events for value in event))
+    observed: dict[str, tuple[str, set[int]]] = {}
+    for actor, month, second in connection.execute(sql, params):
+        observed.setdefault(actor, (month, set()))[1].add(second)
+    return observed
+
+
+# Fixture timestamps are whole UTC Unix seconds. This query does not map source
+# records: only already-normalized order_paid events enter the cohort.
+_SQL = f"""-- Synthetic SQLite only. The observation end is bound and exclusive.
+with bounds(observation_end, window_days) as (values (?, ?)),
+{_FIRST_PAID_CTES.format(source=_RECURRENCE_TABLE)}, windows as (
     select actor_id, first_at, first_at + (select window_days from bounds) * 86400 as last_at
     from first_paid
 ), outcomes as (
@@ -184,7 +271,7 @@ paid as (
            end as repeated
     from windows w
 )
-select actor_id, strftime('%Y-%m', first_at, 'unixepoch') as cohort_month,
+select actor_id, {_COHORT_MONTH} as cohort_month,
        repeated is not null as denominator_eligible, repeated,
        case when repeated is null then 'observation_insufficient'
             when repeated = 1 then 'repeated' else 'not_repeated' end as recurrence_status
