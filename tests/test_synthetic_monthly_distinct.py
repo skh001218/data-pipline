@@ -1,8 +1,10 @@
 """Prove monthly raw deduplication is not the sum of daily distinct counts."""
+from collections import Counter
 from datetime import date
 
 import pytest
 
+from generalization.source_v2 import monthly_distinct
 from generalization.source_v2.grain_decision import decide_grain
 from generalization.source_v2.monthly_distinct import count_synthetic_monthly_distinct
 
@@ -26,3 +28,29 @@ def test_monthly_distinct_recalculates_from_raw_rows():
     # An unbound key is outside this fixture contract, not an implicit ignore/group rule.
     with pytest.raises(ValueError, match='^synthetic_distinct_key_required$'):
         count_synthetic_monthly_distinct(rows + ((jan2, ''),))
+
+
+def test_monthly_distinct_rejects_a_local_excess_even_if_global_total_fits(monkeypatch):
+    jan, feb = date(2026, 1, 1), date(2026, 2, 1)
+    rows = ((jan, 'a'), (date(2026, 1, 2), 'a'), (date(2026, 1, 3), 'b'), (feb, 'a'))
+    range_args = {'observed_from': jan, 'observed_until': date(2026, 3, 1)}
+    normal = count_synthetic_monthly_distinct(rows)
+    covered = monthly_distinct.count_synthetic_monthly_distinct_with_coverage(rows, **range_args)
+    assert normal == ((jan, 2), (feb, 1))
+    assert [(row.month, row.distinct_count, row.partial_period) for row in covered] == [
+        (jan, 2, False), (feb, 1, False),
+    ]
+    raw_counts = Counter(day.replace(day=1) for day, _ in rows)
+    print(f'normal: raw rows={list(raw_counts.values())}; distinct={[count for _, count in normal]}')
+
+    # Mutate only February's computed count, before either public function returns it.
+    mutated = (normal[0], (feb, raw_counts[feb] + 1))
+    assert mutated[1][1] > raw_counts[feb] and sum(count for _, count in mutated) <= len(rows)
+    monkeypatch.setattr(monthly_distinct, '_monthly_counts', lambda _keys: mutated)
+    print(f'mutated: distinct={[count for _, count in mutated]}; '
+          f'total distinct={sum(count for _, count in mutated)}, total raw={len(rows)}')
+    with pytest.raises(ValueError, match='^monthly_distinct_exceeds_raw_count$') as plain_error:
+        count_synthetic_monthly_distinct(rows)
+    with pytest.raises(ValueError, match='^monthly_distinct_exceeds_raw_count$') as coverage_error:
+        monthly_distinct.count_synthetic_monthly_distinct_with_coverage(rows, **range_args)
+    print(f'plain={plain_error.value}; coverage={coverage_error.value}; no monthly result')

@@ -1,9 +1,10 @@
 """Return monthly distinct counts directly from synthetic UTC-dated rows."""
+from collections import Counter
 from dataclasses import dataclass
 from datetime import date
 
 from .grain_decision import decide_grain
-from .month_window_boundary import UTCObservationRange
+from .month_window_boundary import UTCObservationRange, utc_month_start
 
 
 def count_synthetic_monthly_distinct(
@@ -16,12 +17,23 @@ def count_synthetic_monthly_distinct(
 
     # Deduplicate within the target month, not separately by day. Never emit raw keys.
     keys_by_month: dict[date, set[str]] = {}
+    raw_counts: Counter[date] = Counter()
     for utc_day, key in rows:
-        if type(utc_day) is not date:
-            raise ValueError('synthetic_utc_day_required')
+        month = utc_month_start(utc_day)
         if type(key) is not str or not key:
             raise ValueError('synthetic_distinct_key_required')
-        keys_by_month.setdefault(utc_day.replace(day=1), set()).add(key)
+        keys_by_month.setdefault(month, set()).add(key)
+        raw_counts[month] += 1
+
+    # Compare the computed counts to source multiplicity for each UTC month before returning.
+    result = _monthly_counts(keys_by_month)
+    if any(count > raw_counts[month] for month, count in result):
+        raise ValueError('monthly_distinct_exceeds_raw_count')
+    return result
+
+
+def _monthly_counts(keys_by_month: dict[date, set[str]]) -> tuple[tuple[date, int], ...]:
+    # Preserve the sorted monthly output without exposing its raw keys.
     return tuple((month, len(keys)) for month, keys in sorted(keys_by_month.items()))
 
 
