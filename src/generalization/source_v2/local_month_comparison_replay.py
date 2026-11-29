@@ -1,5 +1,7 @@
 """확인된 전체 합성 원본으로 전월 대비 증분 결과를 읽기 전용 재검증한다."""
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, fields
 from datetime import date
 from typing import Literal
@@ -7,6 +9,7 @@ from typing import Literal
 from .daily_aggregate import generate_daily_aggregate
 from .daily_aggregate_candidate import prepare_daily_aggregate
 from .event_time_join_local import _MAX_FIXTURE_ROWS
+from .month_window_boundary import UTCObservationRange
 from .object_rank import MartDefinitionIdentity
 from .previous_period_change import SyntheticMonthChange, compare_synthetic_month_amount
 
@@ -18,6 +21,32 @@ class SyntheticMonthComparisonReplay:
     month_utc: date
     status: Literal['matched_offline', 'mismatch_offline', 'missing_incremental']
     differing_fields: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class _FullReplay:
+    """동일 실행이 실제 재구축한 정의와 명시 UTC 범위 및 전체 행이다."""
+
+    definition_identity: MartDefinitionIdentity
+    period: UTCObservationRange
+    observation_scope: UTCObservationRange
+    rows: tuple[SyntheticMonthChange, ...]
+
+
+# 기존 공개 대조 seam을 유지하며 중첩 실행과 예외에도 수집 상태를 복원한다.
+_FULL_REPLAY_CAPTURE: ContextVar[list[_FullReplay] | None] = ContextVar(
+    'synthetic_month_comparison_full_replay', default=None,
+)
+
+
+@contextmanager
+def _capture_full_replay() -> Iterator[list[_FullReplay]]:
+    captured: list[_FullReplay] = []
+    token = _FULL_REPLAY_CAPTURE.set(captured)
+    try:
+        yield captured
+    finally:
+        _FULL_REPLAY_CAPTURE.reset(token)
 
 
 def _valid_range(start: date | None, end: date | None, *, monthly: bool = False) -> bool:
@@ -98,6 +127,8 @@ def replay_synthetic_month_comparison(
     rows = tuple(incremental.get(month, absent) for month in months)
     if any(row is not absent and not isinstance(row, SyntheticMonthChange) for row in rows):
         return None
+    captured = _FULL_REPLAY_CAPTURE.get()
+    full_rows: list[SyntheticMonthChange] = []
     reports = []
     try:
         for month, row in zip(months, rows):
@@ -105,6 +136,8 @@ def replay_synthetic_month_comparison(
                 daily, month_utc=month,
                 observed_from=full_observed_from, observed_until=full_observed_until,
             )
+            if captured is not None:
+                full_rows.append(full)
             if row is absent:
                 reports.append(SyntheticMonthComparisonReplay(month, 'missing_incremental'))
                 continue
@@ -117,4 +150,10 @@ def replay_synthetic_month_comparison(
     except ValueError:
         # 뒤늦은 계산 거부에도 중간 진단이나 후보를 노출하지 않는다.
         return None
+    if captured is not None:
+        # 모든 월 계산과 대조가 성공한 실행에서만 정확한 행 객체를 tuple로 고정한다.
+        captured.append(_FullReplay(
+            daily.definition_identity, UTCObservationRange(full_result_from, full_result_until),
+            UTCObservationRange(full_observed_from, full_observed_until), tuple(full_rows),
+        ))
     return tuple(reports)
