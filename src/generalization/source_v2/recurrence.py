@@ -1,7 +1,8 @@
 """Generate the pinned v19 first-payment recurrence for one synthetic SQLite input."""
+from calendar import monthrange
 from collections.abc import Iterable
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import TYPE_CHECKING
 
 from .aggregate_ratio import AggregateRatio, divide_aggregates
@@ -94,6 +95,44 @@ def run_local_monthly_repurchase(
         return summarize_monthly_repurchase(cursor)
     finally:
         cursor.close()
+
+
+@dataclass(frozen=True)
+class MonthlyRepurchaseCoverage:
+    month: str
+    ratio: AggregateRatio
+    partial_period: bool | None  # None means the caller did not attest a range.
+
+
+def run_local_monthly_repurchase_with_coverage(
+    connection: 'Connection', config, name: str, *, complete_through: date | None = None,
+    confirmed_utc_range: tuple[datetime, datetime] | None = None,
+) -> tuple[MonthlyRepurchaseCoverage, ...]:
+    """Annotate existing results with caller-attested UTC coverage [start, end).
+
+    This range is metadata only. It is not inferred from the events and is
+    independent of complete_through, which controls customer eligibility.
+    """
+    if confirmed_utc_range is not None:
+        start, end = confirmed_utc_range
+        if any(not isinstance(bound, datetime) or bound.utcoffset() != timedelta(0)
+               for bound in (start, end)) or start >= end:
+            raise ValueError('invalid_repurchase_coverage')
+        confirmed_utc_range = (start.astimezone(timezone.utc), end.astimezone(timezone.utc))
+    return tuple(
+        MonthlyRepurchaseCoverage(month, ratio, _partial_cohort_month(month, confirmed_utc_range))
+        for month, ratio in run_local_monthly_repurchase(connection, config, name, complete_through=complete_through)
+    )
+
+
+def _partial_cohort_month(month: str, bounds: tuple[datetime, datetime] | None) -> bool | None:
+    if bounds is None:
+        return None
+    start, end = bounds
+    first = datetime.fromisoformat(f'{month}-01').replace(tzinfo=timezone.utc)
+    last_day = first.date().replace(day=monthrange(first.year, first.month)[1])
+    # An exclusive end anywhere on the last day does not cover that full day.
+    return start > first or end.date() <= last_day
 
 
 # Fixture timestamps are whole UTC Unix seconds. This query does not map source

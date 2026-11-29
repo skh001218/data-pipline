@@ -140,3 +140,34 @@ def test_local_repurchase_rejects_mutated_customer_before_return(recurrence_db):
             recurrence_db, _load(_example()), 'repurchase_30d', complete_through=date(2026, 2, 1))
     assert mutated == [('short', '2026-01', 1, None, 'observation_insufficient')]
     print(f'local customer mutation: {mutated[0]!r}: {exc.value}; no result returned')
+
+
+def test_local_repurchase_calendar_coverage_is_independent(recurrence_db):
+    cfg = _load(_example())
+    cut = date(2026, 2, 1)
+    # Endpoints are caller-attested UTC coverage, not event extrema or the repeat cut.
+    month_start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    month_end = datetime(2026, 2, 1, tzinfo=timezone.utc)
+    partial_end = datetime(2026, 1, 31, 23, 59, 59, tzinfo=timezone.utc)
+    expected = (('2026-01', AggregateRatio(1, 3, Fraction(1, 3))),)
+    assert recurrence.run_local_monthly_repurchase(
+        recurrence_db, cfg, 'repurchase_30d', complete_through=cut) == expected
+    for bounds, partial in (((month_start, month_end), False),
+                            ((month_start, partial_end), True), (None, None)):
+        result = recurrence.run_local_monthly_repurchase_with_coverage(
+            recurrence_db, cfg, 'repurchase_30d', complete_through=cut,
+            confirmed_utc_range=bounds)
+        assert tuple((row.month, row.ratio) for row in result) == expected
+        assert result[0].partial_period is partial
+        print(f'{result[0].month}: {result[0].ratio!r}; partial_period={partial!r}')
+
+
+def test_local_repurchase_does_not_trust_invalid_coverage(recurrence_db):
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    end = datetime(2026, 2, 1, tzinfo=timezone.utc)
+    # Invalid clock/range inputs are never promoted to confirmed coverage.
+    for bounds in ((start.replace(tzinfo=None), end), (end, start)):
+        with pytest.raises(ValueError, match='^invalid_repurchase_coverage$'):
+            recurrence.run_local_monthly_repurchase_with_coverage(
+                recurrence_db, _load(_example()), 'repurchase_30d',
+                complete_through=date(2026, 2, 1), confirmed_utc_range=bounds)
