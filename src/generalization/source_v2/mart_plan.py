@@ -122,11 +122,14 @@ def preview_marts(config, validation):
                      unresolved=unresolved)
         if dims:
             entry['checks_required'].append('join_path_and_multiplicity')
-        # Only render the donor's fixed daily fixture, after full-config validation.
-        if dims or mart['grains'] != ['day']:
+        # Admit only fixed, single-grain fixtures after full-config validation.
+        if dims or mart['grains'] not in (['day'], ['month']):
             continue
+        monthly = mart['grains'] == ['month']
+        generator = (daily_aggregate._generate_daily_fixture_for_monthly_rollup if monthly
+                     else daily_aggregate.generate_daily_aggregate)
         try:
-            daily = daily_aggregate.generate_daily_aggregate(config, mart['name'])
+            daily = generator(config, mart['name'])
         except ValueError:
             continue
         identity = object_rank.MartDefinitionIdentity(config['source_id'], mart['name'],
@@ -134,6 +137,17 @@ def preview_marts(config, validation):
         if (daily.name != mart['name'] or daily.definition_identity != identity
                 or daily.dialect != 'sqlite' or daily.execution_ready is not False):
             unresolved.append({'path': path, 'reason': 'generated_definition_mismatch'})
+            continue
+        if monthly:
+            # The internal daily SQL is not a monthly query. List only checks that
+            # the local candidate actually performs, and do not run them here.
+            entry['checks_required'].extend([
+                'synthetic_daily_grain_unique',
+                'synthetic_daily_totals_match_raw_events',
+                'synthetic_monthly_count_matches_daily',
+                'synthetic_monthly_amount_matches_daily',
+            ])
+            entry.update(checks_status='not_run', definition_identity=asdict(identity))
             continue
         entry.update(generated_sql=daily.sql, definition_identity=asdict(identity),
                      generated_sql_dialect=daily.dialect, generated_sql_scope='synthetic_only')
