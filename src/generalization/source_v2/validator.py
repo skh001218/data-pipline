@@ -1,4 +1,5 @@
 """오프라인 계약 조각 검증기. validate는 입력 변경과 외부 입출력을 하지 않는다."""
+from datetime import date
 from hashlib import sha256
 import json
 import math
@@ -75,6 +76,18 @@ def _check(value, schema, path):
     return errors
 
 
+def _mart_period_error(value: str) -> str | None:
+    # Validate the wire format and calendar order only, without choosing query boundaries.
+    match = re.fullmatch(r'([0-9]{4}-[0-9]{2}-[0-9]{2})\.\.([0-9]{4}-[0-9]{2}-[0-9]{2})', value)
+    if match is None:
+        return 'invalid_mart_period_format'
+    try:
+        start, end = (date.fromisoformat(part) for part in match.groups())
+    except ValueError:
+        return 'invalid_mart_period_date'
+    return 'mart_period_reversed' if start > end else None
+
+
 def validate(config):
     # 반환값은 키 경로와 이유뿐이며 입력값을 출력하지 않는다.
     errors = _check(config, SCHEMA, '')
@@ -93,6 +106,8 @@ def validate(config):
             for table, spec in config['tables'].items()
             for column, policy in spec.get('pii', {}).items() if policy == 'keep'}
     for i, mart in enumerate(config.get('marts', [])):
+        if 'period' in mart and (reason := _mart_period_error(mart['period'])) is not None:
+            errors.append({'path': f'marts[{i}].period', 'reason': reason})
         for j, dimension in enumerate(mart.get('by', [])):
             if dimension in kept:
                 errors.append({'path': f'marts[{i}].by[{j}]',

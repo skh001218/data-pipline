@@ -41,6 +41,10 @@ def preview_marts(config, validation):
         entry = {'name': mart['name'], 'op': mart['op'], 'status': 'operator_not_planned',
                  'execution_ready': False, 'join_path': None, 'generated_sql': None}
         result['marts'].append(entry)
+        # No current renderer binds this calendar span to its SQL or its checks.
+        if 'period' in mart:
+            entry['unresolved'] = [{'path': f'{path}.period', 'reason': 'mart_period_not_supported'}]
+            continue
         if mart['op'] == 'sequence':
             # Let the existing generator decide which declarations it can render.
             try:

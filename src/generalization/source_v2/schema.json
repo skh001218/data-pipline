@@ -314,6 +314,9 @@
               ]
             }
           },
+          "period": {
+            "type": "string"
+          },
           "by": {
             "type": "array",
             "items": {
