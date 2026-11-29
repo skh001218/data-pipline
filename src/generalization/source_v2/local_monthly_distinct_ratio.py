@@ -2,12 +2,15 @@
 from collections.abc import Mapping
 from datetime import date
 from decimal import Decimal
+from pathlib import Path
+from typing import Literal
 
 from .event_refresh_periods import SyntheticEventRefreshPeriods
 from .event_time_join_local import _MAX_FIXTURE_ROWS
 from .local_daily_ratio import SyntheticMonthlyRatio, refresh_synthetic_monthly_ratio
 from .month_window_boundary import utc_month_start
 from .monthly_distinct import count_synthetic_monthly_distinct
+from .refresh_overlap import run_synthetic_refresh_once
 
 
 _RawKeys = tuple[tuple[date, str], ...]
@@ -78,6 +81,30 @@ def refresh_synthetic_monthly_arpu(
         revenues[month] = _whole_month_revenue(month, revenue_rows)
         users[month] = _whole_month_distinct(month, user_rows)
     return refresh_synthetic_monthly_ratio(plan, revenues, users, proportion=False)
+
+
+def refresh_synthetic_monthly_arpu_once(
+    plan: SyntheticEventRefreshPeriods,
+    revenue_months: Mapping[date, _RevenueRows | None],
+    user_months: Mapping[date, _RawKeys | None],
+    *,
+    scratch: Path,
+    mart_id: str,
+) -> tuple[Literal["ran_offline", "skipped_overlap"], tuple[SyntheticMonthlyRatio, ...] | None]:
+    """Try a refresh under the caller's private per-mart lock; do not apply its rows.
+
+    The lock outcome is separate from the original refresh result. A skipped
+    call has no rows; a run returns the original rows or None and propagates errors.
+    """
+    rows: tuple[SyntheticMonthlyRatio, ...] | None = None
+
+    def refresh() -> None:
+        nonlocal rows
+        # Keep all calculation and both input reads behind the existing lock.
+        rows = refresh_synthetic_monthly_arpu(plan, revenue_months, user_months)
+
+    status = run_synthetic_refresh_once(scratch, mart_id, refresh)
+    return status, rows
 
 
 def _whole_month_revenue(month: date, rows: _RevenueRows | None) -> Decimal | None:
