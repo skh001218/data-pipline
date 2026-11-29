@@ -4,6 +4,7 @@ from datetime import date
 from fractions import Fraction
 
 from .grain_decision import decide_grain
+from .mart_candidate_gate import FailedMartCandidate, gate_candidate_grain
 from .month_window_boundary import UTCObservationRange, utc_month_start
 
 
@@ -31,6 +32,18 @@ def summarize_synthetic_monthly_numeric(
         if type(value) is not int:
             raise ValueError('synthetic_integer_value_required')
         values_by_month.setdefault(month, []).append(value)
+    result = _monthly_statistics(values_by_month)
+    # Both public queries share this output-grain check before returning any rows.
+    verdict = gate_candidate_grain(
+        tuple((row.month.isoformat(),) for row in result), on_unique=lambda _keys: result,
+    )
+    if isinstance(verdict, FailedMartCandidate):
+        raise ValueError(verdict.reason)
+    return verdict
+
+
+def _monthly_statistics(values_by_month: dict[date, list[int]]) -> tuple[MonthlyNumeric, ...]:
+    # Materialize the existing exact statistics and order before checking the result keys.
     return tuple(MonthlyNumeric(month, Fraction(sum(values), len(values)), min(values), max(values))
                  for month, values in sorted(values_by_month.items()))
 
