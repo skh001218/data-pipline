@@ -1,7 +1,7 @@
 """Evaluate only the confirmed UTC months in a synthetic comparison plan."""
 from calendar import monthrange
 from collections.abc import Mapping
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Literal
@@ -47,6 +47,30 @@ def refresh_synthetic_month_comparison(
     candidate or partial rows returned. Neither acceptance nor refusal mutates
     prior or applies, saves, or publishes the candidate.
     """
+    selection = _select_synthetic_month_comparison(
+        plan, daily, result_from=result_from, result_until=result_until,
+        observed_from=observed_from, observed_until=observed_until,
+    )
+    if selection is None:
+        return None
+    return _refresh_selected_month_comparison(selection, daily, prior)
+
+
+@dataclass(frozen=True)
+class _MonthComparisonSelection:
+    """원본과 prior를 읽지 않는 검증·대상 선정 결과다."""
+
+    plan: SyntheticEventRefreshPeriods
+    months: tuple[date, ...]
+    scope: UTCObservationRange
+
+
+def _select_synthetic_month_comparison(
+    plan: SyntheticEventRefreshPeriods, daily: DailyAggregateCandidate, *,
+    result_from: date | None, result_until: date | None,
+    observed_from: date | None, observed_until: date | None,
+) -> _MonthComparisonSelection | None:
+    """기존 검증을 공유하되 미확정 계획과 확인된 빈 대상을 구분한다."""
     if (plan.status != "ready_offline" or plan.month_window is None
             or plan.window_hold_reason is not None
             or daily.status != "ready_offline" or daily.definition_identity is None):
@@ -60,8 +84,7 @@ def refresh_synthetic_month_comparison(
         return None
     scope = UTCObservationRange(observed_from, observed_until)
 
-    # Intersect the confirmed dependency plan first; overlapping month evidence
-    # calculates once. The legacy public comparison function remains unchanged.
+    # 확인된 영향월을 명시 기간에 교차하고 중복 월은 한 번만 선정한다.
     targets = {period.start: period for period in plan.month_window
                if result_from <= period.start < result_until}
     bounded = replace(plan, month_window=tuple(targets[m] for m in sorted(targets)))
@@ -71,6 +94,16 @@ def refresh_synthetic_month_comparison(
         months.append(month)
         month += timedelta(days=monthrange(month.year, month.month)[1])
 
+    return _MonthComparisonSelection(bounded, tuple(months), scope)
+
+
+def _refresh_selected_month_comparison(
+    selection: _MonthComparisonSelection, daily: DailyAggregateCandidate,
+    prior: Mapping[date, SyntheticMonthChange],
+) -> tuple[SyntheticMonthChange, ...] | None:
+    """검증된 대상만 계산하며 기존 prior 검증·병합·거부 계약을 유지한다."""
+    bounded, months, scope = selection.plan, selection.months, selection.scope
+    targets = {period.start for period in bounded.month_window}
     # Validate the complete untouched portion before any calculation. Access
     # only requested keys, never iterate the caller's possibly wider mapping.
     untouched = {}
