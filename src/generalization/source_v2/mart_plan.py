@@ -49,6 +49,13 @@ def preview_marts(config, validation):
         if unsupported:
             entry['unresolved'] = unsupported
             continue
+        if mart.get('by') and 'as_of' in mart:
+            # Show the validated declaration, not a resolved join or a completed check.
+            entry.update(as_of=mart['as_of'], checks_status='not_run',
+                         checks_required=['as_of_join_evidence'],
+                         unresolved=[{'path': f'{path}.as_of', 'reason': 'as_of_join_evidence_unconfirmed'}])
+            if mart['op'] != 'aggregate':
+                continue  # Keep unsupported operators unplanned and never render an unbound join.
         if mart['op'] == 'sequence':
             # Let the existing generator decide which declarations it can render.
             try:
@@ -116,6 +123,7 @@ def preview_marts(config, validation):
                              if '.' in dim and dim.split('.', 1)[0] in config['tables']})
         unresolved = [item for item in validation['unresolved']
                       if item['path'].startswith(path + '.')]
+        unresolved.extend(entry.get('unresolved', []))
         measures = []
         for j, name in enumerate(mart['measures']):
             measure, issue = _measure(config, name, f'{path}.measures[{j}]')
@@ -126,7 +134,8 @@ def preview_marts(config, validation):
         entry.update(status='aggregate_preview', grains=mart['grains'], by=dims,
                      declared_dimension_tables=dim_tables, measures=measures,
                      checks_required=['read_only_and_source_metadata', 'declared_key_uniqueness',
-                                      'measure_binding_and_types', 'grain_compatibility'],
+                                      'measure_binding_and_types', 'grain_compatibility',
+                                      *entry.get('checks_required', [])],
                      unresolved=unresolved)
         if dims:
             entry['checks_required'].append('join_path_and_multiplicity')
