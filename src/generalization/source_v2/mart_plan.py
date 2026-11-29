@@ -1,7 +1,7 @@
 """Preview v19 declarations and supported synthetic SQL without authorizing execution."""
 from dataclasses import asdict
 
-from . import object_rank
+from . import daily_aggregate, object_rank
 from .actor_sequence import generate_actor_sequence
 from .recurrence import generate_repurchase_preview
 from .validator import canonical_config_sha256
@@ -122,4 +122,19 @@ def preview_marts(config, validation):
                      unresolved=unresolved)
         if dims:
             entry['checks_required'].append('join_path_and_multiplicity')
+        # Only render the donor's fixed daily fixture, after full-config validation.
+        if dims or mart['grains'] != ['day']:
+            continue
+        try:
+            daily = daily_aggregate.generate_daily_aggregate(config, mart['name'])
+        except ValueError:
+            continue
+        identity = object_rank.MartDefinitionIdentity(config['source_id'], mart['name'],
+                                                      config['contract_version'], digest)
+        if (daily.name != mart['name'] or daily.definition_identity != identity
+                or daily.dialect != 'sqlite' or daily.execution_ready is not False):
+            unresolved.append({'path': path, 'reason': 'generated_definition_mismatch'})
+            continue
+        entry.update(generated_sql=daily.sql, definition_identity=asdict(identity),
+                     generated_sql_dialect=daily.dialect, generated_sql_scope='synthetic_only')
     return result
