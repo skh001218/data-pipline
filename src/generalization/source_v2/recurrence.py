@@ -2,9 +2,13 @@
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import date, timedelta
+from typing import TYPE_CHECKING
 
 from .aggregate_ratio import AggregateRatio, divide_aggregates
 from .validator import assess_safety
+
+if TYPE_CHECKING:
+    from sqlite3 import Connection
 
 
 @dataclass(frozen=True)
@@ -73,6 +77,24 @@ def summarize_monthly_repurchase(rows: Iterable[_RecurrenceRow]) -> tuple[tuple[
     # Keep observed months with zero eligible customers; the shared rule yields None, not 0.
     return tuple((month, _monthly_repurchase_ratio(numerator, denominator))
                  for month, (numerator, denominator) in sorted(totals.items()))
+
+
+def run_local_monthly_repurchase(
+    connection: 'Connection', config, name: str, *, complete_through: date | None = None,
+) -> tuple[tuple[str, AggregateRatio], ...]:
+    """Return validated monthly outcomes from a caller-owned SQLite memory fixture.
+
+    The caller supplies the synthetic TEMP input and owns connection setup and lifetime.
+    This path does not open a database or change the connection's configuration.
+    """
+    model = generate_repurchase(config, name, complete_through=complete_through)
+    cursor = connection.execute(model.sql, model.params)
+    try:
+        # The existing summarizer validates all customer rows and monthly ratios before returning.
+        return summarize_monthly_repurchase(cursor)
+    finally:
+        cursor.close()
+
 
 # Fixture timestamps are whole UTC Unix seconds. This query does not map source
 # records: only already-normalized order_paid events enter the cohort.

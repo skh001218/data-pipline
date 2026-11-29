@@ -18,14 +18,8 @@ def _epoch(text):
 
 
 @pytest.fixture
-def recurrence_rows():
-    """Run the original generated SQL for normal and independent mutation checks."""
-    cfg = _load(_example())
-    with pytest.raises(ValueError, match='^observation_end_unconfirmed$'):
-        generate_repurchase(cfg, 'repurchase_30d')
-    model = generate_repurchase(cfg, 'repurchase_30d', complete_through=date(2026, 2, 1))
-    assert model.execution_ready is False and model.dialect == 'sqlite'
-    assert model.params == (_epoch('2026-02-02T00:00:00'),)
+def recurrence_db():
+    """Provide a caller-owned, query-only SQLite memory fixture."""
     # The caller attests complete synthetic history through February 1. Extra rows
     # deliberately cover the excluded endpoint, other actors and nonpayment actions.
     fixture = [
@@ -48,10 +42,21 @@ def recurrence_rows():
         db.executemany('insert into temp.synthetic_recurrence_events values (?, ?, ?)',
                        [(a, action, _epoch(at)) for a, action, at in fixture])
         db.execute('pragma query_only = on')
-        rows = db.execute(model.sql, model.params).fetchall()
+        yield db
     finally:
         db.close()
-    return rows
+
+
+@pytest.fixture
+def recurrence_rows(recurrence_db):
+    """Run the original generated SQL for the existing customer-level checks."""
+    cfg = _load(_example())
+    with pytest.raises(ValueError, match='^observation_end_unconfirmed$'):
+        generate_repurchase(cfg, 'repurchase_30d')
+    model = generate_repurchase(cfg, 'repurchase_30d', complete_through=date(2026, 2, 1))
+    assert model.execution_ready is False and model.dialect == 'sqlite'
+    assert model.params == (_epoch('2026-02-02T00:00:00'),)
+    return recurrence_db.execute(model.sql, model.params).fetchall()
 
 
 def test_approved_first_payment_recurrence(recurrence_rows):
@@ -107,3 +112,31 @@ def test_insufficient_observation_rejects_denominator_eligibility(recurrence_row
     with pytest.raises(ValueError, match='^invalid_recurrence_outcome$') as exc:
         summarize_monthly_repurchase(mutated)
     print(f'customer mutation: {mutated[-1]!r}: {exc.value}')
+
+
+def test_local_repurchase_returns_validated_month(recurrence_db):
+    result = recurrence.run_local_monthly_repurchase(
+        recurrence_db, _load(_example()), 'repurchase_30d', complete_through=date(2026, 2, 1))
+    assert result == (('2026-01', AggregateRatio(1, 3, Fraction(1, 3))),)
+    # The entry point leaves the caller's connection open and query-only.
+    assert recurrence_db.execute('pragma query_only').fetchone() == (1,)
+    print(f'local monthly result: {result!r}')
+
+
+def test_local_repurchase_rejects_mutated_customer_before_return(recurrence_db):
+    mutated = []
+
+    def flip_short_eligibility(_cursor, row):
+        # Mutate one column at fetch time; execute the original generated SQL.
+        if row[0] == 'short':
+            assert row == ('short', '2026-01', 0, None, 'observation_insufficient')
+            row = (*row[:2], 1, *row[3:])
+            mutated.append(row)
+        return row
+
+    recurrence_db.row_factory = flip_short_eligibility
+    with pytest.raises(ValueError, match='^invalid_recurrence_outcome$') as exc:
+        recurrence.run_local_monthly_repurchase(
+            recurrence_db, _load(_example()), 'repurchase_30d', complete_through=date(2026, 2, 1))
+    assert mutated == [('short', '2026-01', 1, None, 'observation_insufficient')]
+    print(f'local customer mutation: {mutated[0]!r}: {exc.value}; no result returned')
