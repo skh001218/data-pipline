@@ -92,10 +92,12 @@ def preview_marts(config, validation):
                     or rank.params != (mart.get('top_n'),)):
                 entry['unresolved'] = [{'path': path, 'reason': 'generated_definition_mismatch'}]
                 continue
-            # Publish text and parameters, never execute the fixture query.
+            # Both generated statements use the same validated N. Neither runs during planning.
             entry.update(status='rank_preview', generated_sql=rank.sql,
                          definition_identity=asdict(identity), generated_sql_params=list(rank.params),
                          generated_sql_dialect=rank.dialect, generated_sql_scope='synthetic_only',
+                         rank_check_sql=rank.rank_check_sql, rank_check_sql_params=list(rank.params),
+                         checks_status='not_run',
                          unresolved=[item for item in validation['unresolved']
                                      if item['path'].startswith(path + '.')])
             continue
