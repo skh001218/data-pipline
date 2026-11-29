@@ -3,11 +3,14 @@ from calendar import monthrange
 from collections.abc import Mapping
 from dataclasses import replace
 from datetime import date, timedelta
+from pathlib import Path
+from typing import Literal
 
 from .daily_aggregate_candidate import DailyAggregateCandidate
 from .event_refresh_periods import SyntheticEventRefreshPeriods
 from .month_window_boundary import UTCObservationRange
 from .previous_period_change import SyntheticMonthChange, compare_synthetic_month_amount
+from .refresh_overlap import run_synthetic_refresh_once
 
 
 def compare_synthetic_refresh_months(
@@ -88,3 +91,25 @@ def refresh_synthetic_month_comparison(
         return None
     merged = {**untouched, **{row.month_utc: row for row in changed}}
     return tuple(merged[month] for month in months)
+
+
+def refresh_synthetic_month_comparison_once(
+    plan: SyntheticEventRefreshPeriods, daily: DailyAggregateCandidate,
+    prior: Mapping[date, SyntheticMonthChange], *, scratch: Path, mart_id: str,
+    result_from: date | None = None, result_until: date | None = None,
+    observed_from: date | None = None, observed_until: date | None = None,
+) -> tuple[Literal["ran_offline", "skipped_overlap"], tuple[SyntheticMonthChange, ...] | None]:
+    """공유한 비공개 디렉터리와 mart 잠금 아래 기존 합성 비교를 한 번 실행한다."""
+    candidate: tuple[SyntheticMonthChange, ...] | None = None
+
+    def refresh() -> None:
+        nonlocal candidate
+        # 입력 검사와 직전 행 조회를 포함한 기존 API 전체를 잠금 안에서 실행한다.
+        candidate = refresh_synthetic_month_comparison(
+            plan, daily, prior, result_from=result_from, result_until=result_until,
+            observed_from=observed_from, observed_until=observed_until,
+        )
+
+    # 기간을 잠금 키에 넣지 않고 경합 상태와 기존 반환 후보를 분리한다.
+    status = run_synthetic_refresh_once(scratch, mart_id, refresh)
+    return status, candidate
