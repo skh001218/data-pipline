@@ -4,11 +4,12 @@ from datetime import date
 from typing import Literal
 
 from .local_daily_ratio import SyntheticMonthlyRatio
-from .local_monthly_arpu_comparison import compare_synthetic_monthly_arpu
+from .local_monthly_arpu_comparison import SyntheticMonthlyARPUComparison, compare_synthetic_monthly_arpu
 from .month_window_boundary import UTCObservationRange
 
 
 _Metric = Literal["revenue", "users", "ratio"]
+_Mismatches = tuple[tuple[date, tuple[_Metric, ...]], ...]
 
 
 def report_synthetic_monthly_arpu_mismatches(
@@ -17,9 +18,14 @@ def report_synthetic_monthly_arpu_mismatches(
     full: Mapping[date, SyntheticMonthlyRatio | None],
     incremental_scopes: Mapping[date, UTCObservationRange | None],
     full_scopes: Mapping[date, UTCObservationRange | None],
-) -> tuple[tuple[date, tuple[_Metric, ...]], ...]:
+) -> _Mismatches:
     """Return UTC month starts and differing numeric fields, regardless of replacement eligibility."""
     reports = compare_synthetic_monthly_arpu(months_utc, incremental, full, incremental_scopes, full_scopes)
+    return _mismatch_fields(reports)
+
+
+def _mismatch_fields(reports: tuple[SyntheticMonthlyARPUComparison, ...]) -> _Mismatches:
+    """Extract the existing report fields without comparing snapshots again."""
     mismatches: list[tuple[date, tuple[_Metric, ...]]] = []
     for report in reports:
         # The aggregate verdict can indicate a mismatch even if another field is missing.

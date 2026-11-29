@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from datetime import date
 
 from .local_daily_ratio import SyntheticMonthlyRatio
-from .local_monthly_arpu_comparison import compare_synthetic_monthly_arpu
+from .local_monthly_arpu_comparison import SyntheticMonthlyARPUComparison, compare_synthetic_monthly_arpu
 from .month_window_boundary import UTCObservationRange, utc_month_start
 
 
@@ -29,16 +29,29 @@ def select_synthetic_monthly_arpu_replacements(
     verified_full: Mapping[date, VerifiedMonthlyARPURecalculation],
 ) -> tuple[SyntheticMonthlyRatio, ...]:
     """Return only eligible full rows; do not replace caller state or persist anything."""
+    months, full_rows, scopes = _snapshot_full_inputs(months_utc, full, full_scopes)
+    reports = compare_synthetic_monthly_arpu(months, incremental, full_rows, incremental_scopes, scopes)
+    return _replacement_rows(reports, full_rows, scopes, verified_full)
+
+
+def _snapshot_full_inputs(
+    months_utc: tuple[date, ...], full: _Rows, full_scopes: _Scopes,
+) -> tuple[tuple[date, ...], _Rows, _Scopes]:
+    """Read each full-side input once so selection uses exactly what was compared."""
     for month in months_utc:
         if utc_month_start(month) != month:
             raise ValueError("invalid_arpu_month_key")
-
-    # Compare and select from the same full rows and scopes, even for dynamic mappings.
     months = tuple(sorted(set(months_utc)))
-    full_rows = {month: full.get(month) for month in months}
-    scopes = {month: full_scopes.get(month) for month in months}
-    reports = compare_synthetic_monthly_arpu(months, incremental, full_rows, incremental_scopes, scopes)
+    return months, {month: full.get(month) for month in months}, {month: full_scopes.get(month) for month in months}
 
+
+def _replacement_rows(
+    reports: tuple[SyntheticMonthlyARPUComparison, ...],
+    full_rows: _Rows,
+    scopes: _Scopes,
+    verified_full: Mapping[date, VerifiedMonthlyARPURecalculation],
+) -> tuple[SyntheticMonthlyRatio, ...]:
+    """Apply existing candidate rules to a finished comparison and its full-side snapshot."""
     candidates: list[SyntheticMonthlyRatio] = []
     for report in reports:
         metrics = report.revenue, report.users, report.ratio
