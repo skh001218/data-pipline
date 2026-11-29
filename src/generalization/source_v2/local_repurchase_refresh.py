@@ -3,6 +3,7 @@ from collections.abc import Mapping
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import date
+from pathlib import Path
 from sqlite3 import connect
 from typing import Literal
 
@@ -15,6 +16,7 @@ from .recurrence import (
     run_local_monthly_repurchase,
     select_synthetic_repurchase_refresh_months,
 )
+from .refresh_overlap import run_synthetic_refresh_once
 
 _Histories = Mapping[str, tuple[int, ...] | None]
 _MonthlyRows = tuple[tuple[str, AggregateRatio], ...]
@@ -76,6 +78,31 @@ def refresh_synthetic_monthly_repurchase(
     if candidate != full:
         return LocalRepurchaseRefreshReceipt('mismatch_offline', 'full_recalculation_mismatch', months)
     return LocalRepurchaseRefreshReceipt('matched_offline', affected_months=months, rows=candidate)
+
+
+def refresh_synthetic_monthly_repurchase_once(
+    config, name: str, prior_rows: _MonthlyRows,
+    changed_before: _Histories, changed_after: _Histories, updated_histories: _Histories,
+    *, scratch: Path, mart_id: str,
+    complete_through: date | None = None, full_history_confirmed: bool = False,
+) -> tuple[Literal['ran_offline', 'skipped_overlap'], LocalRepurchaseRefreshReceipt | None]:
+    """Run under a caller-supplied private lock scope without applying the result.
+
+    Keep lock status separate from the original refresh receipt and propagate
+    exceptions unchanged. Contention returns no receipt.
+    """
+    receipt: LocalRepurchaseRefreshReceipt | None = None
+
+    def refresh() -> None:
+        nonlocal receipt
+        # Only the lock owner can inspect the payment inputs or run the existing refresh.
+        receipt = refresh_synthetic_monthly_repurchase(
+            config, name, prior_rows, changed_before, changed_after, updated_histories,
+            complete_through=complete_through, full_history_confirmed=full_history_confirmed,
+        )
+
+    status = run_synthetic_refresh_once(scratch, mart_id, refresh)
+    return status, receipt
 
 
 def _observed_by_actor(events: list[tuple[str, int]], end_s: int) -> dict[str, set[int]]:
