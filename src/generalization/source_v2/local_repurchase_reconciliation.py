@@ -1,0 +1,97 @@
+"""Connect locked synthetic repurchase refresh to a single read-only comparison."""
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass
+from datetime import date
+from functools import cached_property
+from pathlib import Path
+from typing import Literal
+
+from .aggregate_ratio import AggregateRatio
+from .local_repurchase_comparison import (
+    SyntheticRepurchaseDefinition,
+    compare_synthetic_monthly_repurchase,
+    describe_synthetic_repurchase_definition,
+)
+from .local_repurchase_mismatch import _Mismatches, _mismatch_fields
+from .local_repurchase_refresh import (
+    LocalRepurchaseRefreshReceipt,
+    _Histories,
+    _MonthlyRows,
+    refresh_synthetic_monthly_repurchase_once,
+)
+from .local_repurchase_replacement import (
+    VerifiedMonthlyRepurchaseRecalculation,
+    _ComparedFullRows,
+    _replacement_rows,
+)
+from .month_window_boundary import UTCObservationRange
+
+
+@dataclass(frozen=True)
+class SyntheticMonthlyRepurchaseReconciliation:
+    """Local mismatch report and unapplied, independently verified candidates."""
+
+    mismatches: _Mismatches
+    candidates: _MonthlyRows
+
+
+class _RefreshedRows(Mapping[str, AggregateRatio]):
+    """Index refreshed rows only once the comparator accepts definition and scope."""
+
+    def __init__(self, receipt: LocalRepurchaseRefreshReceipt):
+        self._receipt = receipt
+
+    @cached_property
+    def _index(self) -> dict[str, AggregateRatio]:
+        return dict(self._receipt.rows)
+
+    def __getitem__(self, month: str) -> AggregateRatio:
+        return self._index[month]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._index)
+
+    def __len__(self) -> int:
+        return len(self._index)
+
+
+def refresh_and_reconcile_synthetic_monthly_repurchase(
+    config, name: str, prior_rows: _MonthlyRows,
+    changed_before: _Histories, changed_after: _Histories, updated_histories: _Histories,
+    full: Mapping[str, AggregateRatio | None],
+    verified_full: Mapping[str, VerifiedMonthlyRepurchaseRecalculation], *,
+    scratch: Path, mart_id: str,
+    verified_scope: UTCObservationRange | None,
+    full_definition: SyntheticRepurchaseDefinition | None,
+    full_scope: UTCObservationRange | None, full_complete_through: date | None,
+    complete_through: date | None = None, full_history_confirmed: bool = False,
+) -> tuple[
+    Literal['ran_offline', 'skipped_overlap'],
+    LocalRepurchaseRefreshReceipt | None,
+    SyntheticMonthlyRepurchaseReconciliation | None,
+]:
+    """Preserve the refresh receipt and report only on affected UTC months after unlocking."""
+    status, receipt = refresh_synthetic_monthly_repurchase_once(
+        config, name, prior_rows, changed_before, changed_after, updated_histories,
+        scratch=scratch, mart_id=mart_id, complete_through=complete_through,
+        full_history_confirmed=full_history_confirmed,
+    )
+    if (status == 'skipped_overlap' or receipt is None or receipt.status != 'matched_offline'
+            or not receipt.affected_months):
+        return status, receipt, None
+
+    # Bind the refreshed side to the actual configuration and cutoff used under the lock.
+    definition = describe_synthetic_repurchase_definition(config, name)
+    compared_full = _ComparedFullRows(full)
+    reports = compare_synthetic_monthly_repurchase(
+        receipt.affected_months, _RefreshedRows(receipt), compared_full,
+        verified_definition=definition, full_definition=full_definition,
+        verified_scope=verified_scope, full_scope=full_scope,
+        verified_complete_through=complete_through, full_complete_through=full_complete_through,
+    )
+    # A removed cohort is absent from the mapping, not a fabricated zero row.
+    return status, receipt, SyntheticMonthlyRepurchaseReconciliation(
+        _mismatch_fields(reports),
+        _replacement_rows(reports, compared_full.snapshot, verified_full, full_definition,
+                          full_scope, full_complete_through),
+    )

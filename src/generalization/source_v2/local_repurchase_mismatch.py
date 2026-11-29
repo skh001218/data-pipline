@@ -5,6 +5,7 @@ from typing import Literal
 
 from .aggregate_ratio import AggregateRatio
 from .local_repurchase_comparison import (
+    SyntheticMonthlyRepurchaseComparison,
     SyntheticRepurchaseDefinition,
     compare_synthetic_monthly_repurchase,
 )
@@ -29,6 +30,11 @@ def report_synthetic_monthly_repurchase_mismatches(
         verified_scope=verified_scope, full_scope=full_scope,
         verified_complete_through=verified_complete_through, full_complete_through=full_complete_through,
     )
+    return _mismatch_fields(reports)
+
+
+def _mismatch_fields(reports: tuple[SyntheticMonthlyRepurchaseComparison, ...]) -> _Mismatches:
+    """Project differences from an existing comparison without rereading rows."""
     mismatches: list[tuple[str, tuple[_Metric, ...]]] = []
     for report in reports:
         # Project only comparable numeric differences, never rows or replacement evidence.
