@@ -63,7 +63,7 @@ def recurrence_rows(recurrence_db):
         generate_repurchase(cfg, 'repurchase_30d')
     model = generate_repurchase(cfg, 'repurchase_30d', complete_through=date(2026, 2, 1))
     assert model.execution_ready is False and model.dialect == 'sqlite'
-    assert model.params == (_epoch('2026-02-02T00:00:00'),)
+    assert model.params == (_epoch('2026-02-02T00:00:00'), 30)
     return recurrence_db.execute(model.sql, model.params).fetchall()
 
 
@@ -95,10 +95,6 @@ def test_approved_first_payment_recurrence(recurrence_rows):
         summarize_monthly_repurchase([rows[0], rows[0]])
     with pytest.raises(ValueError, match='^invalid_recurrence_outcome$'):
         summarize_monthly_repurchase([('short', '2026-01', 0, 1, 'observation_insufficient')])
-    cfg = _load(_example())
-    cfg['marts'][2]['within_days'] = [7]
-    with pytest.raises(ValueError, match='^unsupported_synthetic_recurrence$'):
-        generate_repurchase(cfg, 'repurchase_30d', complete_through=date(2026, 2, 1))
 
 
 @pytest.mark.parametrize('zero_eligible', [False, True])
@@ -181,7 +177,11 @@ def test_local_repurchase_does_not_trust_invalid_coverage(recurrence_db):
                 complete_through=date(2026, 2, 1), confirmed_utc_range=bounds)
 
 
-def test_local_repurchase_matches_independent_raw_payments_across_months():
+@pytest.mark.parametrize('days, anchored', [
+    (7, (('2026-01', 0, 2, Fraction(0, 1)), ('2026-02', 3, 4, Fraction(3, 4)))),
+    (30, (('2026-01', 1, 2, Fraction(1, 2)), ('2026-02', 2, 3, Fraction(2, 3)))),
+])
+def test_local_repurchase_matches_independent_raw_payments_across_months(days, anchored):
     # Repeats cross month boundaries; deliberately do not order the input.
     payments = (
         ('jan-exact', '2026-02-19T12:00:00'),  # Exactly 30 days after first payment.
@@ -193,9 +193,11 @@ def test_local_repurchase_matches_independent_raw_payments_across_months():
         ('feb-repeat', '2026-02-01T00:00:00'),
         ('feb-repeat', '2026-02-02T00:00:00'),  # Two repeats still count as one customer.
         ('feb-early', '2026-02-01T10:00:00'),
-        ('feb-early', '2026-02-07T10:00:00'),
+        ('feb-early', '2026-02-08T10:00:00'),  # Exactly 7 days after first payment.
         ('feb-single', '2026-02-01T00:00:00'),
         ('feb-short', '2026-02-02T00:00:00'),  # Day 30 ends at the exclusive observation cut.
+        ('feb-too-short', '2026-02-25T00:00:00'),  # Day 7 ends at the same cut.
+        ('feb-too-short', '2026-02-26T00:00:00'),
     )
     complete_through = date(2026, 3, 3)
 
@@ -211,23 +213,49 @@ def test_local_repurchase_matches_independent_raw_payments_across_months():
         first, *later = sorted(instants)
         month = first.strftime('%Y-%m')
         eligible_actors = eligible[month]  # Retain months with no eligible customers.
-        if (first + timedelta(days=30)).date() <= complete_through:
+        if (first + timedelta(days=days)).date() <= complete_through:
             eligible_actors.add(actor)
-            if any(timedelta(0) < paid_at - first <= timedelta(days=30) for paid_at in later):
+            if any(timedelta(0) < paid_at - first <= timedelta(days=days) for paid_at in later):
                 repeated[month].add(actor)
     expected = tuple(
         (month, len(repeated[month]), len(actors), Fraction(len(repeated[month]), len(actors)) if actors else None)
         for month, actors in sorted(eligible.items())
     )
     # Anchor both independently counted cohorts, including the boundary actors.
-    assert expected == (('2026-01', 1, 2, Fraction(1, 2)), ('2026-02', 2, 3, Fraction(2, 3)))
-    assert repeated['2026-01'] == {'jan-exact'} and 'feb-short' not in eligible['2026-02']
+    assert expected == anchored
+    assert 'feb-early' in repeated['2026-02']
+    assert ('jan-exact' in repeated['2026-01']) is (days == 30)
+    assert ('feb-short' in eligible['2026-02']) is (days == 7)
 
     # Run the existing end-to-end SQL and summarizer on those same original payments.
+    cfg = _load(_example())
+    cfg['marts'][2]['within_days'] = [days]
+    model = generate_repurchase(cfg, 'repurchase_30d', complete_through=complete_through)
+    assert model.params == (_epoch('2026-03-04T00:00:00'), days)
+    assert model.sql == generate_repurchase(
+        _load(_example()), 'repurchase_30d', complete_through=complete_through).sql
     with _synthetic_recurrence_db((actor, 'order_paid', timestamp) for actor, timestamp in payments) as db:
         monthly = recurrence.run_local_monthly_repurchase(
-            db, _load(_example()), 'repurchase_30d', complete_through=complete_through)
+            db, cfg, 'repurchase_30d', complete_through=complete_through)
     actual = tuple((month, ratio.numerator, ratio.denominator, ratio.value) for month, ratio in monthly)
     assert actual == expected
     assert all(type(value) is Fraction for _, _, _, value in actual)
-    print(f'independent expected={expected!r}; actual={actual!r}')
+    print(f'{days} days: independent expected={expected!r}; actual={actual!r}')
+
+
+@pytest.mark.parametrize('setting', [{}, {'within_days': 7}, {'within_days': []},
+                                     {'within_days': [7, 30]}, {'within_days': [True]},
+                                     {'within_days': ['7']}, {'within_days': [7.0]},
+                                     {'within_days': [0]}, {'within_days': [-1]},
+                                     {'within_days': [1 << 63]}])
+def test_local_repurchase_rejects_invalid_window_before_sql(recurrence_db, setting):
+    cfg = _load(_example())
+    del cfg['marts'][2]['within_days']
+    cfg['marts'][2].update(setting)
+    # The real caller-owned engine must see no statement for a rejected setting.
+    statements = []
+    recurrence_db.set_trace_callback(statements.append)
+    with pytest.raises(ValueError, match='^(invalid_recurrence_configuration|invalid_repurchase_within_days)$'):
+        recurrence.run_local_monthly_repurchase(
+            recurrence_db, cfg, 'repurchase_30d', complete_through=date(2026, 2, 1))
+    assert statements == []

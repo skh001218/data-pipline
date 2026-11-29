@@ -16,17 +16,22 @@ if TYPE_CHECKING:
 class SyntheticRepurchase:
     name: str
     sql: str
-    params: tuple[int]
+    params: tuple[int, int]
     dialect: str = 'sqlite'
     execution_ready: bool = False  # The caller attests fixture coverage only.
 
 
 _SPEC = {'op': 'recurrence', 'start': {'action': 'order_paid', 'first': True},
-         'again': {'action': 'order_paid'}, 'within_days': [30], 'cohort_grain': 'month'}
+         'again': {'action': 'order_paid'}, 'cohort_grain': 'month'}
+_EPOCH = date(1970, 1, 1)
+_SECONDS_PER_DAY = 86400
+# Keep both the bound day-to-second conversion and the latest UTC deadline in SQLite INTEGER.
+_LAST_UTC_SECOND = (1 + (date.max - _EPOCH).days) * _SECONDS_PER_DAY - 1
+_MAX_WINDOW_DAYS = ((1 << 63) - 1 - _LAST_UTC_SECOND) // _SECONDS_PER_DAY
 
 
 def generate_repurchase(config, name: str, *, complete_through: date | None = None) -> SyntheticRepurchase:
-    """Generate SQL and a bound observation end, without inspecting any actual rows.
+    """Generate SQL with a bound observation end and recurrence window, without inspecting any actual rows.
 
     The caller supplies a synthetic last complete UTC day; the fixture must also
     contain each actor's history from before their first paid event. Neither can
@@ -36,17 +41,24 @@ def generate_repurchase(config, name: str, *, complete_through: date | None = No
         raise ValueError('invalid_recurrence_configuration')
     matches = [mart for mart in config.get('marts', []) if mart['name'] == name]
     # The exact supported shape also excludes filters, joins or alternative semantics.
-    if (matches != [{'name': name, **_SPEC}]
+    if (len(matches) != 1
+            or {key: value for key, value in matches[0].items() if key != 'within_days'}
+            != {'name': name, **_SPEC}
             or matches[0]['start']['first'] is not True
             or config.get('definitions', {}).get('timezone_for_calendar') != 'UTC'):
         raise ValueError('unsupported_synthetic_recurrence')
+    # Only one explicitly configured positive, representable duration can run locally.
+    days = matches[0].get('within_days')
+    if (not isinstance(days, list) or len(days) != 1
+            or type(days[0]) is not int or not 1 <= days[0] <= _MAX_WINDOW_DAYS):
+        raise ValueError('invalid_repurchase_within_days')
     if config['tables'].get('orders', {}).get('events_from', {}).get('order_paid') != 'paid_at':
         raise ValueError('order_paid_declaration_unconfirmed')
     if type(complete_through) is not date or complete_through == date.max:
         raise ValueError('observation_end_unconfirmed')
     midnight = complete_through + timedelta(days=1)
-    end_s = (midnight - date(1970, 1, 1)).days * 86400
-    return SyntheticRepurchase(name, _SQL, (end_s,))
+    end_s = (midnight - _EPOCH).days * _SECONDS_PER_DAY
+    return SyntheticRepurchase(name, _SQL, (end_s, days[0]))
 
 
 # Column order of the existing customer-level SELECT.
@@ -138,7 +150,7 @@ def _partial_cohort_month(month: str, bounds: tuple[datetime, datetime] | None) 
 # Fixture timestamps are whole UTC Unix seconds. This query does not map source
 # records: only already-normalized order_paid events enter the cohort.
 _SQL = """-- Synthetic SQLite only. The observation end is bound and exclusive.
-with bounds(observation_end) as (values (?)),
+with bounds(observation_end, window_days) as (values (?, ?)),
 paid as (
     select actor_id, event_epoch_s from temp."synthetic_recurrence_events"
     where action = 'order_paid' and event_epoch_s < (select observation_end from bounds)
@@ -146,7 +158,8 @@ paid as (
     select actor_id, min(event_epoch_s) as first_at
     from paid group by actor_id
 ), windows as (
-    select actor_id, first_at, first_at + 30 * 86400 as last_at from first_paid
+    select actor_id, first_at, first_at + (select window_days from bounds) * 86400 as last_at
+    from first_paid
 ), outcomes as (
     select w.actor_id, w.first_at,
            case
