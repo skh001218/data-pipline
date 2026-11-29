@@ -63,7 +63,7 @@ def test_v19_example_has_declarative_aggregate_and_synthetic_sequence_preview(tm
     assert recurrence == {
         'name': 'repurchase_30d', 'op': 'recurrence', 'status': 'synthetic_repurchase_preview',
         'execution_ready': False, 'join_path': None, 'generated_sql': executable.sql,
-        'dialect': 'sqlite', 'within_days': [30], 'complete_through': None,
+        'dialect': 'sqlite', 'within_days': [30], 'cohort_grain': 'month', 'complete_through': None,
         'observation_end_status': 'unconfirmed', 'checks_status': 'not_run',
         'checks_required': [
             'recurrence_customer_unique', 'recurrence_insufficient_observation_excluded',
@@ -71,7 +71,8 @@ def test_v19_example_has_declarative_aggregate_and_synthetic_sequence_preview(tm
         ],
     }
     print(f'canonical exit={code}; status={recurrence["status"]}; within_days={recurrence["within_days"]}; '
-          f'complete_through={recurrence["complete_through"]}; '
+          f'cohort_grain={recurrence["cohort_grain"]}; complete_through={recurrence["complete_through"]}; '
+          f'observation_end_status={recurrence["observation_end_status"]}; '
           f'checks_status={recurrence["checks_status"]}; checks_required={recurrence["checks_required"]}')
     assert 'SHOP_DEMO_RO_DSN' not in json.dumps(report)
 

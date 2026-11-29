@@ -65,9 +65,10 @@ def preview_marts(config, validation):
             # for observation-insufficient rows claiming denominator eligibility.
             # The monthly count bound is already enforced by
             # _monthly_repurchase_ratio via its zero-denominator guard and divide_aggregates.
-            # Render SQL and period without a cutoff or a bind tuple.
+            # Show the already validated first-payment cohort grain without executing SQL.
             entry.update(status='synthetic_repurchase_preview', generated_sql=model.sql,
                          dialect=model.dialect, within_days=[model.window_days],
+                         cohort_grain=mart['cohort_grain'],
                          complete_through=None, observation_end_status='unconfirmed',
                          checks_status='not_run',
                          checks_required=['recurrence_customer_unique',
