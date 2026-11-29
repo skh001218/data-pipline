@@ -99,17 +99,25 @@ def inspect_with_test_provider(config, provider):
         report['tables'][name] = {'exists': exists if type(exists) is bool else None,
                                  'columns': columns, 'key': list(requirement['key']),
                                  'duplicate_keys': duplicates if type(duplicates) is bool else None}
-    if not verdict['allowed'] or not isinstance(snapshot.foreign_keys, tuple):
-        return report
+    if verdict['allowed']:
+        report['relationship_drafts'] = _relationship_drafts(snapshot.foreign_keys, report['tables'])
+    return report
+
+
+def _relationship_drafts(foreign_keys, tables):
+    """Build review-only drafts from ordered pairs of observed, scoped columns."""
+    if not isinstance(foreign_keys, tuple):
+        return []
+    drafts = []
     seen = set()
-    for fk in snapshot.foreign_keys:
+    for fk in foreign_keys:
         if not (isinstance(fk, tuple) and len(fk) == 2 and all(
-                _known_endpoint(endpoint, report['tables']) for endpoint in fk)):
+                _known_endpoint(endpoint, tables) for endpoint in fk)):
             continue
         (left, left_cols), (right, right_cols) = fk
         if len(left_cols) != len(right_cols) or fk in seen:
             continue
         seen.add(fk)
-        report['relationship_drafts'].append({'from_table': left, 'from_columns': list(left_cols),
+        drafts.append({'from_table': left, 'from_columns': list(left_cols),
             'to_table': right, 'to_columns': list(right_cols), 'requires_review': True})
-    return report
+    return drafts
