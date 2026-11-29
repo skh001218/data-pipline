@@ -1,5 +1,5 @@
 """Return local mismatch summaries and replacement candidates from one ARPU comparison."""
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -45,6 +45,10 @@ def reconcile_synthetic_monthly_arpu(
     )
 
 
+# Explicit local memory receivers receive only UTC months and numeric field names.
+_MismatchSink = Callable[[_Mismatches], None]
+
+
 def refresh_and_reconcile_synthetic_monthly_arpu(
     plan: SyntheticEventRefreshPeriods,
     revenue_months: Mapping[date, _RevenueRows | None],
@@ -56,8 +60,21 @@ def refresh_and_reconcile_synthetic_monthly_arpu(
     *,
     scratch: Path,
     mart_id: str,
+    on_mismatch: _MismatchSink | None = None,
 ) -> tuple[Literal["ran_offline", "skipped_overlap"], SyntheticMonthlyARPUReconciliation | None]:
-    """Run the locked refresh, then report and select locally without applying anything."""
+    """Run the locked refresh, then report and select locally without applying anything.
+
+    on_mismatch is an explicitly supplied local memory sink (e.g. list.append).
+    After final return assembly, deliver the existing immutable mismatches tuple
+    once: UTC months and numeric field names only, with no default notification.
+    The summary requires equal explicit scopes and all metrics to be comparable;
+    scope differences and missing data exclude a month even with partial numeric
+    differences. Independent replacement proof is not required for notification.
+    Comparison and delivery stay outside the original refresh lock, without
+    extending or reacquiring it. Only receiver Exception failures are isolated,
+    with no retry, persistence or external send; BaseException and existing
+    calculation/validation/assembly errors propagate unchanged.
+    """
     status, rows = refresh_synthetic_monthly_arpu_once(
         plan, revenue_months, user_months, scratch=scratch, mart_id=mart_id,
     )
@@ -66,6 +83,15 @@ def refresh_and_reconcile_synthetic_monthly_arpu(
 
     # The original lock ends with the refresh; compare only returned UTC months.
     incremental = {row.month_utc: row for row in rows}
-    return status, reconcile_synthetic_monthly_arpu(
+    result = status, reconcile_synthetic_monthly_arpu(
         tuple(incremental), incremental, full, incremental_scopes, full_scopes, verified_full,
     )
+    # Reuse the completed reconciliation; never compare or assemble a second summary.
+    # Isolate only the explicit local memory receiver after final return assembly.
+    mismatches = result[1].mismatches
+    if on_mismatch is not None and mismatches:
+        try:
+            on_mismatch(mismatches)
+        except Exception:
+            pass
+    return result
