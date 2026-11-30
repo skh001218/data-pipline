@@ -1,0 +1,221 @@
+{
+  "kind": "synthetic_only",
+  "overlap_minutes": 15,
+  "initial_checkpoint": "2026-01-01T09:45:00Z",
+  "rows": [
+    {
+      "key": "01",
+      "event_time": "2026-01-01T09:50:00Z",
+      "commit_time": "2026-01-01T10:05:00Z",
+      "data_origin": "synthetic"
+    },
+    {
+      "key": "02",
+      "event_time": "2026-01-01T10:00:00Z",
+      "commit_time": "2026-01-01T10:00:00Z",
+      "data_origin": "synthetic"
+    },
+    {
+      "key": "03",
+      "event_time": "2026-01-01T10:10:00Z",
+      "commit_time": "2026-01-01T10:10:00Z",
+      "data_origin": "synthetic"
+    },
+    {
+      "key": "04",
+      "event_time": "2026-01-01T09:54:00Z",
+      "commit_time": "2026-01-01T10:20:00Z",
+      "data_origin": "synthetic"
+    },
+    {
+      "key": "05",
+      "event_time": "2026-01-01T09:55:00Z",
+      "commit_time": "2026-01-01T10:20:00Z",
+      "data_origin": "synthetic"
+    },
+    {
+      "key": "06",
+      "event_time": "2026-01-01T10:20:00Z",
+      "commit_time": "2026-01-01T10:20:00Z",
+      "data_origin": "synthetic"
+    }
+  ],
+  "runs": [
+    {
+      "at": "2026-01-01T10:00:00Z",
+      "extra_delivery_keys": [
+        "02"
+      ],
+      "expected_read": [
+        "02",
+        "02"
+      ],
+      "expected_rows": [
+        {
+          "key": "02",
+          "event_time": "2026-01-01T10:00:00Z",
+          "commit_time": "2026-01-01T10:00:00Z",
+          "data_origin": "synthetic"
+        }
+      ]
+    },
+    {
+      "at": "2026-01-01T10:10:00Z",
+      "extra_delivery_keys": [],
+      "expected_read": [
+        "01",
+        "02",
+        "03"
+      ],
+      "expected_rows": [
+        {
+          "key": "01",
+          "event_time": "2026-01-01T09:50:00Z",
+          "commit_time": "2026-01-01T10:05:00Z",
+          "data_origin": "synthetic"
+        },
+        {
+          "key": "02",
+          "event_time": "2026-01-01T10:00:00Z",
+          "commit_time": "2026-01-01T10:00:00Z",
+          "data_origin": "synthetic"
+        },
+        {
+          "key": "03",
+          "event_time": "2026-01-01T10:10:00Z",
+          "commit_time": "2026-01-01T10:10:00Z",
+          "data_origin": "synthetic"
+        }
+      ]
+    },
+    {
+      "at": "2026-01-01T10:20:00Z",
+      "extra_delivery_keys": [],
+      "expected_read": [
+        "02",
+        "03",
+        "05",
+        "06"
+      ],
+      "expected_rows": [
+        {
+          "key": "01",
+          "event_time": "2026-01-01T09:50:00Z",
+          "commit_time": "2026-01-01T10:05:00Z",
+          "data_origin": "synthetic"
+        },
+        {
+          "key": "02",
+          "event_time": "2026-01-01T10:00:00Z",
+          "commit_time": "2026-01-01T10:00:00Z",
+          "data_origin": "synthetic"
+        },
+        {
+          "key": "03",
+          "event_time": "2026-01-01T10:10:00Z",
+          "commit_time": "2026-01-01T10:10:00Z",
+          "data_origin": "synthetic"
+        },
+        {
+          "key": "05",
+          "event_time": "2026-01-01T09:55:00Z",
+          "commit_time": "2026-01-01T10:20:00Z",
+          "data_origin": "synthetic"
+        },
+        {
+          "key": "06",
+          "event_time": "2026-01-01T10:20:00Z",
+          "commit_time": "2026-01-01T10:20:00Z",
+          "data_origin": "synthetic"
+        }
+      ]
+    },
+    {
+      "at": "2026-01-01T10:20:00Z",
+      "extra_delivery_keys": [],
+      "expected_read": [
+        "03",
+        "06"
+      ],
+      "expected_rows": [
+        {
+          "key": "01",
+          "event_time": "2026-01-01T09:50:00Z",
+          "commit_time": "2026-01-01T10:05:00Z",
+          "data_origin": "synthetic"
+        },
+        {
+          "key": "02",
+          "event_time": "2026-01-01T10:00:00Z",
+          "commit_time": "2026-01-01T10:00:00Z",
+          "data_origin": "synthetic"
+        },
+        {
+          "key": "03",
+          "event_time": "2026-01-01T10:10:00Z",
+          "commit_time": "2026-01-01T10:10:00Z",
+          "data_origin": "synthetic"
+        },
+        {
+          "key": "05",
+          "event_time": "2026-01-01T09:55:00Z",
+          "commit_time": "2026-01-01T10:20:00Z",
+          "data_origin": "synthetic"
+        },
+        {
+          "key": "06",
+          "event_time": "2026-01-01T10:20:00Z",
+          "commit_time": "2026-01-01T10:20:00Z",
+          "data_origin": "synthetic"
+        }
+      ]
+    }
+  ],
+  "expected_missing_before_reconciliation": [
+    "04"
+  ],
+  "expected_after_repair": [
+    {
+      "key": "01",
+      "event_time": "2026-01-01T09:50:00Z",
+      "commit_time": "2026-01-01T10:05:00Z",
+      "data_origin": "synthetic"
+    },
+    {
+      "key": "02",
+      "event_time": "2026-01-01T10:00:00Z",
+      "commit_time": "2026-01-01T10:00:00Z",
+      "data_origin": "synthetic"
+    },
+    {
+      "key": "03",
+      "event_time": "2026-01-01T10:10:00Z",
+      "commit_time": "2026-01-01T10:10:00Z",
+      "data_origin": "synthetic"
+    },
+    {
+      "key": "04",
+      "event_time": "2026-01-01T09:54:00Z",
+      "commit_time": "2026-01-01T10:20:00Z",
+      "data_origin": "synthetic"
+    },
+    {
+      "key": "05",
+      "event_time": "2026-01-01T09:55:00Z",
+      "commit_time": "2026-01-01T10:20:00Z",
+      "data_origin": "synthetic"
+    },
+    {
+      "key": "06",
+      "event_time": "2026-01-01T10:20:00Z",
+      "commit_time": "2026-01-01T10:20:00Z",
+      "data_origin": "synthetic"
+    }
+  ],
+  "conflicting_duplicate": {
+    "key": "02",
+    "event_time": "2026-01-01T09:59:00Z",
+    "commit_time": "2026-01-01T10:00:00Z",
+    "data_origin": "synthetic"
+  }
+}
