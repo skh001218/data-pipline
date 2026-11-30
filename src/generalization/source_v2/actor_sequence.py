@@ -9,9 +9,9 @@ class SyntheticSequenceModel:
     name: str
     sql: str
     execution_ready: bool = False
-    # These are fixture semantics, not a calendar or production period decision.
+    # 합성 입력의 UTC 경과 시간 정책이며 168시간 정각을 포함한다.
     clock_scope: str = 'synthetic_utc_elapsed_from_first_view'
-    exact_window_boundary: str = 'unconfirmed'
+    exact_window_boundary: str = 'inclusive'
     reach_check_sql: str = field(kw_only=True)
     stage_reach_sql: str = field(kw_only=True)
     actor_grain_check_sql: str = field(kw_only=True)
@@ -49,7 +49,7 @@ having count(*) > 1
 
 
 # Aggregate the fixture's one-row-per-actor sequence output into one cohort row.
-# A paid event ID can be present for an unresolved boundary or an outside-window event.
+# 기간 밖 결제도 ID는 남지만 도달 수에는 포함하지 않는다.
 _STAGE_REACH_SQL = """select count(start_event_id) as view_reach,
        count(cart_event_id) as cart_reach,
        count(*) filter (where sequence_status = 'reached') as order_paid_reach
@@ -68,7 +68,7 @@ where order_paid_reach > cart_reach or cart_reach > view_reach
 
 # Only the test-supplied relation is referenced. Its IDs are nonempty ASCII, unique
 # per actor; its timestamps are UTC instants. This does not map any physical source.
-_SQL = """-- Synthetic fixture only: UTC elapsed hours from first view. Exact day-7 boundary is HOLD.
+_SQL = """-- 합성 입력 전용: 첫 view UTC 경과 168시간 이하이며 순서를 충족하면 도달이다.
 with events as (
     select actor_id, event_id collate "C" as event_id, action, event_ts_utc
     from synthetic_common_events
@@ -82,8 +82,7 @@ with events as (
 select s.actor_id, s.event_id as start_event_id, c.event_id as cart_event_id,
        p.event_id as paid_event_id,
        case when p.event_ts_utc is null then 'not_reached'
-            when p.event_ts_utc < s.event_ts_utc + interval '168 hours' then 'reached'
-            when p.event_ts_utc = s.event_ts_utc + interval '168 hours' then 'boundary_unconfirmed'
+            when p.event_ts_utc <= s.event_ts_utc + interval '168 hours' then 'reached'
             else 'outside_window' end as sequence_status
 from starts s
 left join lateral (

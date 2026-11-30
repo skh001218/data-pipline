@@ -55,13 +55,14 @@ def _event(row):
 def _validated_rows(prior_rows) -> dict[str, SequenceRow]:
     if not isinstance(prior_rows, Mapping) or len(prior_rows) > _MAX_FIXTURE_ROWS:
         raise ValueError
+    # boundary_unconfirmed는 이전 정책이므로 허용하지 않는다.
     # 검증한 행 객체를 바로 담아 조립 때 입력 매핑을 다시 읽지 않는다.
     validated = {}
     for actor, row in prior_rows.items():
         if (not _key(actor) or actor in validated or len(validated) >= _MAX_FIXTURE_ROWS
                 or type(row) is not tuple or len(row) != 5 or row[0] != actor
                 or not _key(row[1]) or any(v is not None and not _key(v) for v in row[2:4])
-                or row[4] not in ('not_reached', 'reached', 'boundary_unconfirmed', 'outside_window')
+                or row[4] not in ('not_reached', 'reached', 'outside_window')
                 or (row[2] is None and row[3] is not None)
                 or (row[3] is None) != (row[4] == 'not_reached')
                 or len(set(v for v in row[1:4] if v is not None)) != sum(v is not None for v in row[1:4])):
@@ -96,6 +97,8 @@ def refresh_synthetic_actor_sequence(
 ) -> LocalActorSequenceRefresh:
     """같은 정의의 prior에 영향 사용자만 교체한 메모리 후보를 반환한다.
 
+    prior는 같은 UTC 경과 168시간 포함 정책으로 계산한 직전 합성 후보만
+    허용한다. 이전 정책 결과를 소급 채택하거나 마이그레이션하지 않는다.
     이벤트 키는 전역 ID가 아니라 (actor_id, event_id)이다. 이동은 양쪽
     사용자에 영향을 준다. 전체 이력의 완전성은 신뢰하는 호출자가 명시하며
     확인된 빈 tuple과 누락을 구분한다. 함수는 부분 증거로 완전성을 추론하지

@@ -34,8 +34,7 @@ def oracle(events):
         status = 'not_reached'
         if len(selected) == 3:
             elapsed = selected[2][3] - selected[0][3]
-            status = ('reached' if elapsed < timedelta(hours=168) else
-                      'boundary_unconfirmed' if elapsed == timedelta(hours=168) else 'outside_window')
+            status = 'reached' if elapsed <= timedelta(hours=168) else 'outside_window'
         result[actor] = (actor, selected[0][1], selected[1][1] if len(selected) > 1 else None,
                          selected[2][1] if len(selected) > 2 else None, status)
     return result
@@ -87,7 +86,7 @@ def test_combined_changes_full_oracle_and_exact_sql_scope(monkeypatch):
     print('combined add/edit/move/delete: full Python oracle matched; SQL actors=add,edit,move,target; drop empty; keep reads/calculations=0')
 
 
-@pytest.mark.parametrize('delta,status', [(-1, 'reached'), (0, 'boundary_unconfirmed'), (1, 'outside_window')])
+@pytest.mark.parametrize('delta,status', [(-1, 'reached'), (0, 'reached'), (1, 'outside_window')])
 def test_boundary_and_ascii_ties(delta, status):
     rows = (event('a', 'z', 'cart'), event('a', 'Z'), event('a', '~', 'order_paid',
             T + timedelta(hours=168, microseconds=delta)), event('a', 'A', 'cart'),
@@ -231,3 +230,35 @@ def test_confirmed_empty_removes_last_view_without_sql(monkeypatch):
     assert args['actor_inputs'].reads == ['drop']
     assert all(result.rows[a] is row for a, row in args['prior_rows'].items() if a != 'drop')
     print('confirmed empty actor: old view row removed; no SQL connection')
+
+
+@pytest.mark.parametrize('changes_kind', ['empty', 'equal', 'partial'])
+def test_deprecated_boundary_prior_is_rejected(changes_kind):
+    # 구 정책의 표시가 남은 prior는 무변경·부분 갱신에서도 소급 채택하지 않는다.
+    args, _ = fixture()
+    args['prior_rows']['keep'] = ('keep', '01', '02', '03', 'boundary_unconfirmed')
+    if changes_kind == 'empty':
+        args['changes'] = ()
+    elif changes_kind == 'equal':
+        args['changes'] = (local.ActorSequenceChange('modified', event('keep', '01'), event('keep', '01')),)
+    snapshot, identities = deepcopy(args['prior_rows']), dict(args['prior_rows'])
+    result = local.refresh_synthetic_actor_sequence(**args)
+    assert result.status == 'failed_offline' and result.rows is None
+    assert result.reasons == ('actor_sequence_refresh_rejected',)
+    assert args['prior_rows'] == snapshot
+    assert all(args['prior_rows'][a] is row for a, row in identities.items())
+    print(f'{changes_kind}: deprecated boundary_unconfirmed prior rejected; original preserved')
+
+
+def test_exact_boundary_late_payment_partial_refresh():
+    # 동일 포함 정책으로 만든 직전 후보에 정각 결제 한 건만 추가한다.
+    before = (event('a', '01'), event('a', '02', 'cart'), event('keep', '01'))
+    paid = event('a', '03', 'order_paid', T + timedelta(hours=168))
+    prior = oracle(before)
+    snapshot = deepcopy(prior)
+    result = local.refresh_synthetic_actor_sequence(_load(_example()), 'view_to_paid_funnel',
+        {'a': local.CompleteActorSequence((*before[:2], paid), True)}, prior,
+        changes=(local.ActorSequenceChange('added', None, paid),))
+    assert result.status == 'ready_offline' and result.rows == oracle((*before, paid))
+    assert result.rows['a'][-1] == 'reached'
+    assert result.rows['keep'] is prior['keep'] and prior == snapshot

@@ -9,6 +9,8 @@ from sqlite3 import dbapi2
 import subprocess
 import sys
 
+import yaml
+
 from generalization.cli import _load, main
 from generalization.source_v2 import recurrence as recurrence_model
 from generalization.source_v2.recurrence import generate_repurchase
@@ -25,6 +27,10 @@ def _plan(tmp_path, raw):
     proc = subprocess.run([str(ROOT / 'scripts/elp'), 'mart', 'plan', str(config)], cwd=tmp_path,
                           capture_output=True, text=True, timeout=10,
                           env={'PATH': str(os.path.dirname(sys.executable)) + os.pathsep + os.defpath,
+                               # 현재 로드된 기존 설치 경로만 하위 CLI에 전달한다.
+                               'PYTHONPATH': os.path.dirname(os.path.dirname(yaml.__file__)),
+                               'HOME': os.environ.get('HOME', str(tmp_path)),
+                               'TMPDIR': os.environ.get('TMPDIR', str(tmp_path)),
                                'LANG': 'C.UTF-8', 'PYTHONDONTWRITEBYTECODE': '1'})
     assert proc.stderr == ''
     return proc.returncode, json.loads(proc.stdout)
@@ -46,7 +52,7 @@ def test_v19_example_has_declarative_aggregate_and_synthetic_sequence_preview(tm
     assert aggregate['join_path'] is None and aggregate['generated_sql'] is None
     assert {item['reason'] for item in aggregate['unresolved']} >= {
         'join_evidence_unconfirmed', 'grain_evidence_unconfirmed', 'measure_binding_unconfirmed'}
-    # Compare launcher output with the untouched generator, including the unresolved edge.
+    # 실제 후보 실행기의 공개 구조와 포함 경계 metadata를 확인한다.
     model = generate_actor_sequence(_load(raw), 'view_to_paid_funnel')
     assert sequence == {
         'name': model.name, 'op': 'sequence', 'status': 'synthetic_sequence_preview',
@@ -55,9 +61,10 @@ def test_v19_example_has_declarative_aggregate_and_synthetic_sequence_preview(tm
         'reach_check_name': 'ordered_stage_reach_nonincreasing', 'reach_check_sql': model.reach_check_sql,
         'actor_grain_check_name': 'ordered_actor_grain_unique',
         'actor_grain_check_sql': model.actor_grain_check_sql,
-        'clock_scope': 'synthetic_utc_elapsed_from_first_view', 'exact_window_boundary': 'unconfirmed',
+        'clock_scope': 'synthetic_utc_elapsed_from_first_view', 'exact_window_boundary': 'inclusive',
     }
-    assert "then 'boundary_unconfirmed'" in sequence['generated_sql']
+    assert "<= s.event_ts_utc + interval '168 hours'" in sequence['generated_sql']
+    assert 'boundary_unconfirmed' not in sequence['generated_sql']
     executable = generate_repurchase(_load(raw), 'repurchase_30d', complete_through=date(2026, 2, 1))
     # The rendered SQL is byte-for-byte identical, but there is no executable binding.
     assert recurrence == {

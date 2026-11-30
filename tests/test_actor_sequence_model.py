@@ -14,6 +14,7 @@ def test_v19_actor_sequence_model():
     cfg = _load(_example())
     model = generate_actor_sequence(cfg, 'view_to_paid_funnel')
     assert model.execution_ready is False
+    assert model.exact_window_boundary == 'inclusive'
     sql = model.sql
     assert re.findall(r'\bfrom (\w+)', sql.split('\n', 1)[1]) == ['synthetic_common_events', 'events', 'starts', 'events', 'events']
     assert 'select distinct on (actor_id)' in sql
@@ -39,12 +40,11 @@ def test_v19_actor_sequence_model():
     assert not passes(1, 'b', 'order_paid', zero, '03')
     assert not passes(1, 'a', 'purchase', zero, '03')
     window = re.search(r"case when p[.]event_ts_utc is null then '([^']+)'\n"
-                       r"            when p[.]event_ts_utc (<) s[.]event_ts_utc [+] interval '(\d+) hours' then '([^']+)'\n"
-                       r"            when p[.]event_ts_utc (=) s[.]event_ts_utc [+] interval '(\d+) hours' then '([^']+)'\n"
+                       r"            when p[.]event_ts_utc (<=) s[.]event_ts_utc [+] interval '(\d+) hours' then '([^']+)'\n"
                        r"            else '([^']+)' end as sequence_status", sql)
     assert window is not None
-    missing, before, hours1, reached, equal, hours2, boundary, outside = window.groups()
-    ops = {'<': operator.lt, '=': operator.eq}
+    missing, before, hours1, reached, outside = window.groups()
+    ops = {'<=': operator.le}
 
     def status(paid_at):
         # The synthetic fixture emits order_paid only when paid_at is present.
@@ -52,13 +52,11 @@ def test_v19_actor_sequence_model():
             return missing
         if ops[before](paid_at, zero + timedelta(hours=int(hours1))):
             return reached
-        if ops[equal](paid_at, zero + timedelta(hours=int(hours2))):
-            return boundary
         return outside
 
     assert [status(t) for t in (None, zero, zero + timedelta(days=6), zero + timedelta(days=7),
                                 zero + timedelta(days=8))] == [
-        'not_reached', 'reached', 'reached', 'boundary_unconfirmed', 'outside_window']
+        'not_reached', 'reached', 'reached', 'reached', 'outside_window']
     cfg['tables']['orders']['events_from']['order_paid'] = 'other_time'
     with pytest.raises(ValueError, match='^order_paid_declaration_unconfirmed$'):
         generate_actor_sequence(cfg, 'view_to_paid_funnel')

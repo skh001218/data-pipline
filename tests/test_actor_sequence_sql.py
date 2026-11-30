@@ -102,7 +102,7 @@ def test_actor_sequence_sql_observes_168_hour_boundary():
     tick = timedelta(microseconds=1)
     cases = [
         ('before', boundary - tick, 'reached'),
-        ('exact', boundary, 'boundary_unconfirmed'),
+        ('exact', boundary, 'reached'),
         ('after', boundary + tick, 'outside_window'),
     ]
     events = []
@@ -113,10 +113,10 @@ def test_actor_sequence_sql_observes_168_hour_boundary():
 
     actual, counts, violations, duplicates, _ = _run_generated_funnel(model, events)
     assert duplicates == []
-    # Record the current HOLD at equality without giving it a business interpretation.
+    # 정각도 순서가 충족되면 도달로 판정한다.
     expected = sorted((actor, '01', '02', '03', status) for actor, _, status in cases)
     print(f'{duckdb.__version__}: boundary={boundary.isoformat()} actual={actual} counts={counts}')
     assert actual == expected
-    # Only the actor immediately before the boundary contributes to paid reach.
-    assert counts == [(3, 3, 1)]
+    # 직전과 정각 두 사용자 모두 결제 도달 수에 포함한다.
+    assert counts == [(3, 3, 2)]
     assert violations == []
