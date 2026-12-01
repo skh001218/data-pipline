@@ -1,0 +1,14 @@
+{
+  "source_id": "synthetic_visits",
+  "data_origin": "simulated_change",
+  "table": "visits",
+  "key_field": "member_code",
+  "key_namespace": "b4_fixture_member_code_v1",
+  "rows": [
+    {"visit_id": "v5", "member_code": " \tmb-10"},
+    {"visit_id": "v1", "member_code": "MISSING-9"},
+    {"visit_id": "v4", "member_code": null},
+    {"visit_id": "v2", "member_code": "MB-10\r\n"},
+    {"visit_id": "v3", "member_code": "mB-20"}
+  ]
+}

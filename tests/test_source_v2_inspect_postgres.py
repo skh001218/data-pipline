@@ -69,3 +69,15 @@ def test_missing_uniqueness_proof_is_not_a_clean_duplicate_sample():
     assert not report['allowed_on_catalog_observations']
     assert report['tables'][TABLE]['duplicate_keys'] is None
     assert report['issues'] == [{'path': f'tables.{TABLE}.key', 'code': 'duplicate_keys_unknown'}]
+
+
+def test_file_inspect_refuses_before_catalog_access():
+    config = {'contract_version': 2, 'source_id': 'fixture',
+              'connection': {'kind': 'file'}, 'files': ['sample.csv']}
+    cursor = Cursor([])
+    report = inspect_catalog(config, cursor, schema=SCHEMA)
+    assert cursor.calls == []
+    assert report['configuration_valid'] is True and report['execution_ready'] is False
+    assert report['allowed_on_catalog_observations'] is False
+    assert report['transaction_read_only'] is None and report['tables'] == {}
+    assert report['issues'] == [{'path': 'connection.kind', 'code': 'inspect_requires_postgres'}]

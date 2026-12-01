@@ -1,0 +1,16 @@
+{
+  "contract_version": 2,
+  "source_id": "synthetic_daily_aggregate",
+  "connection": {"kind": "postgres", "secret_ref": "FIXTURE_UNUSED", "read_from": "replica_or_cdc"},
+  "tables": {
+    "synthetic_aggregate_events": {
+      "role": "event_stream", "key": "event_id", "time": "event_ts_utc", "capture": "cdc",
+      "measures_from": {"amount_minor": "amount_minor"}
+    }
+  },
+  "definitions": {"timezone_for_calendar": "UTC"},
+  "marts": [
+    {"name": "daily_event_totals", "op": "aggregate", "grains": ["day"],
+     "measures": ["event_count", "amount_minor_sum"]}
+  ]
+}

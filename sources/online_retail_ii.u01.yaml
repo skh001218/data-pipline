@@ -1,0 +1,14 @@
+# B3 U-01 후보. 원본 열 매핑은 online_retail_ii.yaml을 사용한다.
+source_id: online_retail_ii
+definitions:
+  invoice_date_interpretation: source_local_time
+  timezone_for_calendar: Europe/London
+  revenue:
+    expr: Quantity * Price
+    sign: preserve_source_sign
+  cancellation_amount:
+    action: cancel
+    sign: preserve_source_sign
+  order_count:
+    mode: normal_orders_only
+    distinct: Invoice

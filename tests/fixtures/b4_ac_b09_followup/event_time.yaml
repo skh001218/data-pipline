@@ -1,0 +1,15 @@
+contract_version: 2
+source_id: b4_event_time_fixture
+connection: {kind: postgres, secret_ref: B4_SYNTHETIC_UNUSED, read_from: replica_or_cdc}
+tables:
+  events: {role: event_stream, key: event_id, time: event_ts, capture: cdc}
+  products: {role: dimension, key: product_id, history: scd2, capture: cdc}
+relationships:
+  - events.product_id -> products.product_id
+marts:
+  - name: fixture_product_by_state
+    op: aggregate
+    measures: [events]
+    grains: [day]
+    by: [products.product_state]
+    as_of: event_time

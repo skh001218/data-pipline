@@ -1,0 +1,7 @@
+version: 2
+sources:
+  - name: silver
+    schema: silver
+    tables:
+      - name: events_common
+      - name: b5_data_path_runs

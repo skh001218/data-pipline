@@ -1,0 +1,8 @@
+contract_version: 2
+source_id: b4_identity_fixture
+connection: {kind: postgres, secret_ref: B4_SYNTHETIC_UNUSED, read_from: replica_or_cdc}
+tables:
+  visits: {role: event_stream, key: visit_id, time: event_ts, capture: cdc}
+  memberships: {role: dimension, key: membership_id, capture: cdc}
+identity_links:
+  - visits.member_code ~ memberships.external_code (normalize: ascii_trim_upper)

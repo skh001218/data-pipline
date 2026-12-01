@@ -65,7 +65,7 @@ def _known_endpoint(endpoint, tables):
 
 
 def inspect_with_test_provider(config, provider):
-    """Exercise N-02 with an in-process test double, not a live metadata provider.
+    """Exercise Postgres metadata requirements with an in-process test double.
 
     A future live command must independently enforce authorization, read-only
     privileges, bounded sampling and connection cleanup before providing observations.
@@ -76,6 +76,9 @@ def inspect_with_test_provider(config, provider):
               'execution_ready': False, 'allowed_on_supplied_observations': False,
               'issues': errors, 'tables': {}, 'relationship_drafts': []}
     if errors:
+        return report
+    if config['connection']['kind'] != 'postgres':
+        report['issues'] = [{'path': 'connection.kind', 'code': 'inspect_requires_postgres'}]
         return report
     request = _requirements(config)
     # Copy the request so a double cannot accidentally modify the requirements being evaluated.

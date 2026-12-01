@@ -1,0 +1,7 @@
+name: b5_data_path
+version: '1.0.0'
+config-version: 2
+profile: b5_data_path
+
+flags:
+  send_anonymous_usage_stats: false

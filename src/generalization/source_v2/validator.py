@@ -2,6 +2,7 @@
 import json
 import math
 import re
+from datetime import datetime
 from pathlib import Path
 from .definition_refs import missing_definition_references
 from .operator_rules import check_marts
@@ -18,7 +19,17 @@ def _path(base, key):
     return f'{base}[{json.dumps(key, ensure_ascii=True)}]'
 
 
+def _valid_datetime(value):
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return False
+    return parsed.utcoffset() is not None
+
+
 def _check(value, schema, path):
+    if schema is False:
+        return [{'path': path or '$', 'reason': 'exclusive'}]
     errors = []
     def fail(reason, at=path):
         errors.append({'path': at or '$', 'reason': reason})
@@ -34,13 +45,24 @@ def _check(value, schema, path):
         fail('고정 선언과 다름')
     if 'enum' in schema and value not in schema['enum']:
         fail('허용된 선택지가 아님')
-    if 'oneOf' in schema and sum(not _check(value, s, path) for s in schema['oneOf']) != 1:
-        fail('비어 있지 않은 키 이름 또는 중복 없는 키 이름 목록 필요')
+    if 'minimum' in schema and matches['number'] and value < schema['minimum']:
+        fail('최솟값 미만')
+    if 'oneOf' in schema:
+        branches = [(option, _check(value, option, path)) for option in schema['oneOf']]
+        if sum(not problems for _, problems in branches) != 1:
+            structured = [problems for option, problems in branches
+                          if option.get('type') in ('object', 'array') and matches[option['type']]]
+            if len(structured) == 1 and structured[0]:
+                errors.extend(structured[0])
+            else:
+                fail('허용된 형식 중 하나와 일치해야 함')
     if isinstance(value, str):
         if len(value) < schema.get('minLength', 0):
             fail('빈 이름 불가')
         if 'pattern' in schema and re.search(schema['pattern'], value) is None:
             fail('이름 형식 위반; 인라인 접속 문자열 불가')
+        elif schema.get('format') == 'date-time' and not _valid_datetime(value):
+            fail('시간대가 포함된 유효한 승인 시각 필요')
     if isinstance(value, dict):
         props = schema.get('properties', {})
         for key in schema.get('required', []):
@@ -81,15 +103,21 @@ def validate(config):
     if errors:
         return errors
     # 확정 위반과 아직 해석할 수 없는 payload를 경로와 함께 반환해 실행을 막는다.
-    operator = check_marts(config.get('marts', []))
+    operator = check_marts(config.get('marts', []), source_id=config.get('source_id'))
     errors.extend({'path': issue['path'], 'reason': issue['code']} for issue in operator['errors'])
     # 같은 경로의 확정 오류가 있으면 모호한 문법 안내를 중복 반환하지 않는다.
     failed_paths = {issue['path'] for issue in operator['errors']}
     errors.extend({'path': item['path'], 'reason': 'unresolved: ' + item['reason']}
                   for item in operator['unspecified'] if item['path'] not in failed_paths)
     errors.extend(missing_definition_references(config))
+    tables = config.get('tables', {})
+    if config['connection']['kind'] == 'postgres':
+        for i, relationship in enumerate(config.get('relationships', [])):
+            if any(endpoint.strip().partition('.')[0] not in tables
+                   for endpoint in relationship.split('->')):
+                errors.append({'path': f'relationships[{i}]', 'reason': 'relationship_table_undeclared'})
     kept = {f'{table}.{column}'
-            for table, spec in config['tables'].items()
+            for table, spec in tables.items()
             for column, policy in spec.get('pii', {}).items() if policy == 'keep'}
     for i, mart in enumerate(config.get('marts', [])):
         for j, dimension in enumerate(mart.get('by', [])):
@@ -119,6 +147,8 @@ def assess_safety(config, evidence=None):
               'errors': errors, 'unresolved': [], 'confirmed': []}
     if errors:
         return report
+    if config['connection']['kind'] == 'file':
+        report['unresolved'].append({'path': 'files', 'reason': 'file_reader_evidence_unconfirmed'})
     # 설정 파일에서 증거를 받지 않고 현재 설정과 같은 내부 증거만 사용한다.
     if not isinstance(evidence, dict):
         evidence = {}
@@ -140,6 +170,9 @@ def assess_safety(config, evidence=None):
 
     for i, mart in enumerate(config.get('marts', [])):
         path = f'marts[{i}]'
+        if mart['op'] == 'custom':
+            report['unresolved'].append({'path': f'{path}.sql_sha256',
+                                         'reason': 'approved_sql_evidence_unconfirmed'})
         measure_paths = [f'{path}.measures[{j}]' for j, _ in enumerate(mart.get('measures', []))]
         measure_paths += [f'{path}.{k}' for k in ('measure', 'numerator', 'denominator') if k in mart]
         grains = mart.get('grains', [])
