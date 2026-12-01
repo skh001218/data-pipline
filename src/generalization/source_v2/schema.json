@@ -14,7 +14,10 @@
       "type": "object",
       "properties": {
         "kind": {
-          "const": "postgres"
+          "enum": [
+            "postgres",
+            "file"
+          ]
         },
         "secret_ref": {
           "type": "string",
@@ -29,9 +32,7 @@
         }
       },
       "required": [
-        "kind",
-        "secret_ref",
-        "read_from"
+        "kind"
       ],
       "additionalProperties": false
     },
@@ -198,11 +199,21 @@
         ]
       }
     },
+    "files": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "\\S"
+      },
+      "minItems": 1,
+      "uniqueItems": true
+    },
     "relationships": {
       "type": "array",
       "items": {
         "type": "string",
-        "pattern": "^\\s*[^\\s.]+\\.[^\\s.]+\\s*->\\s*[^\\s.]+\\.[^\\s.]+\\s*$"
+        "pattern": "^\\s*(?:(?!->)[^\\s.])+\\.(?:(?!->)[^\\s.])+\\s*->\\s*(?:(?!->)[^\\s.])+\\.(?:(?!->)[^\\s.])+\\s*$"
       }
     },
     "identity_links": {
@@ -282,7 +293,8 @@
               "rank",
               "sequence",
               "recurrence",
-              "window"
+              "window",
+              "custom"
             ]
           },
           "measure": {
@@ -302,10 +314,12 @@
               "type": "string",
               "minLength": 1,
               "pattern": "\\S"
-            }
+            },
+            "minItems": 1
           },
           "grains": {
             "type": "array",
+            "minItems": 1,
             "items": {
               "enum": [
                 "day",
@@ -334,7 +348,8 @@
               "type": "string",
               "minLength": 1,
               "pattern": "\\S"
-            }
+            },
+            "minItems": 1
           },
           "within": {},
           "mode": {
@@ -376,8 +391,10 @@
           },
           "within_days": {
             "type": "array",
+            "minItems": 1,
             "items": {
-              "type": "integer"
+              "type": "integer",
+              "minimum": 1
             }
           },
           "cohort_grain": {
@@ -385,6 +402,31 @@
               "day",
               "week",
               "month"
+            ]
+          },
+          "sql_sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+          },
+          "generated_by": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          },
+          "approved_by": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          },
+          "approved_at": {
+            "type": "string",
+            "format": "date-time",
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-](0[0-9]|1[0-9]|2[0-3]):[0-5][0-9])(?![\\s\\S])"
+          },
+          "label": {
+            "enum": [
+              "LLM 생성 · 검토 전",
+              "검토됨"
             ]
           }
         },
@@ -399,10 +441,14 @@
               "properties": {
                 "op": {
                   "const": "sequence"
+                },
+                "mode": {
+                  "const": "ordered"
                 }
               },
               "required": [
-                "op"
+                "op",
+                "mode"
               ]
             },
             "then": {
@@ -411,16 +457,136 @@
                   "type": "object",
                   "properties": {
                     "actor": {
-                      "type": "boolean"
+                      "const": true
                     },
                     "session": {},
                     "days": {
-                      "type": "integer"
+                      "type": "integer",
+                      "minimum": 1
                     }
                   },
                   "required": [],
                   "additionalProperties": false
                 }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "op": {
+                  "const": "sequence"
+                },
+                "mode": {
+                  "const": "reach"
+                }
+              },
+              "required": [
+                "op",
+                "mode"
+              ]
+            },
+            "then": {
+              "properties": {
+                "within": {
+                  "oneOf": [
+                    {
+                      "const": "session"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "actor": {
+                          "const": true
+                        },
+                        "session": {},
+                        "days": {
+                          "type": "integer",
+                          "minimum": 1
+                        }
+                      },
+                      "required": [],
+                      "additionalProperties": false
+                    }
+                  ]
+                },
+                "steps": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "\\S"
+                  },
+                  "minItems": 1,
+                  "uniqueItems": true
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "op": {
+                  "const": "custom"
+                }
+              },
+              "required": [
+                "op"
+              ]
+            },
+            "then": {
+              "required": [
+                "sql_sha256",
+                "generated_by",
+                "approved_by",
+                "approved_at",
+                "label"
+              ],
+              "properties": {
+                "measure": false,
+                "top_n": false,
+                "numerator": false,
+                "denominator": false,
+                "function": false,
+                "measures": false,
+                "grains": false,
+                "by": false,
+                "as_of": false,
+                "steps": false,
+                "within": false,
+                "mode": false,
+                "start": false,
+                "again": false,
+                "within_days": false,
+                "cohort_grain": false
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "op": {
+                  "enum": [
+                    "aggregate",
+                    "ratio",
+                    "rank",
+                    "sequence",
+                    "recurrence",
+                    "window"
+                  ]
+                }
+              },
+              "required": [
+                "op"
+              ]
+            },
+            "then": {
+              "properties": {
+                "sql_sha256": false,
+                "generated_by": false,
+                "approved_by": false,
+                "approved_at": false,
+                "label": false
               }
             }
           }
@@ -460,11 +626,84 @@
   "required": [
     "contract_version",
     "source_id",
-    "connection",
-    "tables"
+    "connection"
   ],
   "additionalProperties": false,
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "connection": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "const": "postgres"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          }
+        },
+        "required": [
+          "connection"
+        ]
+      },
+      "then": {
+        "required": [
+          "tables"
+        ],
+        "properties": {
+          "files": false,
+          "connection": {
+            "required": [
+              "secret_ref",
+              "read_from"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "connection": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "const": "file"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          }
+        },
+        "required": [
+          "connection"
+        ]
+      },
+      "then": {
+        "required": [
+          "files"
+        ],
+        "properties": {
+          "tables": false,
+          "relationships": {
+            "items": false
+          },
+          "connection": {
+            "properties": {
+              "secret_ref": false,
+              "read_only": false,
+              "read_from": false
+            }
+          }
+        }
+      }
+    }
+  ],
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "P1 오프라인 격리 계약 후보 (전체 v2 아님)",
-  "$comment": "기획 ref 236973d859940bbbcfe68c6a7ba8fd52eb3c81dc. 기본값 없음. overlap 수치 범위 미확정."
+  "$comment": "기획 e02bd7ea403634cab268b75b0c1080d5ec47545e 배치 §4·§13 B1. overlap 수치 범위 미확정."
 }

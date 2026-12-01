@@ -1,4 +1,4 @@
-"""elp 명령의 오프라인 진입점. 실제 연결과 비밀 해석은 수행하지 않는다."""
+"""elp 소스 검증과 승인된 B1 연결 점검 진입점."""
 import argparse
 import json
 from pathlib import Path
@@ -54,12 +54,18 @@ def _inspect_file(path, test_provider):
                 'issues': [{'path': path, 'code': code}], 'tables': {},
                 'relationship_drafts': []}
 
-    # 일반 호출은 파일도 읽지 않는다. 환경, CLI 플래그, 설정으로 제공자를 선택할 수 없다.
+    approval = None
     if test_provider is None:
-        return 3, refused('approved_provider_unavailable', path='connection', config_valid=None)
+        from .source_v2.approved_b1_inspect import ApprovalError, read_approval
+
+        try:
+            approval = read_approval()
+        except ApprovalError:
+            return 3, refused('approved_provider_scope_unconfirmed', path='connection', config_valid=None)
+        if approval is None:
+            return 3, refused('approved_provider_unavailable', path='connection', config_valid=None)
 
     import yaml
-    from .source_v2.inspect_offline import inspect_with_test_provider
 
     try:
         raw = path.read_bytes()
@@ -69,13 +75,34 @@ def _inspect_file(path, test_provider):
         config = _load(raw)
     except (yaml.YAMLError, UnicodeError, ValueError, RecursionError):
         return 2, refused('invalid_yaml')
+    if approval is not None:
+        from .source_v2.approved_b1_inspect import SessionError, inspect_approved
+        from .source_v2.validator import validate
+
+        try:
+            if validate(config):
+                return 2, refused('invalid_config_value')
+        except (TypeError, ValueError, RecursionError):
+            return 2, refused('invalid_config_value')
+        try:
+            result = inspect_approved(config, raw, approval)
+        except ApprovalError:
+            return 3, refused('approved_provider_scope_unconfirmed', path='connection', config_valid=True)
+        except (SessionError, ImportError):
+            return 2, refused('approved_session_unconfirmed', path='connection', config_valid=True)
+        result['inspection_status'] = 'completed'
+        return (0 if result['allowed_on_catalog_and_sample_observations'] else 2), result
+
+    from .source_v2.inspect_offline import inspect_with_test_provider
+
     try:
         result = inspect_with_test_provider(config, test_provider)
     except Exception:
         # 테스트 이음새에서도 제공자가 던진 원문을 진단에 내보내지 않는다.
         return 2, refused('inspect_test_provider_failed', config_valid=None)
     # 모의 정상 판정도 실제 inspect 성공 코드(0)를 반환하지 않는다.
-    result['inspection_status'] = 'synthetic_only' if result['configuration_valid'] else 'not_run'
+    postgres = result['configuration_valid'] and config['connection']['kind'] == 'postgres'
+    result['inspection_status'] = 'synthetic_only' if postgres else 'not_run'
     return (2 if result['issues'] else 3), result
 
 

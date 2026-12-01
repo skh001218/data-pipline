@@ -1,5 +1,5 @@
 """Read-only PostgreSQL catalog adapter for a caller-owned cursor (not a CLI)."""
-from psycopg import Error
+from psycopg import Error, sql
 
 from .inspect_decision import decide
 from .inspect_offline import _requirements
@@ -28,7 +28,7 @@ WHERE a.attrelid = %s::oid AND a.attnum > 0 AND NOT a.attisdropped
   AND a.attname::text = ANY(%s::text[])
 """
 # Only a validated, immediate unique constraint on the exact ordered non-null tuple
-# proves no duplicates here. No sample or base-table scan is issued.
+# proves no duplicates on a catalog-only inspection.
 _UNIQUE = """
 SELECT EXISTS (
     SELECT 1 FROM pg_catalog.pg_constraint AS k
@@ -51,14 +51,39 @@ def _boolean(row):
     return row[0] if row and len(row) == 1 and type(row[0]) is bool else None
 
 
-def inspect_catalog(config, cursor, *, schema, type_compatible=None, account_writes=None):
-    """Run catalog SELECTs on a trusted caller's already-open transaction/cursor.
+def _duplicate_observation(cursor, oid, schema, table, columns, sample_limit):
+    cursor.execute(_UNIQUE, (oid, list(columns)))
+    if _boolean(cursor.fetchone()) is True:
+        return False
+    if sample_limit is None:
+        return None
+    identifiers = tuple(map(sql.Identifier, columns))
+    names = sql.SQL(', ').join(identifiers)
+    nonnull = sql.SQL(' AND ').join(sql.SQL('{} IS NOT NULL').format(col) for col in identifiers)
+    cursor.execute(sql.SQL('''
+        SELECT EXISTS (
+            SELECT 1
+            FROM (SELECT {names} FROM ONLY {relation} LIMIT %s) AS sample
+            WHERE {nonnull}
+            GROUP BY {names}
+            HAVING count(*) > 1
+        )
+    ''').format(names=names, nonnull=nonnull, relation=sql.Identifier(schema, table)), (sample_limit,))
+    # Nulls do not match a relationship; a clean sample never proves key uniqueness.
+    return True if _boolean(cursor.fetchone()) is True else None
+
+
+def inspect_catalog(config, cursor, *, schema, type_compatible=None, account_writes=None,
+                    sample_limit=None):
+    """Run catalog SELECTs for Postgres on a trusted caller's open transaction/cursor.
 
     Caller must pin session, role, schema and timeouts, prove account-wide write
     capability independently, and own rollback and close. A scoped ACL pass is
     not proof against writes elsewhere, role switching or executable functions.
-    type_compatible is a trusted role/column policy, not a setting. The adapter
-    does not resolve credentials, sample data, infer keys or admit execution.
+    type_compatible is a trusted role/column policy, not a setting. A trusted
+    caller can opt into a bounded key sample after authorizing base-table reads.
+    The sample detects duplicates without returning keys or proving uniqueness.
+    The adapter does not resolve credentials, infer keys or admit execution.
     """
     errors = validate(config)
     report = {'scope': 'postgres_catalog_only', 'configuration_valid': not errors,
@@ -71,8 +96,15 @@ def inspect_catalog(config, cursor, *, schema, type_compatible=None, account_wri
         report['issues'].append({'path': path, 'code': code})
         return report
 
+    if config['connection']['kind'] != 'postgres':
+        return refuse('connection.kind', 'inspect_requires_postgres')
     if not isinstance(schema, str) or not schema.strip():
         return refuse('tables', 'schema_scope_unconfirmed')
+    if sample_limit is not None:
+        if type(sample_limit) is not int or not 2 <= sample_limit <= 10_000:
+            return refuse('tables', 'key_sample_limit_invalid')
+        report['scope'] = 'postgres_catalog_and_key_sample'
+        report['allowed_on_catalog_and_sample_observations'] = False
     requirements = _requirements(config)
     try:
         cursor.execute(_TRANSACTION)
@@ -103,6 +135,7 @@ def inspect_catalog(config, cursor, *, schema, type_compatible=None, account_wri
             return report
 
         evidence = {}
+        eligible_columns = set()
         for table, spec in requirements.items():
             relation = relations[table]
             if relation is None:
@@ -129,15 +162,37 @@ def inspect_catalog(config, cursor, *, schema, type_compatible=None, account_wri
                               if callable(type_compatible) and isinstance(type_name, str) else None)
                 obs['columns'][column] = {'exists': True, 'type_name': type_name,
                                           'role_type_compatible': compatible if type(compatible) is bool else None}
+                if readable is True and compatible is True:
+                    eligible_columns.add((table, column))
             if all(obs['columns'][key]['exists'] is True for key in spec['key']):
-                cursor.execute(_UNIQUE, (oid, list(spec['key'])))
-                if _boolean(cursor.fetchone()) is True:
-                    obs['duplicate_keys'] = False
+                key_limit = sample_limit if all(
+                    (table, key) in eligible_columns for key in spec['key']) else None
+                obs['duplicate_keys'] = _duplicate_observation(
+                    cursor, oid, schema, table, spec['key'], key_limit)
+
+        for index, relationship in enumerate(config.get('relationships', [])):
+            left, right = (tuple(endpoint.strip().split('.')) for endpoint in relationship.split('->'))
+            if left not in eligible_columns or right not in eligible_columns:
+                report['issues'].append({'path': f'relationships[{index}]',
+                                         'code': 'relationship_columns_unconfirmed'})
+                continue
+            table, column = right
+            if requirements[table]['key'] == (column,):
+                duplicates = evidence[table]['duplicate_keys']
+            else:
+                duplicates = _duplicate_observation(
+                    cursor, relations[table][0], schema, table, (column,), sample_limit)
+            if duplicates is not False:
+                report['issues'].append({'path': f'relationships[{index}]',
+                                         'code': 'relationship_target_not_unique' if duplicates is True
+                                         else 'relationship_target_uniqueness_unknown'})
     except Error:
         # Do not echo driver messages, input values or queries. Caller owns recovery.
         return refuse('connection', 'catalog_read_failed')
     report['tables'] = evidence
     verdict = decide(requirements, evidence, effective_writes)
     report['issues'].extend(verdict['issues'])
-    report['allowed_on_catalog_observations'] = not report['issues']
+    observation_flag = ('allowed_on_catalog_observations' if sample_limit is None
+                        else 'allowed_on_catalog_and_sample_observations')
+    report[observation_flag] = not report['issues']
     return report

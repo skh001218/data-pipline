@@ -1,0 +1,13 @@
+{
+  "source_id": "synthetic_memberships",
+  "data_origin": "simulated_change",
+  "table": "memberships",
+  "key_field": "external_code",
+  "key_namespace": "b4_fixture_member_code_v1",
+  "rows": [
+    {"membership_id": "m20", "external_code": " MB-20 "},
+    {"membership_id": "m10", "external_code": "mb-10"},
+    {"membership_id": "m99", "external_code": "MB-99"},
+    {"membership_id": "no-code", "external_code": null}
+  ]
+}
