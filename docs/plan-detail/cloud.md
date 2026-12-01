@@ -27,7 +27,7 @@
 | Flink | BigQuery Engine for Apache Flink | 관리형(Preview로 보임) | 사용 가능 여부와 상태. 안 되면 U-07의 대안 |
 | ClickHouse | ClickHouse Cloud(GCP Marketplace) | 외부 회사 관리형 | 계약·비용, 네트워크 연결 |
 | Redis | Memorystore | 관리형 | 최소 크기 비용 |
-| Slack 봇 | Cloud Run 서비스(Socket Mode) | 관리형 실행 환경 | 상시 연결 유지 |
+| Hermes 봇 + elp 도구 계층 | Cloud Run 서비스(Socket Mode) | 관리형 실행 환경 | 상시 연결 유지, Hermes를 컨테이너로 실행하는 방법 |
 | LLM | 제공사 API | 외부 과금 | 제공사·예산은 사용자 결정(U-06) |
 | 비밀값 | Secret Manager | 관리형 | — |
 | 이미지 | Artifact Registry | 관리형 | — |
@@ -45,7 +45,7 @@
 ## 3. LLM API (클라우드 전용)
 | 항목 | 규칙 |
 |---|---|
-| 어댑터 | 로컬과 같은 공통 어댑터에 API 구현을 끼운다(`nl-mart.md` §3) |
+| 연결 | 클라우드 Hermes 봇이 API 제공사 모델을 쓴다. elp 도구 계층과 안전 규칙은 로컬과 같다(`nl-mart.md` §3) |
 | 키 | Secret Manager에만 둔다. 코드·로그·Slack에 출력 금지 |
 | 상한 | 월 예산, 하루 호출 수, 요청당 토큰. 넘으면 차단하고 메뉴 조회로 안내한다. 값은 사용자가 정한다 |
 | 전송 범위 | 로컬과 같다. 데이터 행, 결과값, ID, IP, URL은 보내지 않는다 |
