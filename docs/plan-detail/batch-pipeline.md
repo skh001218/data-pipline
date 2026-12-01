@@ -439,6 +439,7 @@ slack: { llm_dimension_allowlist: [categories.name, customers.tier] }
 | B4 | `dbt/stage2_scd2`, `src/ingest/scd2_*` | P4 초안 브랜치, 합성 시점 조인 실측 | 제한 범위 완료: §11.1 경계 6개를 실제 CDC → Iceberg → silver → gold로 검증(고정 PostgreSQL 트랜잭션 5개로 변경 생성), AC-B09 §7 fixture 수용(소스 간 식별자 연결률 기록 포함) | 표본 확대, 누적 구매액 규칙 시뮬레이터(제안), 병합 |
 | B5 | `dags/daily_batch.py`, `src/ingest/pg_*_publish.py`(원자 게시·실패 시 직전본) | P5 초안 브랜치(N-11 준비) | 제한 범위 통과: AC-B10(합성 재생, PostgreSQL·Iceberg·gold 실제 커밋), AC-B11(NASA 실데이터 64줄, 마트 3종 전행 일치), AC-B13 지연 기록 | 표본 확대, Airflow 10분 DAG 실행, 병합 |
 
+- **통합 후보 (2026-12-01 21시, 데브)**: B0~B5 후보를 하나의 패치(100개 경로)로 합쳤다. Airflow 3.4에서 `batch_refresh`(CDC 선택 태스크 포함)와 `batch_daily_close`가 스케줄러로 자동 생성·실행됐다(10분 갱신은 실제 시계, 일일은 격리 시계). ctl 관리 테이블 읽기·쓰기, MetricFlow 자동 발견, 승인된 `inspect`를 포함한다. main에는 #395(`35c14da`)로 반영됐고 배치 예약은 처음 등록할 때 일시 정지 상태다. 실제 시계 자동 게시 성공·장시간 운영·실데이터 gold·R5 연결은 미실측이다.
 - AC-B14(bronze 합류)는 실시간 경로 R5에서 확인한다.
 - 단계마다 기존 게시본, 실패 기록, 보호 파일이 바뀌지 않았는지 확인한다.
 
