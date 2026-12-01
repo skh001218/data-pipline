@@ -400,6 +400,19 @@ slack: { llm_dimension_allowlist: [categories.name, customers.tier] }
 | B4 조인·이력 | 관계 경로, SCD2, 알 수 없음, fan-out 거부, 소스 간 연결 | AC-B06, AC-B09 | 지원 조인 종류를 줄이고 기록한다 |
 | B5 주기 갱신 | 영향 범위 계산, 증분 게시, 갱신 겹침 방지, 지연 기록, 하루 1회 대조 | AC-B10, AC-B11, AC-B13 | 해당 연산은 전체 재계산으로 바꾸고 기록한다 |
 
+### 13.1 단계별 출발점과 진행 상황 (2026-12-01)
+
+처음부터 만들지 않는다. 아래 "출발점"을 가져와 고치고, 부족한 경계만 새로 시험한다. 데브 결과는 데브 작업 공간 `elp-dev-operations/controller-v2/v21/<단계>/`의 인계(handoff)·영수증(receipt)에 있고, main에는 아직 병합되지 않았다.
+
+| 단계 | 출발점: main에 있는 코드·결과 | 출발점: 보존 브랜치·데브 기존 산출물 | 데브 v21 진행 결과 | 남은 것 |
+|---|---|---|---|---|
+| B0 | `src/generalization/p0_*`, `scripts/prepare_p0_pg_once.py`, 문서 `docs/p0-*.md`(#381) | P0 CDC 실측 영수증(pgoutput, 재시작), P0 순서 퍼널 실측 | 실험 4개 판정: ① 가능 ② 조건부(겹침 + 전체 키 대조) ③ 조건부(기존과 차이 0행, 모델당 약 0.28초, 기본 플래너에서는 15초 제한 초과 사례) ④ 조건부(합성 마트를 `mf list metrics`가 자동 발견) | ③ 허용 시간(U-13) |
+| B1 | `src/generalization/source_v2`, `scripts/elp`(#379), `demo_input_*`(#380) | 데브 P1 데모 운영 DB(별도 컨테이너, 네트워크 없음)·적재·읽기 역할 | 후보 패치: AC-B01(`op: custom` 출처 키, 배타 필드, 인라인 SQL 거부), AC-B02(쓰기 권한 거부 `writes_observed`), bronze `data_origin` 규칙(real/replay/simulated_change). 시험 35건 통과 | 패치 병합, `kind: file` 파일 목록 형식 |
+| B2 | 1단계 수집 코드(`src/ingest/records.py`, `identity.py`), 재생기 | 데브 P2 PostgreSQL 재생·CDC 실측 | AC-B03~05 제한 범위 통과: PostgreSQL 18.7 → Iceberg v2(PyIceberg, 로컬 SQLite 카탈로그). 늦은 커밋 회수, 쓰기 직전·커밋 직후 종료 재현, CDC 재시작 후 추가 반영 0, 삭제 반영 | 표본(4~6행)을 데모 데이터로 확대, Airflow 태스크화, 병합 |
+| B3 | 2단계 `dbt/stage2`(모델 14개·검사 85건), `src/generalization`의 G0~G2 생성기 | P3 초안 브랜치, P3 동등성 증거(G1 2개·G2 3개, 7,317행 전행 일치) | 보류: 월 누계(`window`)·행위자 퍼널 단위 통과, AC-B12 단위 표본 통과 | 공용 범용 검사 경로, `sequence.mode: reach`, **G0 게시 스냅샷 확보**, NASA `top_objects` 순위 불일치 해소 |
+| B4 | `dbt/stage2_scd2`, `src/ingest/scd2_*` | P4 초안 브랜치, 합성 시점 조인 실측 | 관계 7개와 fan-out 방어 확인. 실제 SCD2(AC-B06)는 원천(결제 시각·등급 변경)이 없어 미검증 | 변경 시뮬레이터 합성 변경으로 검증. 업무 정의는 U-01 |
+| B5 | `dags/daily_batch.py`, `src/ingest/pg_*_publish.py`(원자 게시·실패 시 직전본) | P5 초안 브랜치(N-11 준비) | 대기 | B2~B4 뒤 |
+
 - AC-B14(bronze 합류)는 실시간 경로 R5에서 확인한다.
 - 단계마다 기존 게시본, 실패 기록, 보호 파일이 바뀌지 않았는지 확인한다.
 
@@ -421,12 +434,9 @@ slack: { llm_dimension_allowlist: [categories.name, customers.tier] }
 | `lake_io` | 완료 단계의 파일을 그대로 둔다. 새 bronze는 Iceberg다 |
 | 기존 게시본, 실패 기록, 보호 파일 | 바꾸지 않는다 |
 
-## 15. 진행 현황 (2026-12-01, 사실 기록)
-| 단계 | 상태 | 남은 것 |
-|---|---|---|
-| B0 | 🔶 준비만 했다. 합성 fixture, 독립 오라클, 시나리오 미리보기가 main에 있다(#381, 문서 `docs/p0-*.md`) | 실제 데모 DB에서 실험 ①~④와 판정 |
-| B1 | 🔶 오프라인 검증기와 파일 매핑이 main에 있다(#379·#380) | 실제 데모 DB 연결·권한 검사·일괄 적재, bronze 원천 표시 |
-| B2~B5 | ⬜ main 반영 없음. 합성 초안은 병합 없이 닫혔고 브랜치는 보존돼 있다 | B0 판정 뒤 다시 정리해서 진행. B2는 bronze를 Iceberg로 쓴다 |
+## 15. 진행 현황
+
+§13.1로 옮겼다. 전체 요약은 `docs/plan.md` §4.
 
 ## 16. 참고 자료
 - Debezium PostgreSQL 커넥터와 논리 디코딩 출력 플러그인: https://debezium.io/documentation/reference/stable/connectors/postgresql.html , https://debezium.io/documentation/reference/stable/postgres-plugins.html
