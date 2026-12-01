@@ -34,7 +34,10 @@
 | 연산 경로 / LLM SQL 경로 | 자연어 마트 설계의 두 경로. LLM SQL 마트는 `op: custom` |
 | 승인 카드 | Slack에서 사람이 [만들기] / [수정] / [취소]를 누르는 카드 |
 | 사람 승인 | 승인 카드에서 [만들기]를 누른 것. 이 전에는 실행·게시하지 않는다 |
-| 구독 CLI / API / 가짜 LLM | LLM 실행 방식. 로컬 / 클라우드 / CI·시험 |
+| Hermes 봇 | Slack에서 대화하는 봇. Hermes Agent 전용 프로필. elp 도구만 부를 수 있다 |
+| elp 도구 계층 | Hermes 봇이 부르는 우리 코드(MCP 서버 또는 CLI). 안전 규칙, 실행, Slack 결과 게시를 맡는다 |
+| 결과값 처리 a | 조회 결과·예시 행은 도구가 Slack에 직접 올리고 LLM에는 보내지 않는 방식 |
+| 구독 / API / 가짜 LLM | Hermes 봇의 LLM 실행 방식. 로컬 / 클라우드 / CI·시험 |
 | 하네스 | 가짜 LLM을 끼워 정해진 사례(H-01~H-14)를 자동으로 돌리는 시험 장치 |
 | 정답지(오라클) | 시스템과 따로 계산한 기대값. 결과 대조의 기준 |
 | DLQ | 깨진 이벤트를 버리지 않고 모아 두는 곳. Kafka `shop.events.dlq` + `bronze.shop_events_dlq` |
@@ -75,5 +78,7 @@
 | `generic_refresh` DAG | `batch_refresh`, 하루 1회 `batch_daily_close` |
 | 확인 카드 | 승인 카드 |
 | Slack A 명령 / B 메뉴 / D 자연어+확인 | 명령 조회(개발용) / 메뉴 조회 / 자연어 조회 |
+| LLM 공통 어댑터, 구독 CLI 하위 프로세스 | Hermes 봇 + elp 도구 계층(v21.3) |
+| `@mart-bot`, 직접 만든 Bolt 봇 | Hermes 봇(v21.3) |
 | 데모 운영 DB | 운영 DB(데모) |
 | 스트리밍(5단계) | 완료된 5단계 Kafka. 현재 실시간 경로와 구분한다 |
