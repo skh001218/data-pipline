@@ -1,0 +1,4 @@
+**
+!flink.Dockerfile
+!jvm/
+!jvm/pom.xml

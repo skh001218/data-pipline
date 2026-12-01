@@ -1,0 +1,16 @@
+{"type":"record","name":"ShopEvent","namespace":"elp.realtime","fields":[
+  {"name":"event_id","type":"string"},
+  {"name":"event_ts","type":{"type":"long","logicalType":"timestamp-millis"}},
+  {"name":"original_event_ts","type":{"type":"long","logicalType":"timestamp-millis"}},
+  {"name":"event_type","type":{"type":"enum","name":"EventType","symbols":["view","cart","remove_from_cart","purchase"]}},
+  {"name":"user_key","type":"string"},
+  {"name":"session_key","type":"string"},
+  {"name":"product_id","type":"long"},
+  {"name":"category_id","type":"long"},
+  {"name":"category_top","type":["null","string"],"default":null},
+  {"name":"brand","type":["null","string"],"default":null},
+  {"name":"price","type":{"type":"bytes","logicalType":"decimal","precision":12,"scale":2}},
+  {"name":"price_band","type":"string"},
+  {"name":"data_origin","type":"string"},
+  {"name":"received_at","type":{"type":"long","logicalType":"timestamp-millis"}}
+]}
