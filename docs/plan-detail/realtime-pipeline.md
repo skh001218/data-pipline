@@ -95,13 +95,13 @@ Flink 작업 rt_events
 | 1 | `malformed` | JSON 파싱 실패, 필수 필드 없음, 타입·enum 위반 | DLQ |
 | 2 | `future` | `event_ts` > `received_at` + 5분(제안값) | DLQ |
 | 3 | `duplicate` | 같은 `event_id`를 이미 받음(상태 보존 24시간, 제안값) | 버리고 개수만 센다. 처음 받은 같은 이벤트가 이미 bronze에 있다 |
-| 4 | `late` | 워터마크 + 허용 지연이 지난 창에 속함 | 실시간 마트에는 넣지 않고 개수를 센다. bronze에는 넣는다 → 배치 확정에서 반영 |
+| 4 | `late` | 워터마크 + 허용 지연이 지난 창에 속함. **창마다 따로 판단한다(D-29)**: 1분·5분 창 중 닫힌 창에만 `late`, 열린 창에는 `accepted` | 닫힌 창의 실시간 마트에는 넣지 않고 창별 개수를 센다. bronze에는 한 번 넣는다 → 배치 확정에서 반영 |
 | 5 | `accepted` | 나머지 | 창 집계, 정형 토픽, bronze |
 
 - 이 분류 순서는 완료된 5단계 설계(`docs/stage5/`)와 같다. 그때는 직접 만든 확정 경계를 썼고, 이번에는 Flink 내장 워터마크를 쓴다.
 
 ### 6.2 워터마크와 창
-- 한 이벤트가 1분 창은 이미 닫혔고 5분 창은 아직 열려 있을 때의 분류(전체 `late` / 창별 처리)는 U-15에서 정한다.
+- **창별 판단 (D-29)**: 늦었는지는 창마다 따로 본다. 예: 10:01:30 구매가 10:04:10에 도착하면 1분 창 `[10:01, 10:02)`는 이미 닫혀(10:02 + 허용 지연 2분) 1분 마트에서는 `late`로 빠지고, 5분 창 `[10:00, 10:05)`는 열려 있어 5분 마트에는 들어간다.
 - 이벤트 시각(`event_ts`) 기준으로 집계한다. 처리 시각 기준 집계는 쓰지 않는다.
 - 워터마크: 지금까지 본 가장 늦은 `event_ts` − 30초(순서 어긋남 허용, 제안값).
 - 허용 지연: 2분(제안값). 창이 닫힌 뒤 2분 안에 온 이벤트는 그 창 결과를 고쳐 다시 쓴다. 그보다 늦으면 `late`.
@@ -128,7 +128,7 @@ Flink 작업 rt_events
 | `rt.events_1m` | 1분 고정 창 | `event_type` | ClickHouse | 1분 이벤트 수 |
 | `rt.revenue_1m` | 1분 고정 창 | `category_top` | ClickHouse | 1분 구매 수, 근사 구매액(price 합계) |
 | `rt.active_users_5m` | 5분 고정 창 | 없음 | ClickHouse | 5분 활성 사용자 수(고유 `user_key`, 정확 계산) |
-| `rt.top_products_5m` | 5분 고정 창 | 없음 | ClickHouse + Redis | 5분 구매 상위 상품 10개(동점이면 `product_id` 오름차순). 순위 기준(구매 건수 / 근사 구매액)은 U-16 |
+| `rt.top_products_5m` | 5분 고정 창 | 없음 | ClickHouse + Redis | 5분 **구매 건수** 상위 상품 10개(D-30, 동점이면 `product_id` 오름차순) |
 
 - 모든 행에 `window_start`, `window_end`, `status`(`provisional` / `final`), `updated_at`, `job_version`을 둔다.
 - 목록을 바꾸려면 기획 변경과 데브 개발이 필요하다. LLM이 새 실시간 마트를 만드는 기능은 추후 항목이다.
@@ -181,7 +181,7 @@ Flink 작업 rt_events
 | AC-R01 | 수집 | 재생기가 쓴 줄 수 = `shop.events.raw` 레코드 수(중복 허용, 누락 0). 수집기를 재시작해도 누락 0 |
 | AC-R02 | 형식 관리 | 호환 스키마 변경(기본값 있는 필드 추가)은 처리가 이어진다. 비호환 변경은 Registry가 거부한다 |
 | AC-R03 | DLQ | 깨진 이벤트가 모두 DLQ에 사유와 함께 있다(버린 이벤트 0). 재처리 뒤 중복 0 |
-| AC-R04 | 분류 | 분류별 이벤트 ID 집합이 정답지와 같다 |
+| AC-R04 | 분류 | 분류별 이벤트 ID 집합이 정답지와 같다. `late`·`accepted`는 창(1분·5분)별로 대조한다(D-29) |
 | AC-R05 | 창 집계 | 실시간 마트 값이 정답지의 창별 기대값과 같다(허용 지연 안 이벤트 기준) |
 | AC-R06 | 장애 복구 | 장애 지점 ①②③ 각각에서 재시작 결과 = 장애 없는 결과. 중복·누락 0 |
 | AC-R07 | 레이크 적재 | `bronze.shop_events`의 이벤트 ID 집합 = 정답지의 accepted ∪ late 집합이고, 각 ID는 한 번만 있다(정확히 한 번). malformed·future는 `bronze.shop_events_dlq`에 있다 |
@@ -210,7 +210,7 @@ Flink 작업 rt_events
 | R0 | 5단계 Kafka 실행 경험(`scripts/run_s5_*`) | 부분: Fluent Bit 4.0 → Kafka 4.0 재시작·SIGKILL 후 누락·중복 0(조건부), Flink 1.20 → ClickHouse 25.3 멱등 쓰기(조건부), Schema Registry 7.9 호환성 검사(가능). **Flink → Iceberg 정확히 한 번은 커넥터가 없어 미실행** | Iceberg Flink 커넥터 확보와 실험 |
 | R1 | `stream_replay.py`, `stream_schedule.py`, `stream_selection.py`(재생기), `identity.py`(결정적 ID) | AC-R01 통과: REES46 24행을 4배속 재생 → 앱 로그 → Fluent Bit → `shop.events.raw`. 수집기 정지·재시작 포함 누락·중복 0, 독립 오라클 대조 | 데이터 범위 확대 |
 | R2 | `stream_wire.py`(형식 검사), malformed 분류 | AC-R02·03 통과: Avro v1→v2(기본값 필드 추가) 처리, 비호환 3종 HTTP 409 거부, 깨진 이벤트 5건 DLQ → 수정 재처리 복구, 반복 재전송 6건 중복 처리, 버린 이벤트 0 | 데이터 범위 확대 |
-| R3 | `stream_batch.py`·`stream_reference.py`(분류 순서, 1분 창 집계, 독립 참조 계산) | 보류: Flink 1.20 MiniCluster에서 파싱·미래 검사·중복 제거·보강·내장 워터마크·1분·5분 창을 연결. 입력 75행의 다섯 분류 ID 집합(AC-R04)과 창 출력 28회·최신 행 20개(AC-R05)가 Python 오라클과 일치 | U-15(혼합 창 만료 분류), U-16(상위 상품 순위 기준) 결정 |
+| R3 | `stream_batch.py`·`stream_reference.py`(분류 순서, 1분 창 집계, 독립 참조 계산) | 보류: Flink 1.20 MiniCluster에서 파싱·미래 검사·중복 제거·보강·내장 워터마크·1분·5분 창을 연결. 입력 75행의 다섯 분류 ID 집합(AC-R04)과 창 출력 28회·최신 행 20개(AC-R05)가 Python 오라클과 일치 | D-29(창별 late)·D-30(구매 건수 순위)을 반영해 재판정 |
 | R4 | `stream_checkpoint*.py`, `stream_store.py`(장부·멱등 sink), `scripts/run_s5_stream_recovery_001.py`(장애 지점 ①②③) | 대기 | Flink 체크포인트로 다시 구현 |
 | R5 | `stream_bronze.py`·`stream_raw.py`(원문 선보존) | 대기 | Iceberg 적재, 배치 확정 |
 | R6 | 보존 브랜치 #139(지표 목록·차트), #140(조회 확인 규칙) | 대기 | — |
