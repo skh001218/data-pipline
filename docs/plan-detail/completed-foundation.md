@@ -37,3 +37,20 @@
 ## 4. 보류
 - 6단계 분석(Q1~Q3): 보류. 재개 여부는 U-11.
 - 이번 범위에서 빼기로 한 것(사용자 승인 2026-11-23): 분석 Q4~Q6, Spark 전체 기간 처리, 다조건 성능 실험, Metabase 대시보드, 고급 통계 검증, CI 확장, 실데이터 결함 사본, 스트리밍 장시간 실험.
+
+## 5. 코드 위치 (main) → 현재 단계
+
+| 코드 | 내용 | 쓰는 단계 |
+|---|---|---|
+| `src/ingest/records.py`, `identity.py`, `archive.py` | 원본 읽기, 결정적 ID | B2, R1 |
+| `src/ingest/silver.py`, `bronze_*.py`, `session_quality.py` | 정제·격리 규칙 | B2, B3 |
+| `src/ingest/pg_load.py`, `pg_*_publish.py`, `publish_*.py` | 적재, 원자 게시, 실패 시 직전본 | B3, B5 |
+| `src/ingest/scd2_*.py`, `dbt/stage2_scd2/` | SCD2 | B4 |
+| `dbt/stage2/` | 스타 스키마, 마트 3종, 검사 85건 | B3 |
+| `dags/monthly_split.py`, `dags/daily_batch.py`, `src/ingest/stage3_*.py` | Airflow 배치 | B5 |
+| `src/generalization/`(request_*, transaction_*, generate.py) | G0~G2 마트 생성 | B3 동등성 기준 |
+| `src/generalization/source_v2/`, `scripts/elp` | 소스 설정 검증기 | B1 |
+| `src/generalization/p0_*.py`, `demo_*.py` | B0 시나리오, 데모 입력 매핑 | B0, B1 |
+| `src/ingest/stream_*.py` | 재생기, Kafka 전송, 형식 검사, 분류, 장부, 체크포인트 | R1~R5 |
+| `src/ingest/spark_*.py` | Spark 분할·정제(4단계) | 비교 기준 |
+| `src/lake_io/` | 완료 단계 저장소 | 완료 단계 파일만 |
