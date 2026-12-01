@@ -378,7 +378,7 @@ slack: { llm_dimension_allowlist: [categories.name, customers.tier] }
 **절차**
 1. 운영 DB(데모)에 Online Retail II 주문·고객을 적재한다.
 2. 시뮬레이터가 `customers.tier`의 초기값과 등급 변경(UPDATE), 일부 고객 삭제를 넣는다. 각 변경은 커밋되고 CDC로 bronze에 들어간다. SCD2의 변경 시각은 커밋 시각이다(§6.3).
-3. 결제 사건 시각 `paid_at`은 원본 `InvoiceDate`에서 만든다. 시간대는 U-01을 따른다.
+3. 결제 사건 시각 `paid_at`은 원본 `InvoiceDate`에서 만든다. 시간대는 D-26(`Europe/London` 현지 시각)을 따른다.
 4. silver에서 `customers_scd2` 버전을 만들고, gold에서 "결제 당시 등급"(`as_of: event_time`)으로 집계한다.
 5. **정답지**: 시뮬레이터가 남긴 변경 목록(고객, 등급, 커밋 시각)만으로 결제별 당시 등급을 따로 계산한다. 시스템 결과와 행 단위로 같아야 통과다.
 
@@ -435,9 +435,9 @@ slack: { llm_dimension_allowlist: [categories.name, customers.tier] }
 | B0 | `src/generalization/p0_*`, `scripts/prepare_p0_pg_once.py`, 문서 `docs/p0-*.md`(#381) | P0 CDC 실측 영수증(pgoutput, 재시작), P0 순서 퍼널 실측 | 실험 4개 판정: ① 가능 ② 조건부(겹침 + 전체 키 대조) ③ 조건부(기존과 차이 0행, 모델당 약 0.28초, 기본 플래너에서는 15초 제한 초과 사례) ④ 조건부(합성 마트를 `mf list metrics`가 자동 발견) | ③ 허용 시간(U-13) |
 | B1 | `src/generalization/source_v2`, `scripts/elp`(#379), `demo_input_*`(#380) | 데브 P1 데모 운영 DB(별도 컨테이너, 네트워크 없음)·적재·읽기 역할 | 후보 패치: AC-B01(`op: custom` 출처 키, 배타 필드, 인라인 SQL 거부), AC-B02(쓰기 권한 거부 `writes_observed`), bronze `data_origin` 규칙(real/replay/simulated_change). 시험 35건 통과 | 패치 병합, `kind: file` 파일 목록 형식 |
 | B2 | 1단계 수집 코드(`src/ingest/records.py`, `identity.py`), 재생기 | 데브 P2 PostgreSQL 재생·CDC 실측 | AC-B03~05 제한 범위 통과: PostgreSQL 18.7 → Iceberg v2(PyIceberg, 로컬 SQLite 카탈로그). 늦은 커밋 회수, 쓰기 직전·커밋 직후 종료 재현, CDC 재시작 후 추가 반영 0, 삭제 반영 | 표본(4~6행)을 데모 데이터로 확대, Airflow 태스크화, 병합 |
-| B3 | 2단계 `dbt/stage2`(모델 14개·검사 85건), `src/generalization`의 G0~G2 생성기 | P3 초안 브랜치, P3 동등성 증거(G1 2개·G2 3개, 7,317행 전행 일치) | 보류: 월 누계(`window`)·행위자 퍼널 단위 통과, AC-B12 단위 표본 통과 | 공용 범용 검사 경로, `sequence.mode: reach`, **G0 게시 스냅샷 확보**, NASA `top_objects` 순위 불일치 해소 |
-| B4 | `dbt/stage2_scd2`, `src/ingest/scd2_*` | P4 초안 브랜치, 합성 시점 조인 실측 | 관계 7개와 fan-out 방어 확인. 실제 SCD2(AC-B06)는 원천(결제 시각·등급 변경)이 없다 | §11.1 시뮬레이터 합성 변경 검증(D-22). 시간대는 U-01 |
-| B5 | `dags/daily_batch.py`, `src/ingest/pg_*_publish.py`(원자 게시·실패 시 직전본) | P5 초안 브랜치(N-11 준비) | 대기 | B2~B4 뒤 |
+| B3 | 2단계 `dbt/stage2`(모델 14개·검사 85건), `src/generalization`의 G0~G2 생성기 | P3 초안 브랜치, P3 동등성 증거(G1 2개·G2 3개, 7,317행 전행 일치) | 단위 통과(2026-12-01): 연산 6개 단위 수용(AC-B07 단위), AC-B12 단위 수용, D-26 업무 정의 적용, D-28 행위자 reach 적용. AC-B08은 D-27 대체 검증으로 수용(NASA 89,783행, REES46 G0 6,590행 전행 일치). 영수증 상태 HOLD | AC-B07 전체(모든 마트에 §5.5 검사를 자동 적용하는 공용 실행), 병합. 과거 게시 동등성은 "확인되지 않음" |
+| B4 | `dbt/stage2_scd2`, `src/ingest/scd2_*` | P4 초안 브랜치, 합성 시점 조인 실측 | 제한 범위 완료: §11.1 경계 6개를 실제 CDC → Iceberg → silver → gold로 검증(고정 PostgreSQL 트랜잭션 5개로 변경 생성), AC-B09 §7 fixture 수용(소스 간 식별자 연결률 기록 포함) | 표본 확대, 누적 구매액 규칙 시뮬레이터(제안), 병합 |
+| B5 | `dags/daily_batch.py`, `src/ingest/pg_*_publish.py`(원자 게시·실패 시 직전본) | P5 초안 브랜치(N-11 준비) | 제한 범위 통과: AC-B10(합성 재생, PostgreSQL·Iceberg·gold 실제 커밋), AC-B11(NASA 실데이터 64줄, 마트 3종 전행 일치), AC-B13 지연 기록 | 표본 확대, Airflow 10분 DAG 실행, 병합 |
 
 - AC-B14(bronze 합류)는 실시간 경로 R5에서 확인한다.
 - 단계마다 기존 게시본, 실패 기록, 보호 파일이 바뀌지 않았는지 확인한다.
