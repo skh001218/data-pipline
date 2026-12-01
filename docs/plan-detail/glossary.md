@@ -77,7 +77,7 @@
 | `gsilver`, `gmart_<source>` | `silver`, `gold_<source>` |
 | `generic_refresh` DAG | `batch_refresh`, 하루 1회 `batch_daily_close` |
 | 확인 카드 | 승인 카드 |
-| Slack A 명령 / B 메뉴 / D 자연어+확인 | 명령 조회(개발용) / 메뉴 조회 / 자연어 조회 |
+| Slack A 명령 / B 메뉴 / D 자연어+확인 | 명령 조회(개발용) / 없음(v21.4 삭제) / 자연어 조회 |
 | LLM 공통 어댑터, 구독 CLI 하위 프로세스 | Hermes 봇 + elp 도구 계층(v21.3) |
 | `@mart-bot`, 직접 만든 Bolt 봇 | Hermes 봇(v21.3) |
 | 데모 운영 DB | 운영 DB(데모) |

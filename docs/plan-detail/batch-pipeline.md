@@ -50,7 +50,7 @@ silver (PostgreSQL `silver`): 공통 사건 테이블 · 현재 상태 테이블
    ▼
 gold (PostgreSQL `gold_<source>`): 후보 스키마에서 dbt 실행 → 품질 검사 → 원자 게시
    ▼
-서빙: 지표 목록 등록(MetricFlow) → Slack 메뉴·자연어 조회 (serving-slack.md)
+서빙: 지표 목록 등록(MetricFlow) → Slack 자연어 조회 (serving-slack.md)
 ```
 - Airflow DAG `batch_refresh`가 10분마다 돈다(`max_active_runs=1`). 순서: 추출 → bronze 커밋 → silver 갱신 → 영향 범위 계산 → gold 증분 갱신 → 품질 검사 → 게시.
 - Airflow DAG `batch_daily_close`가 하루 1회 돈다: 전체 키 대조, 증분 결과와 전체 재계산 대조, 실시간 마트 확정(`realtime-pipeline.md` §9).
