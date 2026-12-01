@@ -18,7 +18,7 @@
 
 공식 제공 열은 Invoice, StockCode, Description, Quantity, InvoiceDate, Price, Customer ID, Country다. 이 목록에는 문서화된 고유 원본 행키가 없다. Invoice는 송장 식별자이므로 여러 상품행이 공유하며 `(Invoice, StockCode)` 조합의 고유성도 원자료 설명에서 보장하지 않는다. 원본에 없는 `line_no`를 새로 만들어 자연키라고 하지 않는다. 이 소스는 기존 file_record를 유지하면서 **자연키 선택 기능 자체는 별도로 지원**한다.
 
-출처: https://archive.ics.uci.edu/dataset/502/online+retail+ii 및 정본 docs/plan-detail/11-generalization.md §17.6·17.17.
+출처: https://archive.ics.uci.edu/dataset/502/online+retail+ii 및 정본 docs/history/plan-detail-v20.4/11-generalization.md §17.6·17.17.
 
 ## 후속 변경의 경계
 
