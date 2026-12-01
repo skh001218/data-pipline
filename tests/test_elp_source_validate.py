@@ -10,8 +10,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def _example():
     # 기획서 YAML 블록을 편집 없이 실제 CLI로 전달한다.
-    spec = (ROOT / 'docs/plan-detail/12-generic-db-mart.md').read_bytes()
-    return spec.split(b'### 18.5 ', 1)[1].split(b'```yaml\n', 1)[1].split(b'```', 1)[0]
+    spec = (ROOT / 'docs/plan-detail/batch-pipeline.md').read_bytes()
+    return spec.split('## 4. 소스 설정'.encode(), 1)[1].split(b'```yaml\n', 1)[1].split(b'```', 1)[0]
 
 
 def _run(tmp_path, raw):
