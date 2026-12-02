@@ -428,6 +428,8 @@ slack: { llm_dimension_allowlist: [categories.name, customers.tier] }
 
 ### 13.1 단계별 출발점과 진행 상황 (2026-12-01)
 
+> 요약 상태(① 개발 ② 격리 시험 ③ 실제 환경 검증)는 `docs/plan.md` §4를 따른다(D-31). 아래는 세부 기록이다.
+
 처음부터 만들지 않는다. 아래 "출발점"을 가져와 고치고, 부족한 경계만 새로 시험한다. 데브 결과는 데브 작업 공간 `elp-dev-operations/controller-v2/v21/<단계>/`의 인계(handoff)·영수증(receipt)에 있고, main에는 아직 병합되지 않았다.
 
 | 단계 | 출발점: main에 있는 코드·결과 | 출발점: 보존 브랜치·데브 기존 산출물 | 데브 v21 진행 결과 | 남은 것 |
