@@ -212,10 +212,10 @@ Flink 작업 rt_events
 | R0 | 5단계 Kafka 실행 경험(`scripts/run_s5_*`) | 부분: Fluent Bit 4.0 → Kafka 4.0 재시작·SIGKILL 후 누락·중복 0(조건부), Flink 1.20 → ClickHouse 25.3 멱등 쓰기(조건부), Schema Registry 7.9 호환성 검사(가능). **Flink → Iceberg 정확히 한 번은 커넥터가 없어 미실행** | Iceberg Flink 커넥터 확보와 실험 |
 | R1 | `stream_replay.py`, `stream_schedule.py`, `stream_selection.py`(재생기), `identity.py`(결정적 ID) | AC-R01 통과: REES46 24행을 4배속 재생 → 앱 로그 → Fluent Bit → `shop.events.raw`. 수집기 정지·재시작 포함 누락·중복 0, 독립 오라클 대조 | 데이터 범위 확대 |
 | R2 | `stream_wire.py`(형식 검사), malformed 분류 | AC-R02·03 통과: Avro v1→v2(기본값 필드 추가) 처리, 비호환 3종 HTTP 409 거부, 깨진 이벤트 5건 DLQ → 수정 재처리 복구, 반복 재전송 6건 중복 처리, 버린 이벤트 0 | 데이터 범위 확대 |
-| R3 | `stream_batch.py`·`stream_reference.py`(분류 순서, 1분 창 집계, 독립 참조 계산) | 코드 main 반영(#396). 보류: Flink 1.20에서 분류·중복 제거·보강·워터마크·1분·5분 창을 연결했고 이전 기준으로는 AC-R04·05가 오라클과 일치. **D-29·D-30 기준으로는 아직 재시험하지 않음**(혼합 창 사례와 건수·금액 역전 사례가 진단으로만 남음) | D-29 창별 ID 집합·bronze 단일 반영, D-30 구매 건수·동점 순서를 오라클과 대조 |
-| R4 | `stream_checkpoint*.py`, `stream_store.py`(장부·멱등 sink), `scripts/run_s5_stream_recovery_001.py`(장애 지점 ①②③) | 대기 | Flink 체크포인트로 다시 구현 |
-| R5 | `stream_bronze.py`·`stream_raw.py`(원문 선보존) | 대기 | Iceberg 적재, 배치 확정 |
-| R6 | 보존 브랜치 #139(지표 목록·차트), #140(조회 확인 규칙) | 대기 | — |
+| R3 | `stream_batch.py`·`stream_reference.py`(분류 순서, 1분 창 집계, 독립 참조 계산) | **격리 시험 통과(2026-12-02, 개발봇)**: AC-R04(D-29 혼합 창 ID 집합)·AC-R05(D-30 구매 건수 순위·동점 순서)를 Flink 실행으로 오라클과 대조. 이전 기준 시험(데브)도 통과 | D-29·D-30 반영 후보 main 반영 |
+| R4 | `stream_checkpoint*.py`, `stream_store.py`(장부·멱등 sink), `scripts/run_s5_stream_recovery_001.py`(장애 지점 ①②③) | **AC-R06 격리 시험 통과(개발봇)**: 세 장애 지점 재시작 결과 = 장애 없는 결과 | AC-R09 지연 기록 |
+| R5 | `stream_bronze.py`·`stream_raw.py`(원문 선보존) | **AC-R07·08 격리 시험 통과(개발봇 후보)**: Iceberg bronze ID·원문 일치, DLQ, 배치 확정·late 차이 보고 = 오라클 | main 반영 |
+| R6 | 보존 브랜치 #139(지표 목록·차트), #140(조회 확인 규칙) | 개발 중(개발봇) | AC-R10, D-25(메뉴 없음) 정합 확인 |
 
 - R5에는 배치 B5가 필요하다. R6은 서빙 연결(`serving-slack.md`)을 L6과 함께 쓴다.
 - 실제 장시간 실행과 Slack 실행은 별도 운영 승인 뒤에 한다.
