@@ -107,17 +107,19 @@ def produce(producer, records):
 
 
 def fixture(run, base, wall, source=()):
-    def event(n, t, kind='view', user='same', item=1):
+    def event(n, t, kind='view', user='same', item=1, price='3.50'):
         return json.dumps(dict(event_id=sha256(f'{run}:{n}'.encode()).hexdigest(), event_ts=t,
                                original_event_ts=t, event_type=kind, user_id=user, user_session='probe',
                                product_id=item, category_id=7, category_code='test.category', brand=None,
-                               price='3.50', data_origin='replay')).encode()
+                               price=price, data_origin='replay')).encode()
     purchase = event(1, base + 2_000, 'purchase', item=11)
     real_sample = [json.dumps(dict(row, event_ts=base+1_000+index*100)).encode()
                    for index, row in enumerate(source)]
-    return [*real_sample, event(0, base+1_000), purchase, event(2, base+3_000, 'purchase', item=12), purchase,
-            b'{broken-json', event(5, wall+600_000), event(6, base+95_000),
-            event(7, base+4_000, 'purchase', user='other', item=11), event(8, base+350_000),
+    return [*real_sample, event(0, base+1_000), purchase, event(2, base+3_000, 'purchase', item=12, price='999.00'), purchase,
+            event(11, base+4_100, 'purchase', item=13), event(12, base+4_200, 'purchase', item=13),
+            b'{broken-json', event(5, wall+600_000), event(6, base+215_000),
+            # Watermark is past the 1m deadline but not the 5m deadline for ID 7.
+            event(7, base+4_000, 'purchase', user='other', item=11), event(8, base+470_000),
             event(9, base+5_000), event(10, base+410_000)], event(4, base+411_000)
 
 
@@ -240,9 +242,12 @@ def run_case(args, index, point):
         decisions = classify(input_rows)
         result = [json.loads(msg.value()) for msg in read_messages(output, len(records))]
         actual_audit = sorted(result, key=lambda row: row['offset'])
-        expected_audit = [dict(offset=d.offset, classification=d.classification, event_id=d.event_id) for d in decisions]
+        expected_audit = [d.audit() for d in decisions]
         if actual_audit != expected_audit:
             raise AssertionError(f'audit differs: actual={actual_audit!r}, expected={expected_audit!r}')
+        mixed_id = sha256(f'{run}:7'.encode()).hexdigest()
+        mixed = next(row for row in actual_audit if row['event_id'] == mixed_id)
+        assert (mixed['late_1m'], mixed['late_5m']) == (True, False), mixed
         rejected = [json.loads(msg.value()) for msg in read_messages(dlq, 2)]
         from base64 import b64decode, b64encode
         chosen = {record.offset: record.payload for record in input_rows}
@@ -266,7 +271,8 @@ def run_case(args, index, point):
         if durable_dlq != expected_dlq:
             raise AssertionError(f'Iceberg DLQ differs from Kafka DLQ: {durable_dlq!r}')
         span = 600_000 if args.include_open_windows else 300_000
-        expected_marts = aggregate(d.accepted for d in decisions if d.accepted and d.accepted.event_ts < base + span)
+        retained = [d.retained for d in decisions if d.retained is not None]
+        expected_marts = aggregate(event for event in retained if event.event_ts < base + span)
 
         def ready_marts():
             rows = query_marts(base, span=span)
@@ -278,6 +284,10 @@ def run_case(args, index, point):
         checked_ms = time.time_ns() // 1_000_000
         check_rows(expected_marts, actual)
         check_cache(args.project, actual)
+        top = next(r for r in actual if r['metric'] == 'top_products_5m' and int(r['window_start']) == base)
+        ranks = [r for r in json.loads(top['result'])['products'] if r['product_id'] in (11, 12, 13)]
+        assert [(r['product_id'], r['purchase_count']) for r in ranks] == [(11, 2), (13, 2), (12, 1)]
+        print(f'  D29 mixed ID={mixed_id}: 1m late, 5m accepted; D30 count/tie ranks={ranks}', flush=True)
         if point != 'baseline':
             marker = f'/opt/flink/rt-state/probes/{run}-{point}'
             evidence = subprocess.run(['docker', 'exec', f'{args.project}-jobmanager-1', 'cat', marker],
@@ -287,8 +297,8 @@ def run_case(args, index, point):
             if f'intentional recovery probe: {point}' not in json.dumps(exceptions):
                 raise AssertionError('Flink API did not record the injected failure')
             print(f'  observed fault: {evidence}', flush=True)
-        accepted_count = sum(d.classification == 'accepted' for d in decisions)
-        encoded = read_messages(avro, accepted_count)
+        expected_avro = {d.event_id for d in decisions if d.retained is not None and not d.retained.late_5m}
+        encoded = read_messages(avro, len(expected_avro))
         import io
         import struct
         from fastavro import schemaless_reader
@@ -305,7 +315,7 @@ def run_case(args, index, point):
             if 'user_id' in row or 'user_session' in row or msg.key().decode() != row['user_key']:
                 raise AssertionError('identifiers were not protected')
             event_ids.add(row['event_id'])
-        if len(encoded) != len(event_ids) or event_ids != {d.event_id for d in decisions if d.accepted}:
+        if len(encoded) != len(event_ids) or event_ids != expected_avro:
             raise AssertionError('accepted Avro IDs differ')
         if point == 'baseline':
             from dlq_reprocess import reprocess

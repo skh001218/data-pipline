@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 
 MINUTE = 60_000
+FIVE_MINUTES = 5 * MINUTE
 OUT_OF_ORDER = 30_000
 ALLOWED_LATENESS = 2 * MINUTE
 DEDUP_TTL = 24 * 60 * MINUTE
@@ -36,6 +37,8 @@ class Event:
     price_cents: int
     received_at: int
     offset: int
+    late_1m: bool = False
+    late_5m: bool = False
 
 
 @dataclass(frozen=True)
@@ -44,6 +47,18 @@ class Decision:
     offset: int
     event_id: str | None
     accepted: Event | None = None
+    late_event: Event | None = None
+
+    @property
+    def retained(self) -> Event | None:
+        """Return the valid unique event, including events past either cleanup time."""
+        return self.accepted if self.accepted is not None else self.late_event
+
+    def audit(self) -> dict:
+        row = {"offset": self.offset, "classification": self.classification, "event_id": self.event_id}
+        if event := self.retained:
+            row.update(late_1m=event.late_1m, late_5m=event.late_5m)
+        return row
 
 
 def _object(pairs):
@@ -84,8 +99,9 @@ def classify(records: Iterable[RawRecord]) -> list[Decision]:
     """Evaluate raw records in offset order, preserving an audit entry for every offset.
 
     Each distinct valid record sees the watermark from preceding records. Its
-    timestamp advances the watermark for subsequent records. All marts admit an
-    event together, so the earliest cleanup time controls the verdict.
+    timestamp advances the watermark for subsequent records. The 1m window
+    controls the legacy classification and the accepted field. Use retained
+    for aggregation across both window widths.
     """
     decisions = []
     seen = {}
@@ -99,26 +115,29 @@ def classify(records: Iterable[RawRecord]) -> list[Decision]:
 
         event_id, timestamp = row["event_id"], row["event_ts"]
         now = record.received_at if record.processing_at is None else record.processing_at
-        if timestamp > record.received_at + 5 * MINUTE:
+        if timestamp > record.received_at + FIVE_MINUTES:
             decisions.append(Decision("future", record.offset, event_id))
         elif event_id in seen and now < seen[event_id]:
             decisions.append(Decision("duplicate", record.offset, event_id))
         else:
             seen[event_id] = now + DEDUP_TTL
             minute_end = (timestamp // MINUTE + 1) * MINUTE
-            if watermark >= minute_end - 1 + ALLOWED_LATENESS:
-                decisions.append(Decision("late", record.offset, event_id))
+            five_minutes_end = (timestamp // FIVE_MINUTES + 1) * FIVE_MINUTES
+            event = Event(
+                event_ts=timestamp,
+                event_type=row["event_type"],
+                user_key=hashlib.sha256(("user\0" + row["user_id"]).encode("utf-8")).hexdigest(),
+                product_id=row["product_id"],
+                category_top=(row.get("category_code") or "").partition(".")[0],
+                price_cents=int(Decimal(row["price"]) * 100),
+                received_at=record.received_at,
+                offset=record.offset,
+                late_1m=watermark >= minute_end - 1 + ALLOWED_LATENESS,
+                late_5m=watermark >= five_minutes_end - 1 + ALLOWED_LATENESS,
+            )
+            if event.late_1m:
+                decisions.append(Decision("late", record.offset, event_id, late_event=event))
             else:
-                event = Event(
-                    event_ts=timestamp,
-                    event_type=row["event_type"],
-                    user_key=hashlib.sha256(("user\0" + row["user_id"]).encode("utf-8")).hexdigest(),
-                    product_id=row["product_id"],
-                    category_top=(row.get("category_code") or "").partition(".")[0],
-                    price_cents=int(Decimal(row["price"]) * 100),
-                    received_at=record.received_at,
-                    offset=record.offset,
-                )
                 decisions.append(Decision("accepted", record.offset, event_id, event))
             watermark = max(watermark, timestamp - OUT_OF_ORDER - 1)
     return decisions
@@ -131,16 +150,19 @@ def _money(cents: int) -> str:
 
 
 def aggregate(events: Iterable[Event]) -> list[dict]:
-    """Batch-group accepted events into the expected latest provisional rows."""
+    """Group retained events by their eligible windows for provisional rows."""
     groups = defaultdict(list)
     for event in events:
         minute = event.event_ts // MINUTE * MINUTE
-        five_minutes = event.event_ts // (5 * MINUTE) * (5 * MINUTE)
-        groups["events_1m", minute, event.event_type].append(event)
-        groups["active_users_5m", five_minutes, ""].append(event)
-        if event.event_type == "purchase":
-            groups["revenue_1m", minute, event.category_top].append(event)
-            groups["top_products_5m", five_minutes, ""].append(event)
+        five_minutes = event.event_ts // FIVE_MINUTES * FIVE_MINUTES
+        if not event.late_1m:
+            groups["events_1m", minute, event.event_type].append(event)
+            if event.event_type == "purchase":
+                groups["revenue_1m", minute, event.category_top].append(event)
+        if not event.late_5m:
+            groups["active_users_5m", five_minutes, ""].append(event)
+            if event.event_type == "purchase":
+                groups["top_products_5m", five_minutes, ""].append(event)
 
     rows = []
     for (metric, start, dimension), group in sorted(groups.items()):
@@ -157,7 +179,7 @@ def aggregate(events: Iterable[Event]) -> list[dict]:
         rows.append({
             "metric": metric,
             "window_start": start,
-            "window_end": start + (MINUTE if metric.endswith("_1m") else 5 * MINUTE),
+            "window_end": start + (MINUTE if metric.endswith("_1m") else FIVE_MINUTES),
             "dimension": dimension,
             "revision": max(e.offset for e in group),
             "result": json.dumps(result, separators=(",", ":")),
