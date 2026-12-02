@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Slack 자연어 마트 응답 템플릿 미리보기 (제안)</title>
+<style>body{font-family:-apple-system,"Segoe UI","Apple SD Gothic Neo","Malgun Gothic",sans-serif;margin:24px;color:#1d1c1d}</style>
+</head><body>
+<h1 style="font-size:20px;margin:0 0 4px">Slack 자연어 마트 응답 템플릿 미리보기</h1>
+<p style="font-size:13px;color:#616061;margin:0 0 18px">상태: <b>제안</b>(기획서 정본 미반영, 2026-12-02). 숫자는 이해를 돕기 위한 가짜 예시다. 현재 구현의 출력은 격리 시험 기록 <code>sdk-posts.json</code> 기준 JSON·코드 값 노출 형태이며, 이 문서는 DB 기초 지식만으로 읽을 수 있는 표 중심 형태를 제안한다. Slack에서 표를 그리는 방식(table 블록 / section fields / PNG)은 구현 때 확인한다.</p>
+<style>
+.wrap{display:flex;flex-direction:column;gap:18px;max-width:760px}
+.step{font-size:12px;color:var(--muted-foreground, #616061);margin:0 0 4px 2px;font-weight:600}
+.msg{display:flex;gap:10px;border:1px solid var(--border, #dddddd);border-radius:10px;padding:12px 14px;background:var(--card, #ffffff)}
+.av{width:34px;height:34px;border-radius:7px;background:var(--accent, #4a154b);color:#fff;display:flex;align-items:center;justify-content:center;font-weight:700;flex:none}
+.body{flex:1;min-width:0}
+.who{font-weight:700;font-size:14px}.who span{font-weight:400;color:var(--muted-foreground, #616061);font-size:12px;margin-left:6px}
+.title{font-size:15px;font-weight:700;margin:6px 0 2px}
+.sub{font-size:13px;color:var(--muted-foreground, #616061);margin-bottom:8px}
+table{border-collapse:collapse;width:100%;font-size:13px;margin:6px 0 8px}
+th,td{border:1px solid var(--border, #dddddd);padding:6px 8px;text-align:left;vertical-align:top}
+th{background:color-mix(in srgb,var(--accent, #4a154b) 10%,transparent);font-weight:600;white-space:nowrap}
+td.k{width:110px;font-weight:600;white-space:nowrap}
+.num{text-align:right;font-variant-numeric:tabular-nums}
+.badge{display:inline-block;padding:1px 7px;border-radius:9px;font-size:12px;font-weight:600}
+.ok{background:#2e7d3233;color:#2e9d42}.warn{background:#f9a82533;color:#c98a00}
+.btns{display:flex;gap:8px;margin-top:8px;flex-wrap:wrap}
+.btn{border:1px solid var(--border, #dddddd);border-radius:6px;padding:5px 14px;font-size:13px;font-weight:600}
+.btn.p{background:#2e7d32;color:#fff;border-color:#2e7d32}.btn.d{color:#c62828}
+.note{font-size:12px;color:var(--muted-foreground, #616061);margin-top:4px}
+.user .av{background:#6b7280}
+.h{font-size:13px;font-weight:700;margin:10px 0 2px}
+details{font-size:12px;color:var(--muted-foreground, #616061);margin-top:6px}
+</style>
+<div class="wrap">
+
+<div><div class="step">0. 주인님 요청</div>
+<div class="msg user"><div class="av">주</div><div class="body"><div class="who">주인님 <span>오전 10:02</span></div>
+<div>@elp 카테고리별로 하루 매출 마트 만들어 줘</div></div></div></div>
+
+<div><div class="step">① 재질문: 정해지지 않은 규칙만 물어봐요</div>
+<div class="msg"><div class="av">E</div><div class="body"><div class="who">ELP 봇 <span>오전 10:02 · 스레드</span></div>
+<div class="title">❓ 마트를 만들기 전에 2가지만 정해 주세요</div>
+<div class="sub">정해 주신 답은 저장되어 다음 요청부터는 다시 묻지 않아요.</div>
+<div class="h">1. 취소된 주문도 매출에 넣을까요?</div>
+<table><tr><th>선택지</th><th>뜻</th><th>예시 (12월 1일 · 가전)</th></tr>
+<tr><td>빼기 (추천)</td><td>정상 주문 금액만 더해요</td><td class="num">1,250,000원</td></tr>
+<tr><td>넣기</td><td>취소 금액도 그대로 더해요</td><td class="num">1,410,000원</td></tr></table>
+<div class="btns"><span class="btn p">빼기</span><span class="btn">넣기</span></div>
+<div class="h">2. 데이터에서 확인한 점이 있어요</div>
+<table><tr><th>무엇을</th><th>상태</th><th>질문</th></tr>
+<tr><td>상품의 카테고리</td><td><span class="badge warn">9% 비어 있음</span></td><td>비어 있는 상품은 어떻게 할까요?</td></tr></table>
+<div class="btns"><span class="btn p">'미분류'로 묶기</span><span class="btn">빼기</span></div>
+</div></div></div>
+
+<div><div class="step">② 승인 카드: 무엇을 어떻게 만드는지 한눈에</div>
+<div class="msg"><div class="av">E</div><div class="body"><div class="who">ELP 봇 <span>오전 10:04 · 스레드</span></div>
+<div class="title">📋 마트 초안: 카테고리별 일 매출</div>
+<div class="sub">아래 내용대로 만들어도 될지 확인해 주세요.</div>
+<table>
+<tr><td class="k">요청 이해</td><td>날짜·카테고리마다 정상 주문 금액을 더한 표를 만들어요</td></tr>
+<tr><td class="k">한 줄의 기준</td><td>날짜 1일 × 카테고리 1개 = 1줄</td></tr>
+<tr><td class="k">계산하는 값</td><td>매출 합계(원), 주문 수(건)</td></tr>
+<tr><td class="k">가져오는 표</td><td>주문 → 주문 상품 → 상품 (상품 번호로 연결)</td></tr>
+<tr><td class="k">정한 규칙</td><td>취소 주문 제외 · 카테고리 없으면 '미분류'</td></tr>
+<tr><td class="k">만드는 방식</td><td>정해진 계산 틀(범용 연산) 사용 · SQL 직접 작성 아님</td></tr>
+<tr><td class="k">갱신</td><td>10분마다 새 주문 반영</td></tr>
+</table>
+<div class="h">미리 계산해 본 결과 (최근 2일 표본)</div>
+<table><tr><th>날짜</th><th>카테고리</th><th class="num">매출 합계</th><th class="num">주문 수</th></tr>
+<tr><td>12-01</td><td>가전</td><td class="num">1,250,000원</td><td class="num">8건</td></tr>
+<tr><td>12-01</td><td>의류</td><td class="num">430,500원</td><td class="num">15건</td></tr>
+<tr><td>12-01</td><td>미분류</td><td class="num">52,000원</td><td class="num">2건</td></tr>
+<tr><td colspan="4" class="note">… 표본 전체 12줄 중 3줄</td></tr></table>
+<div class="h">자동 점검</div>
+<table><tr><th>점검</th><th>결과</th></tr>
+<tr><td>같은 날짜·카테고리 줄이 중복되지 않음</td><td><span class="badge ok">통과</span></td></tr>
+<tr><td>마트 매출 합계 = 원본 주문 합계 (연결 때문에 부풀지 않음)</td><td><span class="badge ok">통과</span></td></tr>
+<tr><td>허용된 표만 사용</td><td><span class="badge ok">통과</span></td></tr></table>
+<div class="note">예상 시간: 표본 0.3초 · 전체 약 1분 (추정) · 확인 번호 cf16719d</div>
+<div class="btns"><span class="btn p">만들기</span><span class="btn">수정</span><span class="btn d">취소</span></div>
+<details><summary>개발자용 상세 (설정 원문·전체 해시)</summary>{"op":"aggregate","grains":["day","category"],…} · cf16719d996ea939…</details>
+</div></div></div>
+
+<div><div class="step">③ 완료 알림</div>
+<div class="msg"><div class="av">E</div><div class="body"><div class="who">ELP 봇 <span>오전 10:05 · 스레드</span></div>
+<div class="title">✅ 마트를 만들었어요: 카테고리별 일 매출</div>
+<table><tr><td class="k">만든 줄 수</td><td>1,860줄 (2026-10-01 ~ 12-01)</td></tr>
+<tr><td class="k">점검</td><td><span class="badge ok">3개 모두 통과</span></td></tr>
+<tr><td class="k">게시 시각</td><td>12-02 10:05 · 다음 갱신 10:10</td></tr>
+<tr><td class="k">조회 예시</td><td>"지난주 가전 매출 보여 줘"</td></tr></table>
+</div></div></div>
+
+<div><div class="step">③' 실패 알림 (메뉴 없이 원인과 다시 하는 방법)</div>
+<div class="msg"><div class="av">E</div><div class="body"><div class="who">ELP 봇 <span>오전 10:05 · 스레드</span></div>
+<div class="title">⚠️ 마트를 만들지 못했어요</div>
+<table><tr><td class="k">원인</td><td>점검 실패: 마트 매출 합계가 원본보다 2배 커요 (연결 방식 문제)</td></tr>
+<tr><td class="k">영향</td><td>아무것도 게시하지 않았어요. 기존 마트는 그대로예요</td></tr>
+<tr><td class="k">다시 하려면</td><td>"주문 상품 기준으로 다시 만들어 줘"처럼 요청하거나 [수정]을 눌러 주세요</td></tr></table>
+</div></div></div>
+
+<div><div class="step">④ 조회 결과</div>
+<div class="msg"><div class="av">E</div><div class="body"><div class="who">ELP 봇 <span>오전 10:12 · 스레드</span></div>
+<div class="title">📊 가전 매출 · 11-25 ~ 12-01 (일별)</div>
+<table><tr><th>날짜</th><th class="num">매출 합계</th><th class="num">전일 대비</th></tr>
+<tr><td>11-29</td><td class="num">980,000원</td><td class="num">—</td></tr>
+<tr><td>11-30</td><td class="num">1,120,000원</td><td class="num">▲ 14%</td></tr>
+<tr><td>12-01</td><td class="num">1,250,000원</td><td class="num">▲ 12%</td></tr></table>
+<div class="note">+ 꺾은선 그래프 이미지 · 데이터 기준 12-02 10:10 · 확정 값</div>
+</div></div></div>
+</div>
+
+</body></html>
