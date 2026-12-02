@@ -26,7 +26,9 @@ import java.util.Map;
 public final class WindowPipeline {
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final String JOB_VERSION = "r3-v1";
-    private static final Duration ALLOWED_LATENESS = Duration.ofSeconds(120);
+    static final Duration ONE_MINUTE = Duration.ofMinutes(1);
+    static final Duration FIVE_MINUTES = Duration.ofMinutes(5);
+    private static final Duration ALLOWED_LATENESS = Duration.ofMillis(RealtimeJob.ALLOWED_LATENESS_MS);
     private static final TypeInformation<Tuple3<Long, Long, String>> RESULT_TYPE =
             Types.TUPLE(Types.LONG, Types.LONG, Types.STRING);
 
@@ -39,25 +41,28 @@ public final class WindowPipeline {
      * sizes. Each window emits provisional updates while retaining its event-time firing and
      * allowed-lateness behavior.
      */
-    public static DataStream<String> build(DataStream<String> accepted) {
-        DataStream<Event> events = accepted.map(WindowPipeline::parseEvent).returns(Event.class);
-        DataStream<Event> purchases = events.filter(event -> "purchase".equals(event.eventType));
+    public static DataStream<String> build(DataStream<String> classified) {
+        DataStream<Event> events = classified.map(WindowPipeline::parseEvent).returns(Event.class);
+        DataStream<Event> oneMinute = events.filter(event -> !event.late1m);
+        DataStream<Event> fiveMinutes = events.filter(event -> !event.late5m);
+        DataStream<Event> oneMinutePurchases = oneMinute.filter(event -> "purchase".equals(event.eventType));
+        DataStream<Event> fiveMinutePurchases = fiveMinutes.filter(event -> "purchase".equals(event.eventType));
 
-        return window(events, event -> event.eventType, 1, "events_1m", new EventCount(), Types.LONG)
+        return window(oneMinute, event -> event.eventType, ONE_MINUTE, "events_1m", new EventCount(), Types.LONG)
                 .union(
-                        window(purchases, event -> event.categoryTop, 1,
+                        window(oneMinutePurchases, event -> event.categoryTop, ONE_MINUTE,
                                 "revenue_1m", new Revenue(), Types.TUPLE(Types.LONG, Types.BIG_DEC)),
-                        window(events, event -> "", 5,
+                        window(fiveMinutes, event -> "", FIVE_MINUTES,
                                 "active_users_5m", new ActiveUsers(), Types.MAP(Types.STRING, Types.BOOLEAN)),
-                        window(purchases, event -> "", 5,
+                        window(fiveMinutePurchases, event -> "", FIVE_MINUTES,
                                 "top_products_5m", new TopProducts(), Types.MAP(Types.LONG, Types.LONG)));
     }
 
     private static <T> DataStream<String> window(
-            DataStream<Event> events, KeySelector<Event, String> dimension, int minutes, String metric,
+            DataStream<Event> events, KeySelector<Event, String> dimension, Duration size, String metric,
             Metric<T> aggregate, TypeInformation<T> valueType) {
         return events.keyBy(dimension)
-                .window(TumblingEventTimeWindows.of(Duration.ofMinutes(minutes)))
+                .window(TumblingEventTimeWindows.of(size))
                 .allowedLateness(ALLOWED_LATENESS)
                 .trigger(new ProvisionalTrigger())
                 .aggregate(aggregate, new WriteRow(metric), Types.TUPLE(Types.LONG, Types.LONG, valueType),
@@ -65,9 +70,11 @@ public final class WindowPipeline {
                 .name(metric);
     }
 
-    private static Event parseEvent(String accepted) throws IOException {
-        JsonNode json = JSON.readTree(accepted);
+    private static Event parseEvent(String classified) throws IOException {
+        JsonNode json = JSON.readTree(classified);
         Event event = new Event();
+        event.late1m = json.get(RealtimeJob.LATE_1M).booleanValue();
+        event.late5m = json.get(RealtimeJob.LATE_5M).booleanValue();
         event.eventType = json.get("event_type").textValue();
         event.userKey = json.get("user_key").textValue();
         event.productId = json.get("product_id").longValue();
@@ -80,6 +87,8 @@ public final class WindowPipeline {
 
     /** Flink POJO for the fields used by the aggregate operators. */
     public static final class Event {
+        public boolean late1m;
+        public boolean late5m;
         public String eventType;
         public String userKey;
         public long productId;

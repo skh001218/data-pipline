@@ -38,11 +38,8 @@ def record(offset, value, *, received_at=BASE + MINUTE, processing_at=None):
     return RawRecord(value, offset, received_at, processing_at)
 
 
-def accepted(decisions):
-    return [decision.accepted for decision in decisions if decision.accepted is not None]
-
-
-def result_rows(events):
+def result_rows(decisions):
+    events = (event for decision in decisions if (event := decision.retained) is not None)
     rows = aggregate(events)
     return {(row["metric"], row["window_start"], row["dimension"]): row for row in rows}
 
@@ -79,7 +76,16 @@ def test_classification_order_and_watermark_boundaries():
         (11, "future", event_id(8)),
         (12, "accepted", event_id(8)),
     ]
-    rows = result_rows(accepted(decisions))
+    for decision in decisions:
+        audit = {"offset": decision.offset, "classification": decision.classification,
+                 "event_id": decision.event_id}
+        if decision.classification == "accepted":
+            audit.update(late_1m=False, late_5m=False)
+        if decision.offset == 7:
+            audit.update(late_1m=True, late_5m=False)
+        assert decision.audit() == audit
+    assert decisions[7].accepted is None
+    rows = result_rows(decisions)
     assert json.loads(rows["events_1m", BASE, "view"]["result"]) == {"count": 2}
 
 
@@ -111,6 +117,44 @@ def test_malformed_records_keep_offset_identity(payload):
     assert (decision.offset, decision.classification, decision.event_id, decision.accepted) == (
         23, "malformed", None, None,
     )
+    assert decision.retained is None
+    assert decision.audit() == {"offset": 23, "classification": "malformed", "event_id": None}
+
+
+def test_five_minute_cleanup_excludes_purchase_at_boundary():
+    receipt = BASE + 450_000
+    decisions = classify([
+        record(0, row(1, 1, event_type="purchase", product_id=1)),
+        record(1, row(2, 449_999), received_at=receipt),
+        record(2, row(3, 59_999, event_type="purchase", product_id=2, user_id="user-2"),
+               received_at=receipt + 1),
+        record(3, row(4, 450_000), received_at=receipt + 2),
+        record(4, row(5, 59_999, event_type="purchase", product_id=3, user_id="user-3"),
+               received_at=receipt + 3),
+    ])
+
+    for offset, late_5m in ((2, False), (4, True)):
+        decision = decisions[offset]
+        assert decision.audit() == {
+            "offset": offset, "classification": "late", "event_id": event_id(offset + 1),
+            "late_1m": True, "late_5m": late_5m,
+        }
+        assert decision.accepted is None
+        assert decision.retained is not None
+    rows = result_rows(decisions)
+    expected = {
+        ("events_1m", "purchase"): ({"count": 1}, 0, BASE + MINUTE),
+        ("revenue_1m", "electronics"): ({"purchase_count": 1, "revenue": "0.10"}, 0, BASE + MINUTE),
+        ("active_users_5m", ""): ({"count": 2}, 2, receipt + 1),
+        ("top_products_5m", ""): ({"products": [
+            {"product_id": 1, "purchase_count": 1}, {"product_id": 2, "purchase_count": 1},
+        ]}, 2, receipt + 1),
+    }
+    for (metric, dimension), (result, revision, updated_at) in expected.items():
+        mart = rows[metric, BASE, dimension]
+        assert (json.loads(mart["result"]), mart["revision"], mart["updated_at"]) == (
+            result, revision, updated_at,
+        )
 
 
 def test_window_rows_use_distinct_users_exact_revenue_and_latest_metadata():
@@ -124,7 +168,7 @@ def test_window_rows_use_distinct_users_exact_revenue_and_latest_metadata():
         record(10, row(7, 300_000, user_id="user-2")),
     ])
     assert all(decision.classification == "accepted" for decision in decisions)
-    rows = result_rows(accepted(decisions))
+    rows = result_rows(decisions)
 
     assert rows["revenue_1m", BASE, "electronics"] == {
         "metric": "revenue_1m",
@@ -149,12 +193,13 @@ def test_window_rows_use_distinct_users_exact_revenue_and_latest_metadata():
     assert ("top_products_5m", BASE + 5 * MINUTE, "") not in rows
 
 
-def test_top_products_limit_and_numeric_tie_break():
+def test_top_products_rank_by_purchase_count_with_numeric_tie_break_at_cutoff():
     decisions = classify([
-        record(i, row(i, i, event_type="purchase", product_id=product))
+        record(i, row(i, i, event_type="purchase", product_id=product,
+                      price="100.00" if product == 10 else "0.10"))
         for i, product in enumerate([11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 11, 0, 0])
     ])
-    rows = result_rows(accepted(decisions))
+    rows = result_rows(decisions)
     assert json.loads(rows["top_products_5m", BASE, ""]["result"]) == {
         "products": [
             {"product_id": product, "purchase_count": count}

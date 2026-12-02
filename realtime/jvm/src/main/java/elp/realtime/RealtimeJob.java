@@ -16,6 +16,7 @@ import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.util.Base64;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Map;
 import org.apache.avro.Schema;
 import org.apache.flink.api.common.eventtime.Watermark;
@@ -48,7 +49,7 @@ import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.common.TopicPartition;
 
-/** R1–R4 streaming graph. Daily close, clean bronze publication and Slack are separate stages. */
+/** Streaming validation, provisional marts, and checkpointed bronze publication. */
 public final class RealtimeJob {
     static final ObjectMapper JSON = new ObjectMapper();
     static final String RAW = "shop.events.raw";
@@ -59,7 +60,9 @@ public final class RealtimeJob {
     static final long OUT_OF_ORDER_MS = 30_000;
     static final long ALLOWED_LATENESS_MS = 120_000;
     static final long MAX_FUTURE_MS = 300_000;
-    private static final OutputTag<String> AUDIT = new OutputTag<String>("audit") {};
+    static final String LATE_1M = "late_1m";
+    static final String LATE_5M = "late_5m";
+    static final OutputTag<String> AUDIT = new OutputTag<String>("audit") {};
     private static final OutputTag<String> REJECTED = new OutputTag<String>("dlq") {};
 
     private RealtimeJob() {}
@@ -97,17 +100,15 @@ public final class RealtimeJob {
                 .uid("raw-kafka-v1").process(new ValidateRaw()).name("validate and protect identifiers").uid("validate-v1");
         SingleOutputStreamOperator<String> distinct = checked.keyBy(s -> JSON.readTree(s).path("event_id").asText())
                 .process(new Dedup()).name("24h event ID dedup").uid("dedup-v1");
-        WatermarkStrategy<String> strategy = WatermarkStrategy.<String>forGenerator(ctx -> new EventWatermarks())
-                .withTimestampAssigner((event, prior) -> eventTime(event))
-                .withIdleness(Duration.ofSeconds(60));
         SingleOutputStreamOperator<String> classified = distinct.keyBy(event -> 0)
                 .process(new ClassifyLate()).name("classify window eligibility").uid("late-v1");
-        SingleOutputStreamOperator<String> accepted = classified.assignTimestampsAndWatermarks(strategy)
-                .name("bounded event time").uid("watermark-v1");
-        DlqArchive.attach(checked.getSideOutput(REJECTED), options.get("warehouse", DEFAULT_WAREHOUSE));
+        SingleOutputStreamOperator<String> timed = withEventTime(classified);
+        String warehouse = options.get("warehouse", DEFAULT_WAREHOUSE);
+        DlqArchive.attach(checked.getSideOutput(REJECTED), warehouse);
+        BronzeArchive.attach(classified, warehouse);
         DataStream<String> kafkaRecords = checked.getSideOutput(AUDIT).union(distinct.getSideOutput(AUDIT),
                 classified.getSideOutput(AUDIT), checked.getSideOutput(REJECTED),
-                accepted.map(new EncodeEvent(schema, schemaId)).name("Avro encode").uid("avro-v1"));
+                avroEvents(timed, schema, schemaId));
         kafkaRecords.sinkTo(KafkaSink.<String>builder().setBootstrapServers(broker)
                 .setDeliveryGuarantee(DeliveryGuarantee.EXACTLY_ONCE).setTransactionalIdPrefix(group + "-out")
                 .setProperty("transaction.timeout.ms", "600000")
@@ -129,8 +130,22 @@ public final class RealtimeJob {
         if (options.has("fault-mode")) {
             mart = new RecoveryProbeSink(mart, options.get("fault-mode"), options.getRequired("probe-run"));
         }
-        WindowPipeline.build(accepted).addSink(mart).name("ClickHouse and Redis").uid("mart-v1");
+        WindowPipeline.build(timed).addSink(mart).name("ClickHouse and Redis").uid("mart-v1");
         env.execute("elp realtime events");
+    }
+
+    static SingleOutputStreamOperator<String> withEventTime(DataStream<String> classified) {
+        WatermarkStrategy<String> strategy = WatermarkStrategy.<String>forGenerator(ctx -> new EventWatermarks())
+                .withTimestampAssigner((event, prior) -> eventTime(event))
+                .withIdleness(Duration.ofSeconds(60));
+        return classified.assignTimestampsAndWatermarks(strategy).name("bounded event time").uid("watermark-v1");
+    }
+
+    static DataStream<String> avroEvents(DataStream<String> classified, String schema, int schemaId) {
+        return classified.filter(value -> {
+            JsonNode row = JSON.readTree(value);
+            return !row.get(LATE_1M).booleanValue() || !row.get(LATE_5M).booleanValue();
+        }).name("accept in either window").map(new EncodeEvent(schema, schemaId)).name("Avro encode").uid("avro-v1");
     }
 
     static final class RawRecord implements KafkaRecordDeserializationSchema<String> {
@@ -173,6 +188,8 @@ public final class RealtimeJob {
             java.math.BigDecimal price = new java.math.BigDecimal(parsed.path("price").asText());
             parsed.put("price_band", price.signum() < 0 ? "negative" : price.compareTo(java.math.BigDecimal.valueOf(100)) < 0
                     ? "under_100" : price.compareTo(java.math.BigDecimal.valueOf(500)) < 0 ? "100_to_499" : "500_plus");
+            parsed.putObject(BronzeArchive.SOURCE).put("raw_b64", item.path("raw").textValue())
+                    .put("topic", item.path("topic").textValue()).put("partition", item.path("partition").intValue());
             parsed.put("user_key", hash("user", parsed.remove("user_id").asText()));
             parsed.put("session_key", hash("session", parsed.remove("user_session").asText()));
             parsed.remove("category_code");
@@ -210,16 +227,14 @@ public final class RealtimeJob {
     }
 
     static final class EventWatermarks implements WatermarkGenerator<String> {
-        private long maxTime = Long.MIN_VALUE + OUT_OF_ORDER_MS + 1L;
         @Override public void onEvent(String event, long timestamp, WatermarkOutput out) {
             try {
-                maxTime = Math.max(maxTime, JSON.readTree(event).path("_peak_event_ts").longValue());
+                long peak = JSON.readTree(event).get("_peak_event_ts").longValue();
+                // Punctuate the single partition using the replay-stable, checkpointed peak.
+                out.emitWatermark(new Watermark(peak - OUT_OF_ORDER_MS - 1L));
             } catch (IOException err) {
                 throw new IllegalStateException("invalid internal watermark basis", err);
             }
-            // Punctuate the single partition so identical offsets produce identical
-            // event-time boundaries regardless of replay speed/checkpoint recovery.
-            out.emitWatermark(new Watermark(maxTime - OUT_OF_ORDER_MS - 1L));
         }
         @Override public void onPeriodicEmit(WatermarkOutput out) { /* idleness wrapper still uses its timer */ }
     }
@@ -234,15 +249,25 @@ public final class RealtimeJob {
         @Override public void processElement(String value, Context ctx, Collector<String> out) throws Exception {
             ObjectNode row = (ObjectNode) JSON.readTree(value);
             long time = row.path("event_ts").longValue();
-            long end = (time / 60_000L + 1L) * 60_000L;
             Long peak = peakTime.value();
-            // One event-level verdict for all four marts, using the earliest
-            // applicable close so a row never contributes to only one window size.
-            // Persist the watermark basis: a Flink watermark generator itself has no checkpoint state.
-            boolean late = peak != null && peak - OUT_OF_ORDER_MS - 1L >= end - 1L + ALLOWED_LATENESS_MS;
-            if (peak == null || time > peak) peakTime.update(time);
-            ctx.output(AUDIT, audit(row.path("event_id").asText(), row.path("offset").longValue(), late ? "late" : "accepted"));
-            if (!late) out.collect(row.put("_peak_event_ts", peak == null ? time : Math.max(time, peak)).toString());
+            long watermark = peak == null ? Long.MIN_VALUE : peak - OUT_OF_ORDER_MS - 1L;
+            boolean late1m = isLate(time, watermark, WindowPipeline.ONE_MINUTE.toMillis());
+            boolean late5m = isLate(time, watermark, WindowPipeline.FIVE_MINUTES.toMillis());
+            long nextPeak = peak == null ? time : Math.max(time, peak);
+            if (peak == null || nextPeak > peak) peakTime.update(nextPeak);
+
+            String id = row.path("event_id").asText();
+            long offset = row.path("offset").longValue();
+            ObjectNode audit = auditRow(id, offset, legacyClassification(late1m))
+                    .put(LATE_1M, late1m).put(LATE_5M, late5m);
+            ctx.output(AUDIT, auditEnvelope(offset, audit));
+            out.collect(row.put(LATE_1M, late1m).put(LATE_5M, late5m).put("_peak_event_ts", nextPeak).toString());
+        }
+
+        private static boolean isLate(long timestamp, long watermark, long windowMs) {
+            long start = timestamp - timestamp % windowMs;
+            // Flink removes the window at its max timestamp plus allowed lateness.
+            return watermark >= start && watermark - start >= windowMs - 1L + ALLOWED_LATENESS_MS;
         }
     }
 
@@ -254,8 +279,7 @@ public final class RealtimeJob {
         @Override public String map(String value) throws Exception {
             if (schema == null) schema = new Schema.Parser().parse(text);
             ObjectNode row = (ObjectNode) JSON.readTree(value);
-            row.remove("offset");
-            row.remove("_peak_event_ts");
+            row.remove(List.of(BronzeArchive.SOURCE, "offset", "_peak_event_ts", LATE_1M, LATE_5M));
             return envelope(EVENTS, row.path("user_key").asText(), EventCodec.avro(row, schema, id));
         }
     }
@@ -273,9 +297,19 @@ public final class RealtimeJob {
     }
 
     private static String audit(String id, long offset, String label) {
-        ObjectNode row = JSON.createObjectNode().put("offset", offset).put("classification", label);
-        row.put("event_id", id);
+        return auditEnvelope(offset, auditRow(id, offset, label));
+    }
+
+    private static ObjectNode auditRow(String id, long offset, String label) {
+        return JSON.createObjectNode().put("offset", offset).put("classification", label).put("event_id", id);
+    }
+
+    private static String auditEnvelope(long offset, ObjectNode row) {
         return envelope(CLASSIFIED, RAW + ":0:" + offset, row.toString().getBytes(StandardCharsets.UTF_8));
+    }
+
+    static String legacyClassification(boolean late1m) {
+        return late1m ? "late" : "accepted";
     }
 
     private static String envelope(String topic, String key, byte[] bytes) {
