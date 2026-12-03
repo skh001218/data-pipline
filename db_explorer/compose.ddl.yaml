@@ -1,0 +1,12 @@
+# Optional installer-owned, reviewed DDL originals and applied changes. Never executes SQL.
+services:
+  db-explorer:
+    environment:
+      DB_EXPLORER_DDL_ROOT: /ddl-history
+    volumes:
+      - type: bind
+        source: ${DB_EXPLORER_DDL_DIR:?set DB_EXPLORER_DDL_DIR to a dedicated directory}
+        target: /ddl-history
+        read_only: true
+        bind:
+          create_host_path: false

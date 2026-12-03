@@ -3,7 +3,8 @@
 import re
 from dataclasses import dataclass
 from math import prod
-from typing import NamedTuple
+
+from read_sql_tokens import SelectEnvelope, Token, scan_tokens
 
 
 TABLES = {
@@ -35,32 +36,18 @@ class SqlRejected(ValueError):
         return self.detail or "SQL 후보 검증에 실패했습니다. 사람이 요청을 다시 확인해야 합니다."
 
 
-class Token(NamedTuple):
-    kind: str
-    value: str
+def _syntax() -> SqlRejected:
+    return SqlRejected("syntax")
 
 
 def _tokens(sql: bytes) -> list[Token]:
     if type(sql) is not bytes or not 1 <= len(sql) <= 4096:
-        raise SqlRejected("syntax")
+        raise _syntax()
     try:
         source = sql.decode("ascii")
     except UnicodeDecodeError:
-        raise SqlRejected("syntax") from None
-    tokens = []
-    position = 0
-    while position < len(source):
-        token = _TOKEN.match(source, position)
-        if token is None:
-            raise SqlRejected("syntax")
-        kind = token.lastgroup
-        if kind != "space":
-            value = token.group()
-            tokens.append(Token(kind, value.lower() if kind == "word" else value))
-        position = token.end()
-    if len(tokens) > 512:
-        raise SqlRejected("syntax")
-    return tokens + [Token("end", "")]
+        raise _syntax() from None
+    return scan_tokens(source, _TOKEN, 512, _syntax)
 
 
 @dataclass(frozen=True)
@@ -87,26 +74,11 @@ class Select:
         return joins + ((" + ".join(self.sources),) if len(self.sources) > 1 else ())
 
 
-class _Parser:
+class _Parser(SelectEnvelope):
     def __init__(self, sql: bytes) -> None:
-        self.tokens = _tokens(sql)
-        self.pos = 0
+        super().__init__(_tokens(sql), _syntax)
         self.relations = dict(TABLES)
         self.refs: list[tuple[str | None, str]] = []
-
-    @property
-    def token(self) -> Token:
-        return self.tokens[self.pos]
-
-    def take(self, value: str) -> bool:
-        if self.token.value != value:
-            return False
-        self.pos += 1
-        return True
-
-    def need(self, value: str) -> None:
-        if not self.take(value):
-            raise SqlRejected("syntax")
 
     def name(self) -> str:
         kind, value = self.token
@@ -180,9 +152,8 @@ class _Parser:
             if matches != 1:
                 raise SqlRejected("column")
 
-    def select(self) -> Select:
+    def select_body(self) -> Select:
         self.refs = []
-        self.need("select")
         columns = []
         while True:
             self.expression()
@@ -213,26 +184,25 @@ class _Parser:
         self.validate_refs(self.refs, scope)
         return Select(tuple(columns), tuple(sources))
 
-    def parse(self) -> Select:
-        ctes = []
-        if self.take("with"):
-            while True:
-                name = self.name()
-                if name in self.relations or len(ctes) >= 3:
-                    raise SqlRejected("syntax")
-                self.need("as")
-                self.need("(")
-                cte = self.select()
-                self.need(")")
-                self.relations[name] = cte.columns
-                ctes.append((name, cte))
-                if not self.take(","):
-                    break
-        result = self.select()
-        self.take(";")
-        if self.token.kind != "end":
+    def cte(self, base_count: int) -> tuple[str, Select]:
+        name = self.name()
+        if name in self.relations or len(self.relations) - base_count >= 3:
             raise SqlRejected("syntax")
-        return Select(result.columns, result.sources, tuple(ctes))
+        self.need("as")
+        self.need("(")
+        # L4 keeps a flat list of up to three CTEs. Each body starts with SELECT.
+        self.select_head()
+        body = self.select_body()
+        self.need(")")
+        self.relations[name] = body.columns
+        return name, body
+
+    def parse(self) -> Select:
+        base_count = len(self.relations)
+        ctes = self.select_head(lambda: self.cte(base_count))
+        result = self.select_body()
+        self.finish_statement()
+        return Select(result.columns, result.sources, ctes)
 
 
 def parse_select(sql: bytes) -> Select:

@@ -1,0 +1,136 @@
+name: elp-db-explorer
+
+x-runtime: &runtime
+  restart: unless-stopped
+  user: "10001:10001"
+  init: true
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  ulimits:
+    core: 0
+
+x-image: &image
+  context: ..
+  dockerfile: db_explorer/Dockerfile
+
+services:
+  db-explorer:
+    <<: *runtime
+    build:
+      <<: *image
+      target: explorer
+    network_mode: none
+    environment:
+      DB_EXPLORER_INGRESS_SOCKET: /ingress/explorer.sock
+      DB_EXPLORER_EGRESS_DIR: /egress/routes
+      DB_EXPLORER_CERT: /tls/tls.crt
+      DB_EXPLORER_KEY: /tls/tls.key
+      DB_EXPLORER_CONFIG: /config/install.json
+      DB_EXPLORER_STATE_DIR: /var/lib/db-explorer
+      DB_EXPLORER_WEB_ROOT: /app/db_explorer/web
+    depends_on:
+      - egress
+    volumes:
+      - type: bind
+        source: ${DB_EXPLORER_CERT_FILE:?set DB_EXPLORER_CERT_FILE to a certificate file}
+        target: /tls/tls.crt
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${DB_EXPLORER_KEY_FILE:?set DB_EXPLORER_KEY_FILE to a private key file}
+        target: /tls/tls.key
+        read_only: true
+        bind:
+          create_host_path: false
+      - &install
+        type: bind
+        source: ${DB_EXPLORER_CONFIG_FILE:?set DB_EXPLORER_CONFIG_FILE to an install JSON file}
+        target: /config/install.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${DB_EXPLORER_MAIL_SECRET_DIR:?set DB_EXPLORER_MAIL_SECRET_DIR to a dedicated directory}
+        target: /mail-secrets
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: volume
+        source: explorer-state
+        target: /var/lib/db-explorer
+      - &ingress-socket
+        type: volume
+        source: ingress-socket
+        target: /ingress
+      - &egress-sockets
+        type: volume
+        source: egress-sockets
+        target: /egress
+        read_only: true
+
+  ingress:
+    <<: *runtime
+    build:
+      <<: *image
+      target: gateway
+    command: [python, -m, network.deploy, ingress]
+    depends_on:
+      - db-explorer
+    networks: [frontend]
+    ports:
+      - target: 8443
+        published: "${DB_EXPLORER_HOST_PORT:-8443}"
+        host_ip: "${DB_EXPLORER_BIND_IP:-127.0.0.1}"
+        protocol: tcp
+    volumes:
+      - <<: *ingress-socket
+        read_only: true
+
+  egress:
+    <<: *runtime
+    build:
+      <<: *image
+      target: gateway
+    command: [python, -m, network.deploy, egress]
+    networks: [upstreams, databases]
+    volumes:
+      - *install
+      - type: bind
+        source: ${DB_EXPLORER_PINS_FILE:?set DB_EXPLORER_PINS_FILE to an IP pins JSON file}
+        target: /config/pins.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - <<: *egress-sockets
+        read_only: false
+
+  clickhouse-fixture:
+    profiles: [realtime]
+    image: clickhouse/clickhouse-server:25.3
+    restart: unless-stopped
+    environment:
+      CLICKHOUSE_DB: rt
+      CLICKHOUSE_USER: rt_local
+    networks:
+      databases:
+        ipv4_address: "${DB_EXPLORER_CLICKHOUSE_IP:-10.83.249.10}"
+    volumes:
+      - clickhouse-fixture-state:/var/lib/clickhouse
+
+networks:
+  frontend:
+  upstreams:
+    enable_ipv6: ${DB_EXPLORER_EGRESS_IPV6:-false}
+  databases:
+    internal: true
+    ipam:
+      config:
+        - subnet: "${DB_EXPLORER_DATABASE_SUBNET:-10.83.249.0/24}"
+
+volumes:
+  explorer-state:
+  ingress-socket:
+  egress-sockets:
+  clickhouse-fixture-state:

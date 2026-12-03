@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light dark">
+    <title>로그인 | DB 탐색기</title>
+    <script src="/assets/theme.js"></script>
+    <script src="/assets/query_history.js" defer></script>
+    <script src="/assets/query_pane.js" defer></script>
+    <script src="/assets/explorer.js" defer></script>
+    <script src="/assets/operational.js" defer></script>
+    <script src="/assets/marts.js" defer></script>
+    <script src="/assets/auth.js" defer></script>
+    <link rel="stylesheet" href="/assets/app.css">
+    <link rel="stylesheet" href="/assets/explorer.css">
+    <link rel="stylesheet" href="/assets/operational.css">
+    <link rel="stylesheet" href="/assets/marts.css">
+    <link rel="stylesheet" href="/assets/query_pane.css">
+  </head>
+  <body>
+    <a class="skip-link" href="#main-content">본문으로 건너뛰기</a>
+
+    <header class="site-header">
+      <div class="site-header-inner">
+        <p class="wordmark">DB 탐색기</p>
+        <div class="theme-control" id="theme-control" hidden>
+          <label for="theme-preference">화면 테마</label>
+          <select id="theme-preference">
+            <option value="system">시스템 설정</option>
+            <option value="light">라이트</option>
+            <option value="dark">다크</option>
+          </select>
+        </div>
+      </div>
+    </header>
+
+    <main id="main-content" tabindex="-1">
+      <section class="login-card" id="login-view" aria-labelledby="login-heading">
+        <h1 id="login-heading">로그인</h1>
+        <p class="intro">등록된 이메일로 받은 인증 번호로 로그인합니다.</p>
+
+        <ol class="login-steps" aria-label="로그인 단계">
+          <li id="email-step-label" aria-current="step">이메일 입력</li>
+          <li id="otp-step-label">인증 번호 입력</li>
+        </ol>
+
+        <p class="availability" id="login-availability" role="status">
+          로그인 서비스 상태를 확인하고 있습니다.
+        </p>
+        <div id="email-step">
+          <form id="login-form" method="post" aria-describedby="login-availability">
+            <fieldset id="email-fields" disabled>
+              <label for="login-email">이메일 주소</label>
+              <input id="login-email" name="email" type="email" autocomplete="email"
+                     autocapitalize="none" spellcheck="false" required>
+              <button id="request-otp" type="submit">인증 번호 받기</button>
+            </fieldset>
+          </form>
+        </div>
+
+        <div id="otp-step" hidden>
+          <form id="otp-form" method="post">
+            <fieldset id="otp-fields" disabled>
+              <label for="login-otp">인증 번호</label>
+              <input id="login-otp" name="otp" type="text" inputmode="numeric"
+                     autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6"
+                     aria-describedby="otp-hint otp-expiry" required>
+              <p class="field-hint" id="otp-hint">이메일로 받은 숫자 6자리를 입력하세요.</p>
+              <p class="field-hint" id="otp-expiry"></p>
+              <button id="verify-otp" type="submit">로그인</button>
+              <div class="otp-actions">
+                <button id="change-email" type="button">이메일 변경</button>
+                <button id="resend-otp" type="button" aria-describedby="resend-wait">다시 보내기</button>
+              </div>
+              <p class="field-hint" id="resend-wait"></p>
+            </fieldset>
+          </form>
+        </div>
+      </section>
+
+      <section class="session-card" id="session-view" aria-labelledby="session-heading" hidden>
+        <div class="session-header">
+          <div>
+            <h1 id="session-heading" tabindex="-1">연결된 세션</h1>
+            <p class="intro" id="session-email"></p>
+          </div>
+          <button id="logout" type="button">로그아웃</button>
+        </div>
+        <p class="availability" id="session-status" role="status"></p>
+        <div id="explorer-root" hidden></div>
+
+        <div class="admin-view" id="admin-view" hidden>
+          <div class="session-header">
+            <h2>이용자 관리</h2>
+            <button id="refresh-admin" type="button">관리 정보 새로고침</button>
+          </div>
+          <form id="admin-form" method="post">
+            <fieldset class="admin-fields" id="admin-fields" disabled>
+              <div>
+                <label for="admin-email">이메일 주소</label>
+                <input id="admin-email" name="email" type="email" autocapitalize="none"
+                       spellcheck="false" required>
+              </div>
+              <div>
+                <label for="admin-action">작업</label>
+                <select id="admin-action" name="action" required>
+                  <option value="">작업 선택</option>
+                  <option value="add">추가</option>
+                  <option value="suspend">중지</option>
+                  <option value="enable">활성화</option>
+                  <option value="delete">삭제</option>
+                </select>
+              </div>
+              <button type="submit">적용</button>
+            </fieldset>
+          </form>
+
+          <h3 id="users-heading">등록된 이용자</h3>
+          <div class="table-scroll" role="region" aria-labelledby="users-heading" tabindex="0">
+            <table aria-labelledby="users-heading">
+              <thead>
+                <tr><th scope="col">이메일</th><th scope="col">상태</th><th scope="col">등록 시각</th><th scope="col">마지막 로그인</th></tr>
+              </thead>
+              <tbody id="admin-users"></tbody>
+            </table>
+          </div>
+
+          <h3 id="events-heading">로그인 기록</h3>
+          <div class="table-scroll" role="region" aria-labelledby="events-heading" tabindex="0">
+            <table aria-labelledby="events-heading">
+              <thead>
+                <tr><th scope="col">이메일</th><th scope="col">시각</th><th scope="col">결과</th><th scope="col">IP 접두사</th></tr>
+              </thead>
+              <tbody id="admin-events"></tbody>
+            </table>
+          </div>
+
+          <h3 id="connections-heading">등록된 연결</h3>
+          <div class="table-scroll" role="region" aria-labelledby="connections-heading" tabindex="0">
+            <table aria-labelledby="connections-heading">
+              <thead>
+                <tr><th scope="col">ID</th><th scope="col">이름</th><th scope="col">엔진</th><th scope="col">호스트</th><th scope="col">포트</th><th scope="col">데이터베이스</th></tr>
+              </thead>
+              <tbody id="admin-connections"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </main>
+  </body>
+</html>

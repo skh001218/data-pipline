@@ -1,0 +1,173 @@
+#explorer-operational-panel :is(.operational-toolbar, .operational-object-bar, .operational-tabs, .operational-preview-controls) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: .5rem;
+}
+
+.operational-toolbar .operational-field,
+.operational-preview-controls .operational-field {
+  flex: 1 1 8rem;
+  min-inline-size: 0;
+}
+
+.operational-field {
+  display: grid;
+  gap: .25rem;
+  font-size: .875rem;
+  font-weight: 650;
+}
+
+.operational-field :is(input, select) {
+  inline-size: 100%;
+  min-inline-size: 0;
+  font-weight: 400;
+}
+
+.operational-tree {
+  max-block-size: 36rem;
+  overflow: auto;
+  padding: .25rem;
+}
+
+.operational-tree details > div {
+  border-inline-start: 1px solid var(--border);
+  margin-inline-start: .4rem;
+  padding-inline-start: .625rem;
+}
+
+.operational-tree summary {
+  padding: .45rem .25rem;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.operational-tree summary:hover,
+.operational-object:hover {
+  background: var(--subtle);
+}
+
+.operational-tree .operational-object {
+  display: block;
+  inline-size: 100%;
+}
+
+.operational-object {
+  text-align: start;
+  border-color: transparent;
+  background: transparent;
+  padding: .35rem .5rem;
+  overflow-wrap: anywhere;
+}
+
+.operational-object[aria-current="true"],
+.operational-tabs [aria-selected="true"] {
+  border-color: var(--action);
+  background: var(--action);
+  color: var(--action-text);
+}
+
+.operational-object-bar {
+  padding-block-end: .75rem;
+  border-block-end: 1px solid var(--border);
+}
+
+.operational-object-bar .operational-tabs {
+  flex: 1 1 14rem;
+  min-inline-size: 0;
+}
+
+.operational-tabs > button {
+  overflow-wrap: anywhere;
+}
+
+.operational-object-heading {
+  margin-block: 0 .125rem;
+}
+
+.operational-kind,
+.operational-notice {
+  margin-block: .5rem;
+  color: var(--muted);
+  font-size: .875rem;
+}
+
+.operational-notice:empty {
+  margin: 0;
+}
+
+.operational-notice[role="alert"] {
+  border-inline-start: .2rem solid var(--control-border);
+  padding: .5rem .75rem;
+  background: var(--subtle);
+  color: var(--text);
+}
+
+.operational-preview {
+  display: grid;
+  gap: .5rem;
+}
+
+.operational-preview > button {
+  justify-self: start;
+  inline-size: auto;
+  margin: 0;
+}
+
+.operational-preview > button[aria-disabled="true"] {
+  opacity: .65;
+}
+
+.operational-filters,
+.operational-facts {
+  display: grid;
+  gap: .5rem;
+}
+
+.operational-facts {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+}
+
+.operational-facts dd {
+  margin: 0;
+  white-space: pre-wrap;
+}
+
+.operational-facts dt {
+  font-weight: 650;
+}
+
+.operational-table,
+#operational-section-panel pre {
+  max-inline-size: 100%;
+  max-block-size: 28rem;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: .5rem;
+}
+
+.operational-table td {
+  max-inline-size: 30rem;
+  min-inline-size: 5rem;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.operational-table th {
+  position: sticky;
+  inset-block-start: 0;
+}
+
+#operational-section-panel pre {
+  padding: .75rem;
+  background: var(--subtle);
+  font-size: .875rem;
+}
+
+.operational-masked {
+  display: inline-block;
+  padding-inline: .375rem;
+  border-radius: .25rem;
+  background: var(--subtle);
+  font-weight: 650;
+}
