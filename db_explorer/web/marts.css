@@ -1,0 +1,199 @@
+.marts-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: .375rem .75rem;
+}
+
+.marts-toolbar h3,
+.marts-record h4 {
+  margin: 0;
+  min-inline-size: 0;
+}
+
+.marts-notice {
+  margin: .5rem 0;
+  color: var(--muted);
+  font-size: .9rem;
+}
+
+.marts-notice[role="alert"] {
+  border-inline-start: .2rem solid var(--control-border);
+  padding-inline-start: .625rem;
+  color: var(--text);
+}
+
+.marts-branch {
+  margin-block: .5rem;
+}
+
+.marts-branch .marts-branch {
+  margin-inline-start: .625rem;
+}
+
+.marts-branch summary {
+  padding: .25rem;
+  cursor: pointer;
+  font-weight: 650;
+}
+
+.marts-list {
+  display: grid;
+  gap: .375rem;
+  margin: .375rem 0;
+  padding-inline-start: .625rem;
+  list-style: none;
+}
+
+.marts-object {
+  inline-size: 100%;
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+
+.marts-object small {
+  display: block;
+  font-size: .775rem;
+  font-weight: 400;
+  line-height: 1.45;
+}
+
+.marts-open,
+.marts-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .375rem;
+  margin-block-end: .625rem;
+}
+
+.marts-open:empty {
+  margin: 0;
+}
+
+.marts-actions {
+  margin-block-start: .5rem;
+}
+
+.marts-object[aria-current="true"],
+.marts-open [aria-pressed="true"],
+.marts-actions [aria-pressed="true"] {
+  border-color: var(--action);
+  background: var(--action);
+  color: var(--action-text);
+}
+
+.marts-fields {
+  display: grid;
+  grid-template-columns: minmax(6rem, 1fr) minmax(0, 3fr);
+  gap: .25rem .75rem;
+  margin: .625rem 0;
+}
+
+.marts-fields dt {
+  color: var(--muted);
+}
+
+.marts-fields dd {
+  min-inline-size: 0;
+  margin: 0;
+}
+
+.marts-code {
+  max-block-size: 24rem;
+  overflow: auto;
+  padding: .75rem;
+  border: 1px solid var(--border);
+  border-radius: .375rem;
+  background: var(--subtle);
+  color: var(--text);
+}
+
+.marts-sql-token {
+  font-weight: 750;
+}
+
+.marts-record {
+  margin-block: .75rem;
+  border: 1px solid var(--border);
+  border-radius: .5rem;
+  padding: .75rem;
+}
+
+.marts-table {
+  max-inline-size: 100%;
+  max-block-size: 28rem;
+  overflow: auto;
+  margin-block: .625rem;
+  border: 1px solid var(--border);
+  border-radius: .375rem;
+}
+
+.marts-table table {
+  inline-size: 100%;
+  border-spacing: 0;
+  font-size: .9rem;
+}
+
+.marts-table th,
+.marts-table td {
+  min-inline-size: 5rem;
+  max-inline-size: 20rem;
+  padding: .375rem .625rem;
+  border-block-end: 1px solid var(--border);
+  text-align: start;
+  vertical-align: top;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.marts-table th {
+  position: sticky;
+  inset-block-start: 0;
+  background: var(--subtle);
+}
+
+.marts-table tbody tr:last-child td {
+  border-block-end: 0;
+}
+
+.marts-preview fieldset {
+  min-inline-size: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.marts-preview-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: .375rem .625rem;
+  margin-block: .5rem;
+}
+
+.marts-preview-controls label {
+  display: grid;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  gap: .125rem;
+  color: var(--muted);
+  font-size: .875rem;
+}
+
+.marts-preview-controls input,
+.marts-preview-controls select {
+  min-inline-size: 0;
+  max-inline-size: 100%;
+}
+
+@media (max-width: 30rem) {
+  .marts-fields {
+    grid-template-columns: minmax(0, 1fr);
+    row-gap: 0;
+  }
+
+  .marts-fields dd + dt {
+    margin-block-start: .375rem;
+  }
+}

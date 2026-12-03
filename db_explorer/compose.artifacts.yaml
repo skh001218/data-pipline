@@ -1,0 +1,12 @@
+# Optional installer-owned, read-only copies of registered mart definition artifacts.
+services:
+  db-explorer:
+    environment:
+      DB_EXPLORER_ARTIFACT_ROOT: /mart-artifacts
+    volumes:
+      - type: bind
+        source: ${DB_EXPLORER_ARTIFACT_DIR:?set DB_EXPLORER_ARTIFACT_DIR to a dedicated directory}
+        target: /mart-artifacts
+        read_only: true
+        bind:
+          create_host_path: false

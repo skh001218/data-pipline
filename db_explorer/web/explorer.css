@@ -1,0 +1,130 @@
+.explorer-shell {
+  min-inline-size: 0;
+  margin-block-start: 1.5rem;
+}
+
+.explorer-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .375rem;
+  padding-block-end: .5rem;
+  border-block-end: 1px solid var(--border);
+}
+
+.explorer-tabs [aria-selected="true"] {
+  border-color: var(--action);
+  background: var(--action);
+  color: var(--action-text);
+}
+
+.explorer-shell [role="tabpanel"] {
+  margin-block-start: .875rem;
+  min-inline-size: 0;
+}
+
+.explorer-connect,
+.explorer-pane,
+.explorer-query,
+.explorer-query-status {
+  min-inline-size: 0;
+  border: 1px solid var(--border);
+  border-radius: .625rem;
+  padding: clamp(.75rem, 3vw, 1rem);
+  background: var(--surface);
+  color: var(--text);
+}
+
+.explorer-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1.25fr) repeat(2, minmax(0, 1fr)) auto;
+  align-items: end;
+  gap: .75rem;
+}
+
+.explorer-fields legend {
+  margin-block-end: .625rem;
+  padding: 0;
+  font-weight: 750;
+}
+
+.explorer-field {
+  min-inline-size: 0;
+}
+
+.explorer-field select {
+  inline-size: 100%;
+}
+
+.explorer-fields button[type="submit"] {
+  margin: 0;
+}
+
+.explorer-message {
+  margin: .625rem 0 0;
+  font-size: .875rem;
+  color: var(--muted);
+}
+
+.explorer-connect > .explorer-message:first-child {
+  margin-block-start: 0;
+}
+
+.explorer-connect > button {
+  margin-block: .625rem;
+}
+
+.explorer-notice:not(:empty) {
+  border-inline-start: .2rem solid var(--control-border);
+  border-radius: .25rem;
+  padding: .625rem .75rem;
+  background: var(--subtle);
+  color: var(--text);
+  font-weight: 650;
+}
+
+.explorer-message:empty,
+.explorer-query-status:empty {
+  margin: 0;
+  border: 0;
+  padding: 0;
+}
+
+.explorer-panes {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2.5fr);
+  gap: .875rem;
+  margin-block-start: .875rem;
+}
+
+.explorer-pane {
+  overflow-x: auto;
+}
+
+.explorer-query,
+.explorer-query-status:not(:empty) {
+  margin-block-start: .875rem;
+}
+
+.explorer-query-status:not(:empty) {
+  font-size: .875rem;
+}
+
+@media (max-width: 48rem) {
+  .explorer-fields {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .explorer-field:first-of-type {
+    grid-column: 1 / -1;
+  }
+
+  .explorer-panes {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 30rem) {
+  .explorer-fields {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

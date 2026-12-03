@@ -1,0 +1,103 @@
+.query-pane {
+  display: grid;
+  min-inline-size: 0;
+  gap: .75rem;
+}
+
+.query-pane :is(h2, h3, p, pre) {
+  margin: 0;
+}
+
+.query-pane form,
+.query-pane form label {
+  display: grid;
+  gap: .5rem;
+}
+
+.query-pane form button {
+  justify-self: start;
+}
+
+.query-pane textarea,
+.query-pane pre {
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  padding: .625rem;
+  border: 1px solid var(--control-border, #767676);
+  border-radius: .5rem;
+  background: var(--surface, #fafafa);
+  color: var(--text, #141414);
+  font: .875rem/1.5 ui-monospace, monospace;
+}
+
+.query-pane textarea {
+  resize: vertical;
+}
+
+.query-pane pre {
+  max-block-size: 12rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.query-pane-notice:empty {
+  display: none;
+}
+
+.query-pane-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .5rem;
+}
+
+.query-pane-table,
+.query-pane-history {
+  max-block-size: 28rem;
+  overflow: auto;
+}
+
+.query-pane-table {
+  border: 1px solid var(--border, #d0d0d0);
+  border-radius: .5rem;
+}
+
+.query-pane-table table {
+  inline-size: 100%;
+  border-collapse: collapse;
+  text-align: start;
+}
+
+.query-pane-table :is(th, td) {
+  min-inline-size: 5rem;
+  max-inline-size: 26rem;
+  padding: .375rem .625rem;
+  border-block-end: 1px solid var(--border, #d0d0d0);
+  text-align: start;
+  vertical-align: top;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.query-pane-table th {
+  position: sticky;
+  inset-block-start: 0;
+  background: var(--subtle, #ededed);
+}
+
+.query-pane details summary {
+  cursor: pointer;
+}
+
+.query-pane-history {
+  margin-block: .5rem 0;
+  padding-inline-start: 1.5rem;
+}
+
+.query-pane-history li + li {
+  margin-block-start: .5rem;
+}
+
+.query-pane [hidden] {
+  display: none;
+}

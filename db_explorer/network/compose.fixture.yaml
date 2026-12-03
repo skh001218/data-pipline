@@ -1,0 +1,97 @@
+# Run through verify_namespace.py, which supplies a fresh project and socket directories.
+x-fixture: &fixture
+  image: python:3.13.13-slim@sha256:aa938a849bcb82dce8f49480f056ab82bf5c1c3ebc294f0430f37b6820e7f286
+  pull_policy: never
+  user: "${DBX_FIXTURE_USER:?set by verify_namespace.py}"
+  working_dir: /fixture
+  environment:
+    PYTHONPATH: /src
+    PYTHONUNBUFFERED: "1"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  ulimits:
+    core: 0
+  volumes:
+    - &code
+      type: bind
+      source: .
+      target: /fixture
+      read_only: true
+      bind:
+        create_host_path: false
+
+services:
+  explorer:
+    <<: *fixture
+    network_mode: none
+    command: [python, -B, ingress.py, explorer]
+    volumes:
+      - *code
+      - type: bind
+        source: ../../src
+        target: /src
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ../web
+        target: /web
+        read_only: true
+        bind:
+          create_host_path: false
+      - &ingress_socket
+        type: bind
+        source: "${DBX_FIXTURE_SOCKETS:?set by verify_namespace.py}/ingress"
+        target: /ingress
+        bind:
+          create_host_path: false
+      - &egress_socket
+        type: bind
+        source: "${DBX_FIXTURE_SOCKETS:?set by verify_namespace.py}/egress"
+        target: /egress
+        read_only: true
+        bind:
+          create_host_path: false
+
+  ingress:
+    <<: *fixture
+    networks: [sinks]
+    command: [python, -B, ingress.py, proxy]
+    volumes:
+      - *code
+      - <<: *ingress_socket
+        read_only: true
+
+  relay:
+    <<: *fixture
+    networks: [sinks]
+    command: [python, -B, verify_namespace.py, _relay]
+    environment:
+      PYTHONUNBUFFERED: "1"
+      DBX_FIXTURE_TARGETS: "${DBX_FIXTURE_TARGETS:-}"
+    volumes:
+      - *code
+      - <<: *egress_socket
+        read_only: false
+
+  db-mail:
+    <<: *fixture
+    networks: [sinks]
+    command: [python, -B, verify_namespace.py, _sink, db-mail]
+
+  clickhouse:
+    <<: *fixture
+    profiles: [realtime]
+    networks: [sinks]
+    command: [python, -B, verify_namespace.py, _sink, clickhouse]
+
+  trap:
+    <<: *fixture
+    networks: [sinks]
+    command: [python, -B, verify_namespace.py, _sink, trap]
+
+networks:
+  sinks:
+    internal: true
+    enable_ipv6: true

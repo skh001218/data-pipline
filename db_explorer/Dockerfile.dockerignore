@@ -1,0 +1,9 @@
+**
+!db_explorer/Dockerfile
+!db_explorer/network/deploy.py
+!db_explorer/network/policy.py
+!db_explorer/web/
+!db_explorer/web/**
+!src/db_explorer/**/*.py
+!src/read_sql_tokens.py
+!src/generalization/cli.py
