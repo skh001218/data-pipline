@@ -3,18 +3,46 @@
   margin-block-start: 1.5rem;
 }
 
+.explorer-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: .5rem;
+  padding-block-end: .5rem;
+  border-block-end: 1px solid var(--border);
+}
+
 .explorer-tabs {
   display: flex;
   flex-wrap: wrap;
   gap: .375rem;
-  padding-block-end: .5rem;
-  border-block-end: 1px solid var(--border);
 }
 
 .explorer-tabs [aria-selected="true"] {
   border-color: var(--action);
   background: var(--action);
   color: var(--action-text);
+}
+
+.explorer-mode-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: .5rem;
+}
+
+.explorer-mode-switch::after {
+  content: "";
+  inline-size: 2rem;
+  block-size: 1.125rem;
+  border: 1px solid var(--control-border);
+  border-radius: 1rem;
+  background: radial-gradient(circle, var(--text) .3125rem, transparent .34375rem) left center / 1rem 1rem no-repeat;
+}
+
+.explorer-mode-switch[aria-checked="true"]::after {
+  border-color: var(--action);
+  background: radial-gradient(circle, var(--action-text) .3125rem, transparent .34375rem) right center / 1rem 1rem no-repeat var(--action);
 }
 
 .explorer-shell [role="tabpanel"] {

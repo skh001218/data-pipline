@@ -42,7 +42,7 @@
   display: grid;
   gap: .375rem;
   margin: .375rem 0;
-  padding-inline-start: .625rem;
+  padding-inline-start: 0;
   list-style: none;
 }
 
@@ -57,6 +57,15 @@
   font-size: .775rem;
   font-weight: 400;
   line-height: 1.45;
+}
+
+.marts-object .marts-disambiguation {
+  display: inline;
+}
+
+.marts-toolbar input[type="search"] {
+  flex: 1;
+  min-inline-size: 0;
 }
 
 .marts-open,
@@ -153,8 +162,21 @@
   background: var(--subtle);
 }
 
+.marts-table th button {
+  padding: .125rem .25rem;
+  text-align: start;
+}
 .marts-table tbody tr:last-child td {
   border-block-end: 0;
+}
+
+.marts-figure {
+  margin-inline: 0;
+}
+
+.marts-chart {
+  display: block;
+  max-inline-size: 100%;
 }
 
 .marts-preview fieldset {

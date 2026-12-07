@@ -1,0 +1,67 @@
+.slack-users-pane {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-inline-size: 0;
+  gap: 1rem;
+}
+
+.slack-users-pane section,
+.slack-users-pane form,
+.slack-users-fields label {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-inline-size: 0;
+  gap: .5rem;
+}
+
+.slack-users-pane :is(h2, h3, p) {
+  margin: 0;
+}
+
+.slack-users-pane :is(p:empty, [hidden]) {
+  display: none;
+}
+
+.slack-users-toolbar,
+.slack-users-fields,
+.slack-users-actions {
+  display: flex;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: .5rem;
+}
+
+.slack-users-fields input {
+  min-inline-size: 0;
+  inline-size: min(100%, 20rem);
+}
+
+.slack-users-table {
+  max-block-size: 24rem;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: .5rem;
+}
+
+.slack-users-table table {
+  inline-size: 100%;
+  border-collapse: collapse;
+}
+
+.slack-users-table :is(th, td) {
+  padding: .375rem .625rem;
+  border-block-end: 1px solid var(--border);
+  text-align: start;
+  vertical-align: top;
+}
+
+.slack-users-table th {
+  position: sticky;
+  inset-block-start: 0;
+  background: var(--subtle);
+  white-space: nowrap;
+}
+
+.slack-users-actions {
+  min-inline-size: 15rem;
+}

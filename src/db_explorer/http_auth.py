@@ -9,6 +9,7 @@ _SESSION = '__Host-explorer-session'
 _CSRF = '__Host-explorer-csrf'
 _TOKEN = re.compile(r'[A-Za-z0-9_-]{32,128}')
 _POST_ROUTES = {'/api/auth/request', '/api/auth/verify', '/api/auth/logout', '/api/admin/users'}
+SLACK_USER_ROUTES = frozenset({'/api/slack-users', '/api/slack-users/lookup'})
 
 
 def _cookie(name, value):
@@ -35,10 +36,11 @@ def _valid_csrf(csrf, headers):
 
 
 class AuthAPI:
-    def __init__(self, store=None, enqueue=None, connections=(), admission=None):
+    def __init__(self, store=None, enqueue=None, connections=(), admission=None, *, slack_users=None):
         self.store = store
         self.enqueue = enqueue
         self.admission = admission
+        self.slack_users = slack_users
         # Never project extra configuration fields, even when the install config grows.
         self.connections = tuple({key: row[key] for key in ('id', 'name', 'engine', 'host', 'port', 'database')}
                                  for row in connections)
@@ -51,6 +53,19 @@ class AuthAPI:
             return 200, {'configured': self.store is not None, 'user': session, 'csrf': csrf}, [_cookie(_CSRF, csrf)]
         if self.store is None:
             return 503, {'error': 'not_configured'}, []
+        if route in SLACK_USER_ROUTES:
+            # Membership management is a company-user capability, not an
+            # installation administrator capability or a database privilege.
+            if not session or session.get('role') != 'user':
+                return 403, {'error': 'forbidden'}, []
+            if method == 'POST' and not _valid_csrf(csrf, headers):
+                return 403, {'error': 'csrf'}, []
+            if method != 'POST' and (method != 'GET' or route.endswith('/lookup')):
+                return 405, {'error': 'not_available'}, []
+            if self.slack_users is None:
+                return 503, {'error': 'not_configured'}, []
+            status, data = self.slack_users(method, route, session['email'], payload)
+            return status, data, []
         if route.startswith('/api/explorer/'):
             if not session or session.get('role') != 'user':
                 return 403, {'error': 'forbidden'}, []

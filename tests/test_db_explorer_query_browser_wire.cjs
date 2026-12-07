@@ -69,7 +69,7 @@ class Element {
   }
 }
 
-async function harness({ user = alice, csrf = "csrf-alice", values = new Map() } = {}) {
+async function harness({ user = alice, csrf = "csrf-alice", values = new Map(), mode = "expert" } = {}) {
   const document = { createElement: (tag) => new Element(tag, document) };
   const page = document.createElement("body");
   for (const [, tag, id] of index.matchAll(/<(\w+)\b[^>]*\bid="([^"]+)"/g)) {
@@ -82,7 +82,8 @@ async function harness({ user = alice, csrf = "csrf-alice", values = new Map() }
   const window = {
     clearInterval,
     localStorage: {
-      getItem: (key) => values.get(key) ?? null,
+      // These tests inspect query history independently of the mode preference.
+      getItem: (key) => key === "db-explorer:mode" ? mode : values.get(key) ?? null,
       setItem: (key, data) => values.set(key, data),
       removeItem: (key) => values.delete(key),
     },
@@ -153,6 +154,14 @@ test("loads the standalone query assets before the explorer uses them", () => {
   assert.ok(scripts.indexOf("query_history.js") < scripts.indexOf("query_pane.js"));
   assert.ok(scripts.indexOf("query_pane.js") < scripts.indexOf("explorer.js"));
   assert.match(index, /<link rel="stylesheet" href="\/assets\/query_pane.css">/);
+});
+
+test("simple mode does not mount a query editor even on an enabled target", async () => {
+  const app = await harness({ mode: null });
+  app.useTab("mart");
+  await app.connect("batch");
+  assert.equal(app.editor(), undefined);
+  assert.deepEqual(app.queryRequests(), []);
 });
 
 test("requires a completed, matching connect response with literal query availability", async () => {

@@ -6,8 +6,16 @@
     ["structure", ["구조", showStructure]],
     ["preview", ["데이터"]],
     ["method", ["만든 방법", showMethod]],
+    ["build_sql", ["생성 SQL", showBuildSql]],
+    ["lineage", ["원천 계보", showLineage]],
     ["history", ["갱신 기록", (root, data) => showRuns(root, data, false)]],
     ["quality", ["점검 결과", (root, data) => showRuns(root, data, true)]],
+    ["examples", ["Slack 연결", showExamples]],
+  ]);
+  const realtimeViews = new Map([
+    ["latest", ["집계 규칙", showRealtime]],
+    ["preview", ["데이터"]],
+    ["examples", ["Slack 연결", showExamples]],
   ]);
   const states = new Map([
     ["published", "게시됨"], ["failed_candidate", "후보 점검 실패"],
@@ -59,9 +67,11 @@
     ["silver_receipt_integrity", "Silver 실행 영수증을 검증할 수 없습니다."],
     ["query_failed", "실시간 창 조회에 실패했습니다."],
     ["invalid_window_data", "실시간 창 데이터가 유효하지 않습니다."],
+    ["masked_window_metadata", "설치 설정에서 창 상태 또는 시각을 가렸습니다."],
     ["unknown_mart", "등록된 실시간 마트를 찾을 수 없습니다."],
   ]);
   const changed = "mart-selection-changed";
+  const modeChange = "explorer:mode-change";
   const missing = "기록 없음";
   const countFormat = new Intl.NumberFormat("ko-KR");
   const previewDefault = 20;
@@ -166,14 +176,15 @@
       headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf },
       body: JSON.stringify({ id: context.connection.id, op, args }),
     });
-    const body = await (op === "batch.preview"
+    const isPreview = op.endsWith(".preview") || op === "batch.simple_preview";
+    const body = await (isPreview
       ? result.text().then((json) => JSON.parse(json, preservePreviewInteger))
       : result.json()).catch(() => null);
     viewSignal.throwIfAborted();
     if (!result.ok) throw new ReadError(result, body?.error);
     const data = body?.data;
     if (typeof data?.status !== "string") throw new Error("Invalid mart response");
-    const preview = op === "batch.preview" && data.status === "ok";
+    const preview = isPreview && data.status === "ok";
     const rows = data.marts ?? data.runs ?? data.latest;
     const count = preview ? ` · ${countFormat.format(previewRowCount(data, args.limit))}행`
       : Array.isArray(rows) ? ` · 응답 목록 ${countFormat.format(rows.length)}건` : "";
@@ -207,10 +218,10 @@
     return node;
   }
 
-  function objectList(objects, state) {
+  function objectList(objects, state, { expert = true, all = objects } = {}) {
     const list = element("ul", "", "marts-list");
     const occurrences = new Map();
-    for (const { name } of objects) occurrences.set(name, (occurrences.get(name) ?? 0) + 1);
+    for (const { name } of all) occurrences.set(name, (occurrences.get(name) ?? 0) + 1);
     for (const object of objects) {
       const item = element("li");
       const control = button(object.name, () => {
@@ -220,14 +231,14 @@
       });
       control.dataset.martId = object.id;
       control.className = "marts-object";
-      if (object.metadata) {
+      if (expert && object.metadata) {
         const { operation, published_at, state: status } = object.metadata;
         const method = operation === "custom" ? "LLM SQL" : operation ? `범용 연산 · ${operation}` : missing;
         control.append(element("small",
           `${states.get(status) ?? missing} · ${method} · 갱신 ${elapsedSince(published_at)}`));
-        if (occurrences.get(object.name) > 1) {
-          control.append(element("small", `바인딩 ${object.args.binding_id}`));
-        }
+      }
+      if (object.metadata && occurrences.get(object.name) > 1) {
+        control.append(element("small", ` · ${object.args.binding_id}`, "marts-disambiguation"));
       }
       item.append(control);
       list.append(item);
@@ -242,52 +253,36 @@
     }
   }
 
-  function batchTree(root, data, state) {
-    if (data.status !== "ok") {
-      root.append(notice(outcome(data)));
-      return;
-    }
-    const groups = new Map();
-    for (const mart of data.marts) {
-      const source = groups.get(mart.source_id) ?? [];
-      source.push({
-        id: JSON.stringify(["batch", mart.binding_id, mart.mart_id]),
-        name: mart.mart_id,
-        kind: "batch",
-        args: { binding_id: mart.binding_id, mart_id: mart.mart_id },
-        metadata: mart,
-        view: "overview",
-      });
-      groups.set(mart.source_id, source);
-    }
-    const body = element("div");
-    if (!groups.size) body.append(notice("등록된 배치 마트가 없습니다."));
-    for (const [source, objects] of groups) {
-      body.append(branch(`${value(source)} · 마트 (${objects.length})`,
-        JSON.stringify(["mart-source", source]), state, objectList(objects, state)));
-    }
-    root.append(branch(`배치 마트 (${data.marts.length})`, "mart-batch", state, body));
+  function batchObjects(marts) {
+    return marts.map((mart) => ({
+      id: JSON.stringify(["batch", mart.binding_id, mart.mart_id]),
+      name: mart.mart_id,
+      kind: "batch",
+      args: { binding_id: mart.binding_id, mart_id: mart.mart_id },
+      metadata: mart,
+      view: "overview",
+    }));
   }
 
-  function realtimeTree(root, data, state) {
-    if (data.status === "not_installed") {
-      root.append(notice("실시간 묶음 미설치"));
-      for (const [id, object] of state.openObjects) {
-        if (object.kind === "rt") state.openObjects.delete(id);
-      }
-      if (state.activeObjectId !== null && !state.openObjects.has(state.activeObjectId)) {
-        state.activeObjectId = [...state.openObjects.keys()].at(-1) ?? null;
-        state.events.dispatchEvent(new Event(changed));
-      }
-      return;
+  function batchTree(root, objects, state) {
+    const groups = new Map();
+    for (const object of objects) {
+      const source = object.metadata.source_id;
+      if (!groups.has(source)) groups.set(source, []);
+      groups.get(source).push(object);
     }
-    if (data.status !== "ok") root.append(notice(outcome(data)));
-    if (!Array.isArray(data.marts)) return;
-    const objects = data.marts.map((name) => ({
+    const body = element("div");
+    for (const [source, marts] of groups) {
+      body.append(branch(`${value(source)} · 마트 (${marts.length})`,
+        JSON.stringify(["mart-source", source]), state, objectList(marts, state, { all: objects })));
+    }
+    root.append(branch(`배치 마트 (${objects.length})`, "mart-batch", state, body));
+  }
+
+  function realtimeObjects(names) {
+    return names.map((name) => ({
       id: JSON.stringify(["rt", name]), name, kind: "rt", args: { name }, view: "latest",
     }));
-    const body = objects.length ? objectList(objects, state) : notice("등록된 실시간 마트가 없습니다.");
-    root.append(branch(`실시간 마트 (${objects.length})`, "mart-rt", state, body));
   }
 
   function mountTree(context) {
@@ -295,39 +290,65 @@
     const toolbar = element("div", "", "marts-toolbar");
     const sections = element("div");
     const refresh = button("새로 고침", load);
-    toolbar.append(element("h3", "데이터 마트"), refresh);
+    const search = element("input");
+    search.type = "search";
+    search.placeholder = "마트 찾기";
+    search.setAttribute("aria-label", "마트 찾기");
+    toolbar.append(search, refresh);
     root.append(toolbar, sections);
+    const batch = connection.engine === "postgresql";
+    let expert = context.expertMode;
+    let data;
+    refresh.hidden = !expert;
+    state.events.addEventListener(modeChange, (event) => {
+      expert = event.detail;
+      if (data) paint();
+    }, { signal });
     state.events.addEventListener(changed, () => updateTreeSelection(sections, state), { signal });
+    search.addEventListener("input", () => { if (data) paint(); }, { signal });
     load();
 
     async function load() {
       refresh.disabled = true;
-      const list = element("div");
-      sections.replaceChildren(list);
+      sections.replaceChildren(notice("마트를 불러오는 중입니다."));
       try {
-        if (connection.engine === "postgresql") {
-          sections.append(notice(context.hasRealtime ? "실시간 마트를 보려면 등록된 ClickHouse 연결을 선택하세요."
-                                                      : "실시간 묶음 미설치"));
-          await loadList(list, "batch.list", batchTree);
-        } else {
-          await loadList(list, "rt.list", realtimeTree);
+        data = await read(context, batch ? "batch.list" : "rt.list", {}, signal);
+        if (!signal.aborted) paint();
+      } catch (error) {
+        if (!signal.aborted) {
+          data = null;
+          refresh.hidden = false;
+          showReadError(context, sections, error);
         }
       } finally {
         if (!signal.aborted) refresh.disabled = false;
       }
     }
 
-    async function loadList(target, op, render) {
-      target.append(notice(op === "batch.list" ? "배치 마트를 불러오는 중입니다." : "실시간 마트를 확인하는 중입니다."));
-      try {
-        const data = await read(context, op, {}, signal);
-        if (signal.aborted) return;
-        target.replaceChildren();
-        render(target, data, state);
-        updateTreeSelection(sections, state);
-      } catch (error) {
-        if (!signal.aborted) showReadError(context, target, error);
+    function paint() {
+      const query = search.value.trim().toLocaleLowerCase();
+      const marts = data.marts ?? [];
+      const all = batch ? batchObjects(marts) : realtimeObjects(marts);
+      const objects = all.filter(({ name }) => name.toLocaleLowerCase().includes(query));
+      refresh.hidden = !expert && data.status === "ok";
+      sections.replaceChildren();
+      if (data.status !== "ok") sections.append(notice(outcome(data)));
+      if (data.status === "ok" || objects.length) {
+        if (!objects.length) {
+          sections.append(notice(query ? "일치하는 마트가 없습니다." : "등록된 마트가 없습니다."));
+        } else if (!expert) {
+          objects.sort((a, b) => a.name.localeCompare(b.name, "ko"));
+          sections.append(objectList(objects, state, { expert, all }));
+        } else if (batch) {
+          batchTree(sections, objects, state);
+        } else {
+          sections.append(branch(`실시간 마트 (${objects.length})`, "mart-rt", state, objectList(objects, state)));
+        }
       }
+      if (batch && !context.hasRealtime) {
+        sections.append(notice("실시간 묶음 미설치"));
+      }
+      updateTreeSelection(sections, state);
     }
   }
 
@@ -338,7 +359,7 @@
       ["바인딩", mart.binding_id], ["상태", states.get(mart.state)],
       ["행 수", data.row_count?.status === "ok" ? data.row_count.value : outcome(data.row_count)],
       ["게시 버전", mart.published_version], ["게시 세대", mart.published_generation],
-      ["마지막 갱신 시각", mart.published_at],
+      ["마지막 갱신 시각", mart.published_at], ["게시 버전 점검", qualityLabel(mart.published_quality_passed)],
       ["설명", data.description], ["한 행의 기준", data.grain],
       ["측정값", overviewList(data.measures)], ["차원", overviewList(data.dimensions)],
     ]));
@@ -348,7 +369,7 @@
     return Array.isArray(items) ? items.join(", ") || "없음" : items;
   }
 
-  function martTable(title, headers, rows) {
+  function martTable(title, headers, rows, paintHeader) {
     const wrapper = element("div", "", "marts-table");
     wrapper.tabIndex = 0;
     wrapper.setAttribute("role", "region");
@@ -358,6 +379,7 @@
     for (const label of headers) {
       const column = element("th", label);
       column.scope = "col";
+      paintHeader?.(column, label);
       head.append(column);
     }
     const body = table.createTBody();
@@ -382,24 +404,117 @@
       ])) : notice("표시할 열이 없습니다."));
   }
 
+  function showLineage(root, data) {
+    const nodes = element("ul");
+    for (const edge of data.edges) {
+      const from = edge.from_column ? `${edge.from}.${edge.from_column}` : edge.from;
+      const to = edge.to_column ? `${edge.to}.${edge.to_column}` : edge.to;
+      nodes.append(element("li", `${from} → ${to}`));
+    }
+    const gaps = new Map([
+      ["bronze_lineage_missing", "브론즈 계보"], ["silver_lineage_missing", "실버 계보"],
+      ["mart_input_reference_unresolved", "마트 입력 참조"],
+      ["measure_source_reference_missing", "측정값의 원천 참조"],
+      ["source_relationships_missing", "원천 테이블 간 관계"],
+    ]);
+    root.append(nodes);
+    if (data.missing.length) root.append(notice(`정보 없음 · ${data.missing.map((key) => gaps.get(key)).join(", ")}`));
+  }
+
+  function showExamples(root, data) {
+    root.append(fields([["등록된 지표", overviewList(data.measures)]]));
+    const list = element("ul");
+    for (const question of data.examples) {
+      const item = element("li", question);
+      const status = element("span");
+      status.setAttribute("role", "status");
+      const copy = button("복사", async () => {
+        try {
+          await navigator.clipboard.writeText(question);
+          status.textContent = "복사했습니다.";
+        } catch {
+          status.textContent = "복사할 수 없습니다.";
+        }
+      });
+      item.append(" ", copy, " ", status);
+      list.append(item);
+    }
+    root.append(list);
+  }
+
   function previewRowCount(data, requested = previewDefault) {
     return Math.min(data.rows.length, data.limit, requested, previewMax);
   }
 
-  function showPreviewRows(root, data, requested) {
+  function showPreviewRows(root, data, requested, args, sortBy) {
     const masked = new Set(data.masked_columns);
     const rows = data.rows.slice(0, previewRowCount(data, requested));
     if (!rows.length) {
       root.append(notice("표시할 행이 없습니다."));
       return;
     }
-    root.append(martTable("배치 마트 데이터 미리보기",
-      data.columns.map((name) => masked.has(name) ? `${name} (가림)` : name),
+    root.append(martTable("마트 데이터 미리보기", data.columns,
       rows.map((row) => data.columns.map((name) => {
         if (masked.has(name)) return "가림";
         if (!Object.hasOwn(row, name) || row[name] == null) return "NULL";
         return row[name] === "" ? '""' : value(row[name]);
-      }))));
+      })), (header, name) => {
+        if (masked.has(name)) {
+          header.textContent = `${name} (가림)`;
+          return;
+        }
+        const active = args.sort_by === name;
+        header.setAttribute("aria-sort", active ? (args.descending ? "descending" : "ascending") : "none");
+        const control = button(name + (active ? (args.descending ? " ▼" : " ▲") : ""),
+          () => sortBy(name, active && !args.descending));
+        control.dataset.sortBy = name;
+        header.replaceChildren(control);
+      }));
+  }
+
+  function showBatchChart(root, data) {
+    const masked = new Set(data.masked_columns);
+    const measure = ["event_count", "amount_minor_sum"]
+      .find((column) => !masked.has(column) && data.rows.some((row) => Number.isSafeInteger(row[column])));
+    if (!measure) return;
+    const dated = !masked.has("event_day");
+    const points = data.rows.filter((row) => Number.isSafeInteger(row[measure]));
+    if (dated) points.sort((a, b) => a.event_day.localeCompare(b.event_day));
+    const dates = dated ? points.map((row) => Date.parse(row.event_day)) : [];
+    const line = dates.length > 1 && dates.every(Number.isFinite) && dates[0] < dates.at(-1);
+    const canvas = element("canvas", "", "marts-chart");
+    canvas.width = 640;
+    canvas.height = 160;
+    canvas.setAttribute("role", "img");
+    canvas.setAttribute("aria-label", `현재 페이지의 ${measure} ${line ? "꺾은선" : "막대"} 차트`);
+    const chart = canvas.getContext("2d");
+    if (!chart) return;
+    const values = points.map((row) => row[measure]);
+    const min = Math.min(0, ...values);
+    const max = Math.max(0, ...values);
+    const plotWidth = canvas.width - 20;
+    const y = (value) => 150 - (value - min) / (max - min || 1) * 140;
+    const step = plotWidth / values.length;
+    const color = getComputedStyle(root).getPropertyValue("--action").trim();
+    chart.strokeStyle = chart.fillStyle = color;
+    chart.beginPath();
+    chart.moveTo(10, y(0));
+    chart.lineTo(canvas.width - 10, y(0));
+    chart.stroke();
+    if (line) chart.beginPath();
+    for (const [index, value] of values.entries()) {
+      if (line) {
+        const x = 10 + plotWidth * (dates[index] - dates[0]) / (dates.at(-1) - dates[0]);
+        if (index === 0) chart.moveTo(x, y(value));
+        else chart.lineTo(x, y(value));
+      } else {
+        chart.fillRect(10 + index * step, Math.min(y(value), y(0)), step * .8, Math.abs(y(0) - y(value)));
+      }
+    }
+    if (line) chart.stroke();
+    const figure = element("figure", "", "marts-figure");
+    figure.append(element("figcaption", `현재 페이지 · ${measure}`), canvas);
+    root.append(figure);
   }
 
   function previewField(label, control) {
@@ -415,12 +530,21 @@
     select.value = names.includes(previous) ? previous : "";
   }
 
-  function mountPreview(root, context, key, signal) {
+  function mountPreview(root, context, selected, expert, signal) {
+    const { args: key, kind } = selected;
+    const op = kind === "batch" && !expert ? "batch.simple_preview" : `${kind}.preview`;
     const form = element("form", "", "marts-preview");
     form.method = "post";
     form.hidden = true;
     const controls = element("fieldset");
     const settings = element("div", "", "marts-preview-controls");
+    const search = element("input");
+    search.type = "search";
+    search.maxLength = 256;
+    search.autocomplete = "off";
+    const submit = element("button", "검색");
+    submit.type = "submit";
+    settings.append(previewField("데이터 검색", search), submit);
     const limit = element("input");
     limit.type = "number";
     limit.min = "1";
@@ -432,25 +556,51 @@
     const direction = element("select");
     direction.add(new Option("오름차순", "asc"));
     direction.add(new Option("내림차순", "desc"));
-    settings.append(previewField("행 수", limit), previewField("정렬 열", sort),
-      previewField("정렬 방향", direction));
     const filters = element("div");
     const actions = element("div", "", "marts-preview-controls");
     const add = button("필터 추가", addFilter);
-    const submit = element("button", "미리보기 갱신");
-    submit.type = "submit";
-    actions.append(add, submit);
-    controls.append(settings, filters, actions);
-    form.append(notice(`기본 ${previewDefault}행, 최대 ${previewMax}행. 필터 값은 열의 텍스트 값과 정확히 일치해야 합니다.`),
-      controls);
+    if (expert) {
+      submit.textContent = "미리보기 갱신";
+      settings.append(previewField("행 수", limit), previewField("정렬 열", sort),
+        previewField("정렬 방향", direction));
+      actions.append(add);
+      controls.append(notice(`필터 값은 열의 텍스트 값과 정확히 일치해야 합니다. 최대 ${previewMax}행.`),
+        settings, filters, actions);
+    } else {
+      controls.append(settings);
+    }
+    form.append(controls);
+    const publication = notice("");
+    publication.hidden = expert;
     const status = notice("");
     const result = element("div");
-    root.replaceChildren(form, status, result);
+    const pager = element("div", "", "marts-preview-controls");
+    pager.setAttribute("role", "group");
+    pager.setAttribute("aria-label", "데이터 페이지");
+    pager.hidden = true;
+    const previous = button("이전", () => load({ ...page, offset: Math.max(0, page.offset - pageSize) }));
+    const next = button("다음", () => load({ ...page, offset: page.offset + pageSize }));
+    const retry = button("다시 시도", () => load(attempt));
+    retry.hidden = true;
+    pager.append(previous, next);
+    root.replaceChildren(publication, form, status, result, pager, retry);
     let visible = [];
+    let page = { ...key, offset: 0, search: "" };
+    let attempt = page;
+    let pageSize = previewDefault;
+    if (!expert && kind === "rt") {
+      read(context, "rt.latest", key, signal).then((data) => {
+        const states = data.latest?.map((window) => windowStates.get(window.status));
+        publication.textContent = states?.length
+          ? `${states.join(" / ")} · 기준 시각 ${timestamp(data.latest_window_start)}`
+          : `기준 시각 · ${outcome(data)}`;
+      }).catch((error) => {
+        if (!signal.aborted) showReadError(context, publication, error);
+      });
+    }
 
     function updateControls() {
       previewOptions(sort, visible, "지정 안 함");
-      direction.disabled = !sort.value;
       for (const select of filters.querySelectorAll("select")) previewOptions(select, visible, "열 선택");
       add.disabled = filters.childElementCount >= visible.length;
     }
@@ -487,45 +637,80 @@
         }
         values.set(column, filter.querySelector("input").value);
       }
-      const args = { ...key, limit: limit.valueAsNumber };
-      if (sort.value) {
-        args.sort_by = sort.value;
-        args.descending = direction.value === "desc";
+      const args = { ...key, offset: 0, search: search.value };
+      if (expert) args.limit = limit.valueAsNumber;
+      const sortBy = expert ? sort.value : page.sort_by;
+      if (sortBy) {
+        args.sort_by = sortBy;
+        args.descending = expert ? direction.value === "desc" : page.descending;
       }
       if (values.size) args.filters = Object.fromEntries(values);
       load(args);
     });
 
-    async function load(args) {
+    async function load(args, focusColumn) {
+      if (controls.disabled || signal.aborted) return;
+      attempt = args;
       controls.disabled = true;
+      retry.hidden = true;
+      previous.disabled = true;
+      next.disabled = true;
       status.textContent = "미리보기를 불러오는 중입니다.";
       result.replaceChildren();
       try {
-        const data = await read(context, "batch.preview", args, signal);
+        const data = await read(context, op, args, signal);
         if (signal.aborted) return;
+        if (!expert && kind === "batch") {
+          const current = data.publication;
+          const time = current?.published_at;
+          publication.textContent = `마지막 갱신 ${time ? `${elapsedSince(time)} (${time})` : missing} · 점검 ${qualityLabel(current?.quality_passed)}`;
+          publication.title = current?.quality_ref ? `ctl.refresh_run · ${current.quality_ref}` : "";
+        }
         if (data.status !== "ok") {
           form.hidden = true;
+          pager.hidden = true;
           status.textContent = outcome(data);
+          retry.hidden = data.status === "missing";
           return;
         }
+        page = args;
+        pageSize = data.limit;
         const masked = new Set(data.masked_columns);
         visible = data.columns.filter((name) => !masked.has(name));
         updateControls();
+        sort.value = args.sort_by ?? "";
+        direction.disabled = !sort.value;
+        direction.value = args.descending ? "desc" : "asc";
         form.hidden = false;
+        pager.hidden = false;
+        previous.disabled = args.offset === 0;
+        next.disabled = !data.has_more || !Number.isSafeInteger(args.offset + pageSize);
+        const count = previewRowCount(data, args.limit);
+        const range = count ? `${countFormat.format(args.offset + 1)}~${countFormat.format(args.offset + count)}행`
+          : "0행";
         const cap = data.limit_reached || data.has_more ? " · 상한 도달" : "";
-        status.textContent = `${countFormat.format(previewRowCount(data, args.limit))}행 · 조회 한도 ${data.limit}행${cap}`;
-        showPreviewRows(result, data, args.limit);
+        const estimate = data.estimated_rows == null ? "" : ` / 약 ${countFormat.format(data.estimated_rows)}행`;
+        status.textContent = expert ? `${range} · 조회 한도 ${data.limit}행${cap}` : range + estimate;
+        showPreviewRows(result, data, args.limit, args, (name, descending) => {
+          load({ ...page, offset: 0, sort_by: name, descending }, name);
+        });
+        if (expert && kind === "batch") showBatchChart(result, data);
+        if (focusColumn) {
+          [...result.querySelectorAll("[data-sort-by]")]
+            .find((control) => control.dataset.sortBy === focusColumn)?.focus();
+        }
       } catch (error) {
         if (!signal.aborted) {
           status.textContent = "";
           showReadError(context, result, error);
+          retry.hidden = false;
         }
       } finally {
         if (!signal.aborted) controls.disabled = false;
       }
     }
 
-    return load(key);
+    return load(page);
   }
 
   function codeBlock(text, sql = false) {
@@ -567,6 +752,85 @@
       root.append(element("h4", "승인된 SQL"), codeBlock(data.sql, true), fields([["SHA-256", data.sql_sha256]]));
     }
     root.append(configuration("마트 설정 원문", item), configuration("업무 정의", data.definitions));
+  }
+
+  function showBuildSql(root, data, context, mart, signal) {
+    if (!data.full && !data.incremental) {
+      const unrecorded = ["unpublished", "execution_receipt_missing"].includes(data.reason);
+      root.append(notice(data.status === "missing" && !unrecorded
+        ? "게시 SQL의 출처를 검증할 수 없습니다." : outcome(data)));
+      return;
+    }
+    root.append(fields([["게시 버전", data.published_version], ["게시 세대", data.published_generation],
+      ["생성 방식", data.kind === "approved_sql" ? "LLM 승인 SQL" : "범용 연산"],
+      ["갱신 방식", data.refresh_mode === "incremental" ? "증분" : "전체"]]));
+    statement("전체 생성 SQL", data.full);
+    if (data.incremental) {
+      statement("증분 생성 SQL", data.incremental);
+      root.append(fields([["증분 적용 날짜 (UTC)", overviewList(data.incremental.affected_days)]]));
+    }
+    if (data.cross_validation) statement("교차 검증 SQL", data.cross_validation);
+    if (typeof data.config === "string") {
+      const config = element("details", "", "marts-branch");
+      config.append(element("summary", "승인된 설정 원문"), codeBlock(data.config));
+      root.append(config);
+    }
+
+    function statement(title, record) {
+      root.append(element("h4", title));
+      if (record?.status !== "ok") {
+        root.append(notice(missing));
+        return;
+      }
+      // Render captured text as data and copy precisely those bytes after UTF-8 decoding.
+      const status = element("span");
+      status.setAttribute("role", "status");
+      const copy = button(`${title} 복사`, async () => {
+        try {
+          await navigator.clipboard.writeText(record.sql);
+          status.textContent = "복사했습니다.";
+        } catch {
+          status.textContent = "복사할 수 없습니다.";
+        }
+      });
+      const summary = record.summary;
+      const expr = (item) => `${item.scope ? `${item.scope}: ` : ""}${item.expression}`;
+      const sources = fields([["원본 테이블", summary.sources.length ? null : missing]]);
+      if (summary.sources.length) {
+        const list = element("ul");
+        for (const relation of summary.sources) {
+          const item = element("li");
+          const follow = data.dialect === "postgresql" && typeof relation === "string" && relation === mart.source_table
+            ? context.sourceLink(mart.source_id, relation, signal)
+            : "등록된 운영 원본 테이블과 일치하지 않습니다.";
+          if (typeof follow === "function") {
+            const status = element("span");
+            status.setAttribute("role", "status");
+            const control = button(relation, async () => {
+              if (control.disabled || signal.aborted) return;
+              control.disabled = true;
+              status.textContent = " 운영 카탈로그를 확인하는 중입니다.";
+              const reason = await follow();
+              if (signal.aborted) return;
+              control.disabled = false;
+              status.textContent = reason ? ` ${reason}` : "";
+              if (reason && document.activeElement === document.body) control.focus();
+            });
+            item.append(control, status);
+          } else {
+            item.textContent = `${relation} · ${follow}`;
+          }
+          list.append(item);
+        }
+        sources.lastElementChild.replaceChildren(list);
+      }
+      root.append(element("h5", "조인·집계 요약"), sources, fields([
+          ["조인 종류 및 키", overviewList(summary.joins.map((join) => `${join.type} ${join.relation} ON ${join.condition}`))],
+          ["조건", overviewList(summary.conditions.map(expr))],
+          ["GROUP BY", overviewList(summary.group_by.map(expr))],
+          ["계산 값", overviewList(summary.measures.map((measure) => `${measure.name ? `${measure.name} = ` : ""}${expr(measure)}`))],
+        ]), codeBlock(record.sql, true), copy, status, fields([["SHA-256", record.sql_sha256]]));
+    }
   }
 
   function qualityFields(quality) {
@@ -651,7 +915,12 @@
 
     let request;
     let activeId;
-    state.events.addEventListener(changed, render, { signal });
+    let expert = context.expertMode;
+    state.events.addEventListener(changed, () => render(), { signal });
+    state.events.addEventListener(modeChange, (event) => {
+      expert = event.detail;
+      render(true);
+    }, { signal });
     render();
 
     function closeObject() {
@@ -662,30 +931,34 @@
       else heading.focus();
     }
 
-    function render() {
+    function render(force = false) {
       const selected = state.openObjects.get(state.activeObjectId);
       open.replaceChildren();
-      for (const object of state.openObjects.values()) {
-        const control = button(object.name, () => {
-          state.activeObjectId = object.id;
-          state.events.dispatchEvent(new Event(changed));
-          [...open.children].find((node) => node.dataset.objectId === object.id)?.focus();
-        });
-        control.dataset.objectId = object.id;
-        if (object.kind === "batch") control.title = `바인딩 ${object.args.binding_id}`;
-        control.setAttribute("aria-pressed", String(object === selected));
-        open.append(control);
+      open.hidden = !expert;
+      if (expert) {
+        for (const object of state.openObjects.values()) {
+          const control = button(object.name, () => {
+            state.activeObjectId = object.id;
+            state.events.dispatchEvent(new Event(changed));
+            [...open.children].find((node) => node.dataset.objectId === object.id)?.focus();
+          });
+          control.dataset.objectId = object.id;
+          if (object.kind === "batch") control.title = `바인딩 ${object.args.binding_id}`;
+          control.setAttribute("aria-pressed", String(object === selected));
+          open.append(control);
+        }
       }
-      if (activeId === state.activeObjectId) return;
+      if (!force && activeId === state.activeObjectId) return;
       activeId = state.activeObjectId;
       heading.textContent = selected?.name ?? "마트 상세";
       heading.tabIndex = -1;
-      close.hidden = !selected;
-      retry.hidden = !selected;
+      close.hidden = !expert || !selected;
+      retry.hidden = !expert || !selected;
       navigation.replaceChildren();
-      navigation.hidden = selected?.kind !== "batch";
-      if (selected?.kind === "batch") {
-        for (const [view, [label]] of batchViews) {
+      navigation.hidden = !expert || !selected;
+      if (expert && selected) {
+        const views = selected.kind === "batch" ? batchViews : realtimeViews;
+        for (const [view, [label]] of views) {
           const control = button(label, () => {
             if (selected.view === view) return;
             selected.view = view;
@@ -710,25 +983,30 @@
       request?.abort();
       const selected = state.openObjects.get(state.activeObjectId);
       if (!selected) {
-        content.replaceChildren(notice("트리에서 마트를 선택해 주세요."));
+        content.replaceChildren(notice("마트를 선택해 주세요."));
         return;
       }
       request = new AbortController();
       const readSignal = AbortSignal.any([signal, request.signal]);
-      const view = selected.view;
+      const view = expert ? selected.view : "preview";
+      retry.hidden = !expert || view === "preview";
       retry.disabled = true;
       content.replaceChildren(notice("마트 상세를 불러오는 중입니다."));
       try {
-        if (selected.kind === "batch" && view === "preview") {
-          await mountPreview(content, context, selected.args, readSignal);
+        if (view === "preview") {
+          await mountPreview(content, context, selected, expert, readSignal);
           return;
         }
         const data = await read(context, `${selected.kind}.${view}`, selected.args, readSignal);
         if (readSignal.aborted) return;
         content.replaceChildren();
-        if (selected.kind === "rt") showRealtime(content, data);
-        else if (data.status !== "ok") content.append(notice(outcome(data)));
-        else batchViews.get(view)[1](content, data);
+        if (selected.kind === "rt" && view === "latest") showRealtime(content, data);
+        else if (view === "build_sql") showBuildSql(content, data, context, selected.metadata, readSignal);
+        else if (data.status !== "ok" && !(view === "lineage" && data.status === "partial")) {
+          content.append(notice(outcome(data)));
+        } else {
+          (selected.kind === "batch" ? batchViews : realtimeViews).get(view)[1](content, data);
+        }
       } catch (error) {
         if (!readSignal.aborted) showReadError(context, content, error);
       } finally {

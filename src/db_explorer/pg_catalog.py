@@ -19,6 +19,8 @@ from .postgres import PostgresConnectionError, _failure_reason
 
 DEFAULT_ROWS = 20
 MAX_ROWS = 200
+_MAX_SEARCH_LENGTH = 256
+_MAX_OFFSET = 2**63 - 1  # PostgreSQL OFFSET is a signed bigint.
 _GROUPS = {"table": "tables", "view": "views", "function": "functions",
            "procedure": "procedures"}
 _VISIBLE = """
@@ -482,6 +484,32 @@ def preview(
     guaranteed row order. Preview accepts local heap rows (ONLY) and direct stored
     column projections from eligible views.
     """
+    return _preview(connection, object_id, masked_columns=masked_columns, mask_for=mask_for,
+                    limit=limit, sort_by=sort_by, descending=descending, filters=filters)
+
+
+@_stable_errors
+def simple_preview(
+    connection, object_id, *, offset: int, search: str,
+    masked_columns: Sequence[str] | set[str] | frozenset[str],
+    sort_by: str | None = None, descending: bool = False, mask_for=None,
+):
+    """Read one 20-row local heap page with literal, case-insensitive text search.
+
+    The tuple ID orders unsorted rows and breaks sort ties for unchanged data.
+    """
+    if type(offset) is not int or not 0 <= offset <= _MAX_OFFSET:
+        raise CatalogRequestError("invalid_request")
+    if (type(search) is not str or len(search) > _MAX_SEARCH_LENGTH
+            or search and not search.isprintable()):
+        raise CatalogRequestError("invalid_request")
+    return _preview(connection, object_id, masked_columns=masked_columns, mask_for=mask_for,
+                    limit=DEFAULT_ROWS, sort_by=sort_by, descending=descending, filters=None,
+                    offset=offset, search=search)
+
+
+def _preview(connection, object_id, *, masked_columns, mask_for, limit, sort_by, descending,
+             filters, offset=None, search=""):
     if type(limit) is not int or limit < 1:
         raise CatalogRequestError("invalid_limit")
     if not isinstance(masked_columns, (list, tuple, set, frozenset)) or any(
@@ -499,7 +527,8 @@ def preview(
     masked = set(masked_columns)
     with _cursor(connection) as cursor:
         obj = _object(cursor, object_id)
-        if obj.get("catalog_kind") not in ("r", "v"):
+        allowed_kinds = ("r", "v") if offset is None else ("r",)
+        if obj.get("catalog_kind") not in allowed_kinds:
             raise CatalogRequestError("preview_unavailable")
         relation = sql.Identifier(obj["schema"], obj["name"])
         cursor.execute(sql.SQL("LOCK TABLE ONLY {} IN ACCESS SHARE MODE").format(relation))
@@ -538,16 +567,40 @@ def preview(
                               .format(sql.Identifier(name)))
             values.append(value)
 
+        if search:
+            matches = [
+                sql.SQL('pg_catalog.strpos(pg_catalog.lower({}::pg_catalog.text) '
+                        'COLLATE pg_catalog."C", pg_catalog.lower(%s)) > 0')
+                .format(sql.Identifier(name))
+                for name in by_name if name not in masked
+            ]
+            predicates.append(sql.SQL("({})").format(sql.SQL(" OR ").join(matches))
+                              if matches else sql.SQL("FALSE"))
+            values.extend([search] * len(matches))
+
         source = sql.SQL("ONLY {}").format(relation) if obj["kind"] == "table" else relation
         query = sql.SQL("SELECT {} FROM {}").format(sql.SQL(", ").join(projected), source)
         if predicates:
             query += sql.SQL(" WHERE ") + sql.SQL(" AND ").join(predicates)
+        ordering = []
         if sort_by is not None:
             direction = sql.SQL("DESC") if descending else sql.SQL("ASC")
-            query += sql.SQL(" ORDER BY {} {}").format(sql.Identifier(sort_by), direction)
-        rows = cursor.execute(query + sql.SQL(" LIMIT %s"), (*values, cap + 1)).fetchall()
+            ordering.append(sql.SQL("{} {}").format(sql.Identifier(sort_by), direction))
+        if offset is not None:
+            ordering.append(sql.SQL("ctid"))
+        if ordering:
+            query += sql.SQL(" ORDER BY ") + sql.SQL(", ").join(ordering)
+        query += sql.SQL(" LIMIT %s")
+        values.append(cap + 1)
+        if offset is not None:
+            query += sql.SQL(" OFFSET %s")
+            values.append(offset)
+        rows = cursor.execute(query, values).fetchall()
         if _object(cursor, object_id) != obj:
             raise CatalogRequestError("object_changed")
-    return {"columns": list(by_name), "masked_columns": [name for name in by_name if name in masked],
-            "rows": rows[:cap], "limit": cap, "has_more": len(rows) > cap,
-            "limit_reached": limit > cap or len(rows) > cap}
+    result = {"columns": list(by_name), "masked_columns": [name for name in by_name if name in masked],
+              "rows": rows[:cap], "limit": cap, "has_more": len(rows) > cap,
+              "limit_reached": limit > cap or len(rows) > cap}
+    if offset is not None:
+        result["offset"] = offset
+    return result

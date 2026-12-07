@@ -30,7 +30,7 @@ def verify(fixture, cert):
     pin = base64.b64encode(sha256(der).digest()).decode()
     with sync_playwright() as runtime:
         browser = runtime.chromium.launch(args=[f'--ignore-certificate-errors-spki-list={pin}'])
-        context = browser.new_context(viewport={'width': 1360, 'height': 960})
+        context = browser.new_context(viewport={'width': 1360, 'height': 960}, permissions=['clipboard-read', 'clipboard-write'])
         context.add_cookies([{'name': name, 'value': value, 'url': url, 'secure': True,
                               'httpOnly': True, 'sameSite': 'Strict'} for name, value in fixture['cookies'].items()])
         page = context.new_page()
@@ -53,6 +53,36 @@ def verify(fixture, cert):
             return panel
 
         operating = connect('operational', 'source')
+        mode = page.get_by_role('switch', name='전문가 모드')
+        expect(mode).to_have_attribute('aria-checked', 'false')
+        expect(operating.get_by_role('button', name='items_view', exact=True)).to_have_count(0)
+        operating.get_by_label('테이블 찾기').fill('items')
+        operating.get_by_role('button', name='items', exact=True).click()
+        simple = operating.get_by_role('table', name='데이터 미리보기')
+        expect(simple.locator('tbody tr')).to_have_count(20)
+        expect(operating.get_by_role('tab', name='구조')).to_have_count(0)
+        expect(page.get_by_role('region', name='쿼리 창')).to_have_count(0)
+        operating.get_by_role('button', name='다음', exact=True).click()
+        expect(simple.locator('tbody tr').first.get_by_role('cell').first).to_have_text('21')
+        operating.get_by_role('button', name='이전', exact=True).click()
+        expect(simple.locator('tbody tr').first.get_by_role('cell').first).to_have_text('1')
+        sort = simple.get_by_role('button', name='id', exact=True)
+        sort.click()
+        expect(simple.get_by_role('columnheader', name='id')).to_have_attribute('aria-sort', 'ascending')
+        sort.click()
+        expect(simple.locator('tbody tr').first.get_by_role('cell').first).to_have_text('250')
+        operating.get_by_label('데이터 검색').fill('250')
+        operating.get_by_role('button', name='검색', exact=True).click()
+        expect(simple.locator('tbody tr')).to_have_count(1)
+        mode.click()
+        expect(mode).to_have_attribute('aria-checked', 'true')
+        expect(operating.get_by_role('tab', name='public.items', exact=True)).to_have_attribute('aria-selected', 'true')
+        operating.get_by_role('tab', name='구조', exact=True).click()
+        expect(operating.get_by_role('table', name='열 구조')).to_contain_text('private_note')
+        page.reload()
+        expect(mode).to_have_attribute('aria-checked', 'true')
+        operating = connect('operational', 'source')
+        print('PASS Chromium U3: default simple, table-only discovery, server search/sort/paging, selected table retained in expert mode, preference survives reload.', flush=True)
         expect(operating.locator('.operational-tree')).to_contain_text('postgres', timeout=10000)
         operating.get_by_label('개체 이름 검색').fill('items')
         operating.get_by_role('button', name='items', exact=True).click()
@@ -89,6 +119,25 @@ def verify(fixture, cert):
         page.get_by_role('tab', name='데이터 마트 DB', exact=True).click()
         marts = connect('mart', 'batch')
         query = page.get_by_role('region', name='쿼리 창')
+        mode.click()
+        expect(mode).to_have_attribute('aria-checked', 'false')
+        expect(query).to_have_count(0)
+        marts.get_by_label('마트 찾기').fill('daily_event')
+        marts.get_by_role('button', name='daily_event_totals', exact=True).click()
+        simple_mart = marts.get_by_role('region', name='개체 상세')
+        expect(simple_mart).to_contain_text(re.compile(r'마지막 갱신 .*2026-12-02T01:00:00[^)]*\) · 점검 통과'))
+        rows = simple_mart.get_by_role('region', name='마트 데이터 미리보기').locator('tbody tr')
+        expect(rows).to_have_count(2)
+        simple_mart.get_by_label('데이터 검색').fill('42')
+        simple_mart.get_by_role('button', name='검색', exact=True).click()
+        expect(rows).to_have_count(1)
+        expect(rows).to_contain_text('42')
+        expect(rows).not_to_contain_text('1400')
+        expect(simple_mart.get_by_role('button', name='만든 방법', exact=True)).to_have_count(0)
+        marts.get_by_label('마트 찾기').fill('')
+        mode.click()
+        expect(mode).to_have_attribute('aria-checked', 'true')
+        print('PASS F-35 Chromium: simple batch mart displays the tested publication line and masked searchable data.', flush=True)
         if fixture.get('query_enabled'):
             expect(query).to_be_visible()
             statement = 'SELECT * FROM b5_fixture.gold ORDER BY event_day'
@@ -117,26 +166,54 @@ def verify(fixture, cert):
             print('PASS Chromium batch query: allowed rows, masked CSV, write rejection, and browser-only history.', flush=True)
         else:
             expect(query).to_have_count(0)
-        marts.locator('summary').filter(has_text='배치 마트 (2)').click()
-        marts.locator('summary').filter(has_text='fixture-source · 마트 (1)').click()
+        custom_sql = fixture.get('custom_build_sql')
+        marts.locator('summary').filter(has_text=f'배치 마트 ({3 if custom_sql else 2})').click()
+        marts.locator('summary').filter(has_text=f'fixture-source · 마트 ({2 if custom_sql else 1})').click()
         marts.get_by_role('button', name=re.compile(r'^fixture-mart\b')).click()
         marts.get_by_role('button', name='만든 방법', exact=True).click()
         expect(marts).to_contain_text('SELECT count(*) AS items FROM public.items;')
         details = marts.get_by_role('region', name='개체 상세')
+        details.get_by_role('button', name='생성 SQL', exact=True).click()
+        expect(details).to_contain_text('게시된 버전이 없습니다.')
+        expect(details).not_to_contain_text('SELECT count(*) AS items FROM public.items;')
         records = details.locator('.marts-record')
         for tab in ('갱신 기록', '점검 결과'):
             details.get_by_role('button', name=tab, exact=True).click()
             expect(details.get_by_text('표시할 실행 기록이 없습니다.', exact=True)).to_be_visible()
             expect(records).to_have_count(0)
+        if custom_sql:
+            marts.get_by_role('button', name=re.compile(r'^published-custom\b')).click()
+            details.get_by_role('button', name='생성 SQL', exact=True).click()
+            expect(details.get_by_role('heading', name='전체 생성 SQL')).to_be_visible()
+            assert details.locator('pre code').first.text_content() == custom_sql['full']
+            expect(details).to_contain_text(sha256(custom_sql['full'].encode()).hexdigest())
+            expect(details.get_by_role('heading', name='교차 검증 SQL')).to_be_visible()
+            assert details.locator('pre code').nth(1).text_content() == custom_sql['cross']
+            details.get_by_role('button', name='전체 생성 SQL 복사').click()
+            expect(details.get_by_role('status').filter(has_text='복사했습니다.')).to_be_visible()
+            # The clipboard API may normalize CRLF on some platforms; the DOM
+            # remains the authoritative byte comparison for displayed SQL.
+            assert page.evaluate('navigator.clipboard.readText()') == custom_sql['full']
+            print('PASS F-36 Chromium custom: actual synthetic execution evidence, SQL/hash, cross SQL and clipboard.', flush=True)
         marts.locator('summary').filter(has_text='rees46 · 마트 (1)').click()
         marts.get_by_role('region', name='개체 탐색').get_by_role('button', name=re.compile(r'^daily_event_totals\b')).click()
         expect(details).to_contain_text('b2.app_events')
+        details.get_by_role('button', name='생성 SQL', exact=True).click()
+        expect(details.get_by_role('heading', name='증분 생성 SQL')).to_be_visible()
+        expect(details).to_contain_text('기록 없음')
+        expect(details).to_contain_text('silver.events_common')
+        expect(details).to_contain_text('e.run_id = run.run_id')
+        assert details.locator('pre code').first.text_content() == fixture['build_sql']
+        details.get_by_role('button', name='증분 생성 SQL 복사').click()
+        expect(details.get_by_role('status').filter(has_text='복사했습니다.')).to_be_visible()
+        assert page.evaluate('navigator.clipboard.readText()') == fixture['build_sql']
+        print('PASS F-36 Chromium B5 receipt fixture: exact SQL and clipboard bytes, join summary, absent full SQL.', flush=True)
         details.get_by_role('button', name='구조', exact=True).click()
         structure = details.get_by_role('region', name='배치 마트 열 구조').get_by_role('table')
         expect(structure.locator('tbody tr')).to_have_count(3)
         expect(structure.get_by_role('row').filter(has_text='amount_minor_sum')).to_contain_text('가림')
         details.get_by_role('button', name='데이터', exact=True).click()
-        batch_rows = details.get_by_role('region', name='배치 마트 데이터 미리보기').locator('tbody tr')
+        batch_rows = details.get_by_role('region', name='마트 데이터 미리보기', exact=True).locator('tbody tr')
         expect(batch_rows).to_have_count(2)
         expect(batch_rows.filter(has_text='2026-12-01')).to_contain_text('42')
         expect(batch_rows.filter(has_text='2026-12-02')).to_contain_text('56')
@@ -160,7 +237,7 @@ def verify(fixture, cert):
             '데이터 기간': '2026-12-01T00:00:00+00:00 ~ 2026-12-02T00:00:00+00:00',
             '게시 여부': '예',
             '게시 시각': '2026-12-02T01:00:00+00:00',
-            '영향 날짜': '기록 없음',
+            '영향 날짜': '["2026-12-02"]',
             '대기 키': '기록 없음',
             '시작 시각': '기록 없음',
             '종료 시각': '기록 없음',

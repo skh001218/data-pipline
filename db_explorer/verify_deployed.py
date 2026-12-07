@@ -1,6 +1,7 @@
 """Prove the Compose admission path with disposable PostgreSQL and a private TLS SMTP sink."""
 import ast
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from hashlib import sha256
 import http.cookiejar
 import json
@@ -42,20 +43,40 @@ def b5_fixture_rows():
                'start': '2026-12-01T00:00:00+00:00', 'end': '2026-12-02T00:00:00+00:00'}
     canonical = lambda obj: json.dumps(obj, sort_keys=True, separators=(',', ':'))
     generation = sha256(canonical(context).encode()).hexdigest()
+    run = 'fixture_run'
+    # The deployment fixture tests the read boundary, not dbt's write path.
+    # test_b5_build_sql_capture verifies the latter with real dbt invocations.
+    template = (ROOT / 'dbt/b5_data_path/models/daily_event_totals.sql').read_text()
+    _, start, body = template.partition('\nwith run as')
+    statement = (start + body).replace("{{ source('silver', 'b5_data_path_runs') }}", 'silver.b5_data_path_runs').replace(
+        "{{ source('silver', 'events_common') }}", 'silver.events_common').replace('{{ run_id }}', run)
+    digest = sha256(statement.encode()).hexdigest()
+    days = ['2026-12-02']
+    evidence = {'format': 'b5/dbt-build-sql/1', 'sql': statement, 'sql_sha256': digest,
+                'recompiled_sql_sha256': digest, 'dbt_invocation_id': 'fixture-run',
+                'dbt_compile_invocation_id': 'fixture-compile', 'dbt_project_sha256': 'fixture',
+                'dbt_version': 'fixture', 'silver_run': run, 'affected_days': days, 'dbt_days': days}
     silver = canonical({'context': context, 'stage': 'refresh_silver', 'parent': 'bronze',
-                        'payload': {'silver_run': 'silver-run'}})
-    quality = canonical({'context': context, 'stage': 'check_quality', 'parent': 'head',
-                         'payload': {'candidate_ref': 'head', 'passed': True}})
+                        'payload': {'silver_run': run}})
+    gold = canonical({'context': context, 'stage': 'refresh_gold', 'parent': 'impact',
+                      'payload': {'silver_run': run, 'dbt_verified': True, 'build_sql': evidence, 'days': days}})
+    head = sha256(gold.encode()).hexdigest()
+    quality = canonical({'context': context, 'stage': 'check_quality', 'parent': head,
+                         'payload': {'candidate_ref': head, 'passed': True}})
     silver_ref, quality_ref = (sha256(item.encode()).hexdigest() for item in (silver, quality))
+    publish = canonical({'context': context, 'stage': 'publish', 'parent': quality_ref,
+                         'payload': {'version': head, 'build_sql_sha256': sha256(canonical(evidence).encode()).hexdigest()}})
+    publish_ref = sha256(publish.encode()).hexdigest()
     return f"""
        INSERT INTO b5_fixture.refresh_stage (ref,stage,body) VALUES
-         ('bronze',NULL,NULL),('head',NULL,NULL),('publish',NULL,NULL),
+         ('bronze',NULL,NULL),('{head}','refresh_gold',$proof${gold}$proof$),
+         ('{publish_ref}','publish',$proof${publish}$proof$),
          ('{silver_ref}','refresh_silver','{silver}'),('{quality_ref}','check_quality','{quality}');
-       INSERT INTO silver.b5_data_path_runs (run_id) VALUES ('silver-run');
+       INSERT INTO silver.b5_data_path_runs (run_id) VALUES ('{run}');
        CREATE TABLE b5_fixture.gold (event_day date PRIMARY KEY, event_count bigint, amount_minor_sum bigint);
        INSERT INTO b5_fixture.gold VALUES ('2026-12-01',42,1400),('2026-12-02',56,1500);
        CREATE TABLE b5_fixture.refresh_head (singleton integer PRIMARY KEY, version text);
-       INSERT INTO b5_fixture.refresh_head VALUES (1,'head');
+       INSERT INTO b5_fixture.refresh_head VALUES (1,'{head}');
        INSERT INTO ctl.source_registry
        (binding_id, source_id, source_table, system_identifier, source_config_sha256, model_config_sha256, input_version)
        VALUES ('b5-binding','rees46','b2.app_events','fixture','','{sha256(model).hexdigest()}','fixture');
@@ -63,13 +84,14 @@ def b5_fixture_rows():
        (binding_id,generation,bronze_ref,base_head,bronze_head,overlap_seconds,baseline_rows,added_rows)
        VALUES ('b5-binding','{generation}','bronze','{{}}','{{}}',900,0,2);
        INSERT INTO ctl.refresh_run (binding_id,generation,silver_run,silver_ref,candidate_ref,quality_ref,
-                                    quality_passed,publish_ref,published_at)
-       VALUES ('b5-binding','{generation}','silver-run','{silver_ref}','head','{quality_ref}',true,'publish','2026-12-02T01:00:00Z');
+                                    quality_passed,publish_ref,published_at,affected_days)
+       VALUES ('b5-binding','{generation}','{run}','{silver_ref}','{head}','{quality_ref}',true,
+               '{publish_ref}','2026-12-02T01:00:00Z',$days${canonical(days)}$days$);
        INSERT INTO ctl.mart_registry (binding_id,mart_id,operation,adapter_revision,published_generation,published_version)
-       VALUES ('b5-binding','daily_event_totals','aggregate','v21.6/b5-backend-80afe22588e0-runtime-1','{generation}','head');
+       VALUES ('b5-binding','daily_event_totals','aggregate','v21.6/b5-backend-80afe22588e0-runtime-1','{generation}','{head}');
        GRANT USAGE ON SCHEMA b5_fixture TO fixture_reader;
        GRANT SELECT ON ALL TABLES IN SCHEMA b5_fixture TO fixture_reader;
-    """
+    """, head, statement
 
 
 class SMTP(socketserver.StreamRequestHandler):
@@ -121,6 +143,11 @@ def retry(action):
 
 
 def verify(stage, *, realtime):
+    sys.path.insert(0, str(ROOT / 'src'))
+    # Direct-script execution resolves this sibling fixture from sys.path[0].
+    from custom_sql_fixture import APPROVED_SQL as SAMPLE_SQL, CROSS_SQL, build_custom_sql_fixture  # pyright: ignore[reportMissingImports]
+
+    primary = SAMPLE_SQL.replace(b'\r\n', b'\n')
     verify_ddl = os.environ.get('DBX_VERIFY_TABLE_DDL') == '1'
     verify_query = os.environ.get('DBX_VERIFY_BATCH_QUERY') == '1'
     verify_rt_query = realtime and os.environ.get('DBX_VERIFY_REALTIME_QUERY') == '1'
@@ -142,9 +169,18 @@ marts:
     sql_sha256: {sha256(APPROVED_SQL.encode()).hexdigest()}
     approved_by: fixture-reviewer
     approved_at: "2026-12-01T00:00:00Z"
+  - name: published-custom
+    op: custom
+    sql_sha256: {sha256(primary).hexdigest()}
+    approved_by: fixture-reviewer
+    approved_at: "2026-12-01T00:00:00Z"
 '''
     (artifacts / 'source.yaml').write_text(source)
     (artifacts / 'approved.sql').write_text(APPROVED_SQL)
+    (artifacts / 'published-custom.sql').write_bytes(primary)
+    custom = build_custom_sql_fixture(connection_id='batch', binding_id='published-binding', mart_id='published-custom',
+        adapter_revision='verification', context={'run_id': 'synthetic-custom'}, candidate_ref='custom-candidate',
+        source_config=source.encode(), approved_sql=primary, approved_sql_sha256=sha256(primary).hexdigest(), cross_sql=CROSS_SQL)
     ddl_bindings = []
     ddl = stage / 'ddl'
     if verify_ddl:
@@ -184,7 +220,9 @@ marts:
         'table_ddl_history': ddl_bindings,
         'query_connections': (['batch'] if verify_query else []) + (['realtime'] if verify_rt_query else []),
         'mart_artifacts': [{'connection': 'batch', 'binding_id': 'fixture-binding', 'mart_id': 'fixture-mart',
-                            'source_config': 'source.yaml', 'approved_sql': 'approved.sql'}]}))
+                            'source_config': 'source.yaml', 'approved_sql': 'approved.sql'},
+                           {'connection': 'batch', 'binding_id': 'published-binding', 'mart_id': 'published-custom',
+                            'source_config': 'source.yaml', 'approved_sql': 'published-custom.sql'}]}))
     stage.joinpath('pins.json').write_text(json.dumps(pins))
     for filename in ('install.json', 'pins.json', 'cert.pem'):
         stage.joinpath(filename).chmod(0o444)
@@ -227,6 +265,7 @@ marts:
 
     secret = token_hex(24)
     note = token_hex(16)
+    b5_rows, b5_head, b5_statement = b5_fixture_rows()
     try:
         build = compose('up', '-d', '--build', timeout=100, checked=False)
         if build.returncode:
@@ -241,6 +280,8 @@ marts:
             CREATE TABLE public.no_ddl_permission (id integer);
             INSERT INTO public.items (id, private_note) SELECT item, '{note}' FROM generate_series(1, 250) AS item;
             GRANT SELECT ON public.items TO PUBLIC;
+            CREATE VIEW public.items_view AS SELECT id FROM public.items;
+            GRANT SELECT ON public.items_view TO PUBLIC;
             CREATE ROLE fixture_reader LOGIN PASSWORD '{secret}';
             CREATE ROLE fixture_writer LOGIN PASSWORD '{secret}';
             GRANT INSERT ON public.items TO fixture_writer;
@@ -255,9 +296,28 @@ marts:
             VALUES ('fixture-binding','fixture-source','public.items','fixture','{sha256(source.encode()).hexdigest()}', '', 'fixture');
             INSERT INTO ctl.mart_registry (binding_id, mart_id, operation, adapter_revision)
             VALUES ('fixture-binding', 'fixture-mart', 'custom', 'verification');
+            BEGIN;
+            INSERT INTO b5_fixture.refresh_stage (ref, stage, body) VALUES
+                ('custom-bronze', NULL, NULL), ('custom-silver', NULL, NULL), ('custom-candidate', NULL, NULL),
+                ('{custom['quality_ref']}', 'check_quality', $custom${custom['quality_body']}$custom$),
+                ('{custom['publish_ref']}', 'publish', $custom${custom['publish_body']}$custom$);
+            INSERT INTO silver.b5_data_path_runs (run_id) VALUES ('custom-run');
+            INSERT INTO ctl.source_registry
+                (binding_id,source_id,source_table,system_identifier,source_config_sha256,model_config_sha256,input_version)
+                VALUES ('published-binding','fixture-source','public.orders','fixture','{sha256(source.encode()).hexdigest()}','','fixture');
+            INSERT INTO ctl.capture_run
+                (binding_id,generation,bronze_ref,base_head,bronze_head,overlap_seconds,baseline_rows,added_rows)
+                VALUES ('published-binding','{custom['generation']}','custom-bronze','{{}}','{{}}',0,0,1);
+            INSERT INTO ctl.refresh_run
+                (binding_id,generation,silver_run,silver_ref,candidate_ref,quality_ref,quality_passed,publish_ref,published_at)
+                VALUES ('published-binding','{custom['generation']}','custom-run','custom-silver','custom-candidate',
+                        '{custom['quality_ref']}',true,'{custom['publish_ref']}','2026-12-02T01:00:00Z');
+            INSERT INTO ctl.mart_registry (binding_id,mart_id,operation,adapter_revision,published_generation,published_version)
+                VALUES ('published-binding','published-custom','custom','verification','{custom['generation']}','custom-candidate');
+            COMMIT;
             GRANT USAGE ON SCHEMA ctl TO fixture_reader;
             GRANT SELECT ON ALL TABLES IN SCHEMA ctl TO fixture_reader;
-            {b5_fixture_rows()}
+            {b5_rows}
         """)
         def clickhouse(sql):
             return compose('exec', '-T', 'clickhouse-fixture', 'sh', '-ec',
@@ -326,7 +386,7 @@ marts:
         schema = next(item for item in body['data']['schemas'] if item['name'] == 'public')
         table = next(item for item in schema['tables'] if item['name'] == 'items')
         direct = compose('exec', '-T', 'pg', 'psql', '-U', 'postgres', '-At', '-c',
-                         'SELECT count(*) FROM information_schema.tables WHERE table_schema = \'public\';').stdout.strip()
+                         "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE';").stdout.strip()
         assert schema['counts']['tables'] == int(direct)
         status, body = read(reader, r, 'pg.describe', {'object_id': table['id']})
         assert status == 200 and body['data']['columns'][0]['primary_key']
@@ -360,6 +420,28 @@ marts:
         assert [entry['id'] for entry in preview['rows']] == [int(item) for item in expected]
         assert preview['limit_reached'] and preview['masked_columns'] == ['private_note']
         assert all(entry['private_note'] is None for entry in preview['rows'])
+        # F-33: compare the new page and ordering through the deployed HTTPS API.
+        for offset, descending, expected in ((0, False, range(1, 21)), (20, False, range(21, 41)),
+                                              (0, True, range(250, 230, -1))):
+            code, simple = read(reader, r, 'pg.simple_preview', {
+                'object_id': table['id'], 'offset': offset, 'search': '',
+                'sort_by': 'id', 'descending': descending,
+            })
+            assert code == 200 and simple['data']['offset'] == offset
+            assert [entry['id'] for entry in simple['data']['rows']] == list(expected)
+            assert simple['data']['has_more'] and all(entry['private_note'] is None for entry in simple['data']['rows'])
+        code, simple = read(reader, r, 'pg.simple_preview', {
+            'object_id': table['id'], 'offset': 0, 'search': note,
+        })
+        assert code == 200 and simple['data']['rows'] == [], 'masked text must not be searchable'
+        code, simple = read(reader, r, 'pg.simple_preview', {
+            'object_id': table['id'], 'offset': 0, 'search': '250',
+        })
+        assert code == 200 and [entry['id'] for entry in simple['data']['rows']] == [250]
+        view_id = next(item['id'] for item in schema['views'] if item['name'] == 'items_view')
+        rejected, _ = read(reader, r, 'pg.simple_preview', {'object_id': view_id, 'offset': 0, 'search': ''})
+        assert isinstance(rejected, int) and 400 <= rejected < 500
+        print('PASS HTTPS simple preview: bounded sorted pages and masked search exclusion.', flush=True)
         assert read(reader, r, 'pg.exact_count', {'object_id': table['id']}) == (200, {'data': {'row_count': 250}})
         print('PASS HTTPS operating catalog versus direct PostgreSQL: tree count, PK, first 200 IDs, row cap and mask.', flush=True)
         ok, connected = connect(reader, r, 'fixture_reader', 'batch')
@@ -399,10 +481,32 @@ marts:
             assert result_status == 200 and recovered['data']['rows'] == data['rows']
             print('PASS HTTPS batch query: server stopped a blocked statement and the lease recovered.', flush=True)
         status, batch = read(reader, r, 'batch.list', id='batch')
-        assert status == 200 and {row['mart_id'] for row in batch['data']['marts']} == {'fixture-mart', 'daily_event_totals'}
+        assert status == 200 and {row['mart_id'] for row in batch['data']['marts']} == {
+            'fixture-mart', 'published-custom', 'daily_event_totals'}
         status, method = read(reader, r, 'batch.method', {'binding_id': 'fixture-binding', 'mart_id': 'fixture-mart'}, id='batch')
         assert status == 200 and method['data']['status'] == 'ok' and method['data']['sql'] == APPROVED_SQL
         print('PASS batch method: registered YAML digest and exact approved SQL served through read-only mount.', flush=True)
+        args = {'binding_id': 'published-binding', 'mart_id': 'published-custom'}
+        status, published_custom = read(reader, r, 'batch.build_sql', args, id='batch')
+        assert status == 200 and published_custom['data']['status'] == 'ok', published_custom
+        built_custom = published_custom['data']
+        assert built_custom['full']['sql'].encode() == primary
+        assert built_custom['full']['sql_sha256'] == sha256(primary).hexdigest()
+        assert built_custom['cross_validation']['sql'].encode() == CROSS_SQL
+        assert built_custom['full']['summary']['sources'] == ['orders']
+        print('PASS F-36 HTTPS custom: exact approved bytes/hash and cross SQL for a verified disposable publication.', flush=True)
+        publish_ref = custom['publish_ref']
+        def replace_custom_body(body):
+            assert '$custom$' not in body
+            compose('exec', '-T', 'pg', 'psql', '-U', 'postgres', '-v', 'ON_ERROR_STOP=1', '-c',
+                f"UPDATE b5_fixture.refresh_stage SET body = $custom${body}$custom$ WHERE ref = '{publish_ref}'")
+        replace_custom_body('{}')
+        try:
+            status, tampered_custom = read(reader, r, 'batch.build_sql', args, id='batch')
+            assert status == 200 and tampered_custom['data'] == {'status': 'missing', 'reason': 'invalid_execution_evidence'}
+        finally:
+            replace_custom_body(custom['publish_body'])
+        print('PASS F-36 HTTPS custom: approved SQL remains hidden when publication evidence is corrupted.', flush=True)
         published_mart = {'binding_id': 'b5-binding', 'mart_id': 'daily_event_totals'}
         status, shape = read(reader, r, 'batch.structure', published_mart, id='batch')
         assert status == 200 and shape['data']['status'] == 'ok'
@@ -415,9 +519,47 @@ marts:
         assert [row['event_count'] for row in result['data']['rows']] == [int(value) for value in direct_counts]
         assert result['data']['masked_columns'] == ['amount_minor_sum']
         assert all(row['amount_minor_sum'] is None for row in result['data']['rows'])
+        publication_oracle = compose('exec', '-T', 'pg', 'psql', '-U', 'postgres', '-At', '-c',
+            "SELECT published_at::text, quality_passed, quality_ref FROM ctl.refresh_run "
+            f"WHERE binding_id = 'b5-binding' AND candidate_ref = '{b5_head}'").stdout.strip().split('|')
+        status, simple_mart = read(reader, r, 'batch.simple_preview',
+                                   {**published_mart, 'offset': 0, 'search': '42'}, id='batch')
+        assert status == 200 and simple_mart['data']['status'] == 'ok'
+        pub = simple_mart['data']['publication']
+        assert datetime.fromisoformat(pub['published_at']) == datetime.fromisoformat(publication_oracle[0])
+        assert pub['quality_passed'] is (publication_oracle[1] == 't')
+        assert pub['quality_ref'] == publication_oracle[2]
+        assert [row['event_count'] for row in simple_mart['data']['rows']] == [42]
+        print('PASS F-35 API: simple mart publication timestamp and quality match ctl directly.', flush=True)
         status, overview = read(reader, r, 'batch.overview', published_mart, id='batch')
         assert status == 200 and overview['data']['row_count'] == {'status': 'ok', 'value': len(direct_counts)}
-        assert overview['data']['mart']['published_version'] == 'head' and overview['data']['grain'] == 'day'
+        assert overview['data']['mart']['published_version'] == b5_head and overview['data']['grain'] == 'day'
+        status, build_sql = read(reader, r, 'batch.build_sql', published_mart, id='batch')
+        assert status == 200 and build_sql['data']['published_version'] == b5_head, build_sql
+        assert build_sql['data']['full']['reason'] == 'full_sql_not_recorded'
+        built = build_sql['data']['incremental']
+        assert built['sql'] == b5_statement and built['sql_sha256'] == sha256(b5_statement.encode()).hexdigest()
+        assert built['summary']['sources'] == ['silver.b5_data_path_runs', 'silver.events_common']
+        assert [j['condition'] for j in built['summary']['joins']] == [
+            'current.run_id = run.run_id', 'e.run_id = run.run_id', 'a.event_day = e.event_day']
+        print('PASS F-36 HTTPS B5 receipt fixture: publication, exact SQL/hash, source relations, join keys and missing full SQL.', flush=True)
+        # Change only the disposable receipt after the positive control, then
+        # restore its exact body for the independent Chromium probe below.
+        original_body = compose('exec', '-T', 'pg', 'psql', '-U', 'postgres', '-At', '-c',
+            f"SELECT body FROM b5_fixture.refresh_stage WHERE ref = '{b5_head}'").stdout.removesuffix('\n')
+        assert '$receipt$' not in original_body
+        def replace_candidate(body):
+            compose('exec', '-T', 'pg', 'psql', '-U', 'postgres', '-v', 'ON_ERROR_STOP=1', '-c',
+                f"UPDATE b5_fixture.refresh_stage SET body = $receipt${body}$receipt$ WHERE ref = '{b5_head}'")
+        damaged = json.loads(original_body)
+        damaged['payload']['build_sql']['sql'] += '\n'
+        replace_candidate(json.dumps(damaged))
+        try:
+            status, corrupt = read(reader, r, 'batch.build_sql', published_mart, id='batch')
+            assert status == 200 and corrupt['data'] == {'status': 'missing', 'reason': 'invalid_execution_evidence'}
+        finally:
+            replace_candidate(original_body)
+        print('PASS F-36 HTTPS B5 receipt fixture: query text withheld after candidate tampering.', flush=True)
         status, history = read(reader, r, 'batch.history', published_mart, id='batch')
         assert status == 200 and history['data']['runs'][0]['data_interval'] == {
             'status': 'ok', 'start': '2026-12-01T00:00:00+00:00', 'end': '2026-12-02T00:00:00+00:00'}
@@ -465,6 +607,8 @@ marts:
                                              'query_enabled': verify_query,
                                              'rt_query_enabled': verify_rt_query,
                                              'expected_ddl': ddl_body['data'],
+                                             'build_sql': b5_statement,
+                                             'custom_build_sql': {'full': primary.decode(), 'cross': CROSS_SQL.decode()},
                                              'cookies': {cookie.name: cookie.value for cookie in reader_cookies}}),
                            text=True, check=True, timeout=45)
         for target, port in ((pins['db-source'], '5432'), (pins['mail'], '4465')):

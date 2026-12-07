@@ -117,7 +117,7 @@ def _query_options(registry, configured, configured_masks):
 
 @contextmanager
 def configured_auth(config_path, state_path, *, connector=None, mail_relay=None, require_mail_relay=False,
-                    artifact_root=None, ddl_root=None):
+                    artifact_root=None, ddl_root=None, slack_directory=None):
     if config_path is None:
         yield AuthAPI()
         return
@@ -152,10 +152,17 @@ def configured_auth(config_path, state_path, *, connector=None, mail_relay=None,
     if not state.is_dir() or state.stat().st_uid != os.geteuid() or state.stat().st_mode & 0o077:
         raise ValueError('authentication must use a private installation state directory')
     store = AuthStore(state / 'auth.sqlite3', admin_email=config['admin_email'], secret=_secret(state))
+    slack_users = None
+    if 'slack_workspace_id' in config:
+        from db_explorer.slack_registry import SlackRegistry
+        from db_explorer.slack_users_api import SlackUsersAPI
+
+        slack_users = SlackUsersAPI(SlackRegistry(state / 'slack-users.sqlite3',
+            workspace_id=config['slack_workspace_id'], directory=slack_directory))
     mailer = build_mailer(mail, relay_socket=mail_relay, require_relay=require_mail_relay)
     with mail_queue(store, mailer) as enqueue:
         admission = Admission(store, registry, connector, reader, **query_options) if connector is not None else None
-        api = AuthAPI(store, enqueue, registry.admin_connections(), admission)
+        api = AuthAPI(store, enqueue, registry.admin_connections(), admission, slack_users=slack_users)
         if admission is None:
             # Until deployment provides a verified egress transport, do not dial databases.
             yield api

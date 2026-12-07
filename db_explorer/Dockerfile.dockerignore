@@ -7,3 +7,6 @@
 !src/db_explorer/**/*.py
 !src/read_sql_tokens.py
 !src/generalization/cli.py
+!src/generalization/b5_build_sql_evidence.py
+!src/generalization/b5_batch_runtime_config.json
+!src/nl_mart/sql_allowlist.py
