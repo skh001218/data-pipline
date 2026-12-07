@@ -48,6 +48,7 @@
 | B0~B5 | 배치 경로 단계 | `batch-pipeline.md` §13 |
 | L1~L6 | 자연어 마트 설계 단계 | `nl-mart.md` §11 |
 | R0~R6 | 실시간 경로 단계 | `realtime-pipeline.md` §14 |
+| I1~I3 | 통합 설치 단계 | `integration.md` §4 |
 | C1~C3 | 클라우드 단계 | `cloud.md` §5 |
 | AC-B·AC-L·AC-R | 수용 조건 | 각 문서 |
 | H-01~ | 가짜 LLM 하네스 사례 | `nl-mart.md` §12 |
