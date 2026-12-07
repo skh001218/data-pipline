@@ -1,7 +1,8 @@
-# 기획서 v21.12 — 이커머스 로그 데이터 플랫폼: 배치·실시간 수집, Slack 자연어 마트와 대시보드
+# 기획서 v21.13 — 이커머스 로그 데이터 플랫폼: 배치·실시간 수집, Slack 자연어 마트와 대시보드
 
 > 학습·포트폴리오 프로젝트. 이 문서는 **지금 진행 중이고 실제로 쓰는 기획만** 담은 정본 요약이다. 세부는 `docs/plan-detail/`의 현재 문서 8개에 있다(§10).
-> 기준일 2026-12-08. **v21.12: bronze(Iceberg)는 배치와 실시간을 따로 저장한다(D-35). 테이블마다 쓰는 카탈로그는 하나이고, 다른 쪽은 읽기만 한다. 공용 카탈로그 통일은 C1(관리형 Lakehouse 카탈로그)로 미룬다.** 직전 판: `docs/history/plan-v21.11.md`.
+> 기준일 2026-12-08. **v21.13: 진행 현황(§4)을 데브·개발봇 기록과 main(#401·#409, 열린 #410)으로 갱신했다. I1이 게임 합성 데모로 격리 기동했고(운영·마트 DB, 배치 bronze→gold, 실시간 묶음), Data-Pipline Slack 연결까지 됐다. L5 실제 30건 실행 결과를 적었다.** 직전 판: `docs/history/plan-v21.12.md`.
+> v21.12: bronze(Iceberg)는 배치와 실시간을 따로 저장한다(D-35). 테이블마다 쓰는 카탈로그는 하나이고, 다른 쪽은 읽기만 한다. 공용 카탈로그 통일은 C1(관리형 Lakehouse 카탈로그)로 미룬다.** 직전 판: `docs/history/plan-v21.11.md`.
 > v21.11: C1 전에 통합 설치 단계 I1~I3을 추가했다(D-34). 상시 저장소를 새 운영 DB(PostgreSQL)·bronze(Iceberg, 공용 카탈로그)·마트 DB(PostgreSQL)·실시간 마트(ClickHouse)로 정했다(D-33). 세부는 `integration.md`.** 직전 판: `docs/history/plan-v21.10.md`.
 > v21.10: 개발봇 결과로 실시간 상태를 갱신했다. R3(AC-R04·05, D-29·D-30 기준)·R4(AC-R06)·R5(AC-R07·08) 격리 시험 통과, R6 개발 중.** 직전 판: `docs/history/plan-v21.9.md`.
 > v21.9: Hermes 봇 LLM을 정했다(D-32: `openai-codex`, 본인 계정, `gpt-6.2-sol` medium, 본인만 사용, 고정 요청 반복 허용). U-05 해결. L5 실제 평가의 남은 조건은 약관 확인과 전용 프로필 로그인뿐이다.** 직전 판: `docs/history/plan-v21.8.md`.
@@ -87,7 +88,7 @@ Slack 요청 → Hermes 봇(LLM) 초안 → 재질문 → elp 도구 자동 검�
 - 한 상점의 관찰 데이터라 일반화나 인과 주장은 하지 않는다. 비즈니스 결론에는 합성 변경을 쓰지 않는다.
 - 장비 크기는 설계 범위를 줄이는 이유로 쓰지 않는다(D-17). 실행할 때 자원 안전 규칙(§9)은 지킨다.
 
-## 4. 현재 상태 (2026-12-01 21시 기준, 사실 기록)
+## 4. 현재 상태 (2026-12-07 14시 기준, 사실 기록)
 
 처음부터 만드는 것이 아니다. 각 단계는 **이미 있는 코드·결과(출발점)** 위에서 시작한다. 세부는 `batch-pipeline.md` §13.1, `realtime-pipeline.md` §14.1, `nl-mart.md` §11.1.
 
@@ -109,17 +110,20 @@ Slack 요청 → Hermes 봇(LLM) 초안 → 재질문 → elp 도구 자동 검�
 | R0~R2 실시간 수집·형식 | ✅ #396 | ✅ R1·R2 통과(개발봇 재시험 포함). R0의 Flink→Iceberg는 R5 후보에서 실행됨 | ⬜ | 데모 규모 실행 |
 | R3 스트림 처리 | ✅ #396 (D-29·D-30 반영 후보는 개발봇 작업 공간) | ✅ **AC-R04·05 통과(D-29·D-30 기준)**: 1분 late·5분 accepted 혼합 사례, 구매 건수 순위·동점 순서를 Flink 실행으로 오라클과 대조 | ⬜ | 후보 main 반영, 데모 규모 실행 |
 | R4 저장·장애 복구 | ✅ #396 | ✅ **AC-R06 통과**: 장애 지점 ①②③ 세 곳 모두 Flink 재시작 결과 = 장애 없는 결과(REES46 32행 + 통제된 결함 사례). 🔶 AC-R09 지연 기록은 남음 | ⬜ | AC-R09, 후보 main 반영 |
-| R5 bronze 합류·배치 확정 | 🔶 후보(개발봇 작업 공간, main 미반영) | ✅ **AC-R07·08 통과**: Iceberg bronze 53개 ID와 원문 바이트 일치, DLQ 4건, 재실행 시 행 불변. 확정값·late 차이 보고 = 독립 오라클 | ⬜ | main 반영 |
-| R6 Slack 조회 | 🔶 개발 중(개발봇) | ⬜ AC-R10 남음 | ⬜ | 조회 경로가 D-25(메뉴 없음)를 따르는지 확인, AC-R10 |
+| R5 bronze 합류·배치 확정 | 🔶 일부 main(#401: 창별 지연 판정·일일 확정 `realtime_batch_daily_close`, `verify_r5`). bronze 스냅샷 읽기(`realtime_bronze_snapshot`)는 미반영 | ✅ **AC-R07·08 통과**: Iceberg bronze 53개 ID와 원문 바이트 일치, DLQ 4건, 재실행 시 행 불변. 확정값·late 차이 보고 = 독립 오라클 | ⬜ | main 반영 |
+| R6 Slack 조회 | 🔶 후보(작업 트리, `src/serving/realtime_slack.py`·`realtime_query.py` main 미반영). 메뉴 제거 완료(D-25) | 🔶 ClickHouse 실시간 마트 4개 조회·잠정/확정 표시 로컬 통과. AC-R10 남음 | ⬜ | main 반영, AC-R10, I2 |
 | L1~L4 자연어 설계 | ✅ #395(초안·재질문·승인·SQL 검사). Hermes 연결부는 데브 후보 | ✅ 가짜 LLM 하네스, Hermes 구조 전환 | ⬜ | L5 |
-| L5 실제 LLM 평가 | ✅ 실행 진입점(승인 없으면 차단) | — | ⏸ | 모델 결정 완료(D-32). 전용 Hermes 프로필에 본인 계정 로그인, 약관 확인 후 고정 30건 실행 |
-| L6 Slack 종단 | ✅ 후보 | ✅ 가짜 Slack | ⏸ | L5 뒤, 시험 채널·사용자 확인, 게시 승인 |
-| I1~I3 통합 설치 | ⬜ | ⬜ | ⬜ | 통합 묶음 구성(D-33). 각 단계의 ③은 I2·I3에서 확인 |
+| L5 실제 LLM 평가 | ✅ 실행 진입점(승인 없으면 차단) | — | 🔶 실제 Hermes(D-32 모델)로 고정 30건 실행 완료, 정답 12/30(데브 기록 `L5-full-rerun/`) | 통과 기준 확정(보류 목록 6: 안전·품질·시간 3층), 실패 원인 분류 후 재평가 |
+| L6 Slack 종단 | ✅ 후보 | ✅ 가짜 Slack | 🔶 Data-Pipline 전용 런타임이 실제 Slack에 연결됨(2026-12-07 13:17, Socket Mode, 승인 채널). I1 마트 DB의 게임 gold를 읽기 전용으로 조회 확인. 사용자의 실제 질의·초안 확인은 남음 | 사용자가 Slack에서 조회·초안 확인, 승인 → 게시 → 조회 종단(I2) |
+| I1 묶음 기동 | 🔶 데브 작업 공간 후보, PR #410 열림(합성 게임 데모·Slack 응답 예시) | 🔶 Compose `elp-i1-game-demo` 기동: 운영 DB(`elp-ops-db`, `wal_level=logical`)·마트 DB(`elp-mart-db`)·Kafka·Registry·Flink·ClickHouse·Redis·Fluent Bit. 게임 합성 원천(선수 12, 경기 72) 적재·대조 → 배치 Iceberg(`lake/batch`, SqlCatalog) bronze → silver → gold 3행 게시 = 독립 집계. 실시간은 HadoopCatalog(`lake/realtime`) 준비, 실행 중 Flink 잡 0. **Airflow·DB 탐색 화면·elp 소스 연결 경로·Online Retail II 원천은 아직 묶음에 없음** | — | 남은 서비스 결합, 실시간 잡 실행과 배치 읽기 전용 대조(D-35), 빈 환경 한 번 기동 |
+| I2·I3 | ⬜ | ⬜ | ⬜ | I1 통과 |
+| (부가) DB 탐색 화면 | ✅ #404(읽기 전용 탐색), #409(간단·전문가 모드, 생성 SQL, Slack 사용자 권한) | ✅ U3·U4·U4b 격리 통과(가짜 Slack). U4c(v3.5 소스 연결) 미착수 | ⬜ | U4c 승인, I1 묶음에 결합, 실제 마트 연결 |
 | C1~C3 | ⬜ | ⬜ | ⬜ | I3 통과, U-04 비용 결정 |
 
 - 실시간 R0~R6의 최신 결과는 **개발봇(`dev-runner`)** 기록이다(`~/.hermes/profiles/dev-runner/workspace/outputs/v217-AC-R0*.json`, `v219-AC-R07·08.json`, 2026-12-02 10시). 각 판정 파일에 기획 digest, 후보 파일 해시, 실행 명령, 종료 코드 0, 관측값이 남아 있다. 표본은 REES46 32행 + 통제된 결함 사례다.
 - 그 밖의 판정은 데브 인계·영수증·PR 본문의 기록이며 알프가 다시 실행하지 않았다. 실행 증거는 데브 작업 공간(`~/.hermes/profiles/ub370-ube0c/outputs/elp-dev-operations/controller-v2/v21/`)에 있다.
-- main 반영: #395 `35c14da`(배치·자연어), #396 `c4a9a41`(실시간 R0~R4).
+- main 반영: #395 `35c14da`(배치·자연어), #396 `c4a9a41`(실시간 R0~R4), #401 `e2d5848`(창별 지연·일일 확정), #404 `97e5de3`·#409 `4a09f12`(DB 탐색 화면). 열린 PR #410(I1 합성 게임 데모).
+- I1·L6 기록: 데브 `~/.hermes/profiles/ub370-ube0c/outputs/elp-dev-operations/I1-game-demo/`(storage, game-source, game-batch-gold, realtime, dedicated-runtime-live 인계). I1은 v21.12 기준(`2140388`)으로 만들어졌다.
 
 ## 5. 단계와 통과 조건 요약
 
@@ -281,6 +285,7 @@ R0 → R1 → R2 → R3 → R4 ───────┴─▶ R5 → R6 ──�
 | 클라우드를 GCP 관리형 대응표로 다시 씀(C1~C3, Terraform 포함) | 사용자 결정 D-18, Terraform 누락 보완 |
 | LLM: 클라우드에서만 API 과금 허용(AC-L03, L1 수정) | 사용자 결정 D-06 |
 | 제외 범위에서 "초 단위 스트리밍"을 뺌. 장비 한계를 설계 제약에서 뺌 | D-15, D-17 |
+| (v21.13) 진행 현황 갱신: I1 게임 데모 격리 기동, L6 실제 Slack 연결, L5 실제 30건, DB 탐색 #409 | 데브·개발봇 기록과 main 확인 |
 | (v21.12) bronze 배치·실시간 따로 저장(D-35), I1 조건 수정 | 공용 카탈로그 통일이 가장 큰 위험(데브·개발봇 공통 의견). 두 원본은 다른 테이블이고 격리 시험(R5-B5 같은 예약 실행)을 통과한 구조 |
 | (v21.11) 통합 설치 단계 I1~I3 추가(D-34), 상시 저장소 결정(D-33), `integration.md` 신설 | 사용자 결정: 서비스가 처음부터 끝까지 도는지 C1 전에 확인 |
 | (v21.10) §4 실시간 R0~R6 상태, realtime §14.1 | 사용자 지적: 개발봇이 R3·R4 격리 시험 완료라고 함 |
