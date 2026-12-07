@@ -1,0 +1,2 @@
+# Unified diffs encode blank context lines with one leading space.
+slack-readable-template.patch whitespace=-blank-at-eol

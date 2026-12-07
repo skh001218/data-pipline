@@ -1,0 +1,59 @@
+name: elp-i1-game-demo
+
+x-postgres: &postgres
+  image: postgres:18.7
+  restart: "no"
+  ports:
+    - "127.0.0.1::5432"
+  healthcheck:
+    test: [CMD-SHELL, 'PGPASSWORD="$$(cat "$$POSTGRES_PASSWORD_FILE")" psql -XAtq -w -h 127.0.0.1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" -c "SELECT 1"']
+    interval: 2s
+    timeout: 3s
+    retries: 20
+
+services:
+  elp-ops-db:
+    <<: *postgres
+    depends_on:
+      lake-realtime-init: {condition: service_completed_successfully}
+    command: [postgres, -c, wal_level=logical]
+    environment:
+      POSTGRES_DB: elp_ops
+      POSTGRES_USER: elp_ops
+      POSTGRES_PASSWORD_FILE: /run/secrets/ops-password
+    secrets: [ops-password]
+    volumes:
+      - ops-db:/var/lib/postgresql
+
+  elp-mart-db:
+    <<: *postgres
+    environment:
+      POSTGRES_DB: elp_mart
+      POSTGRES_USER: elp_mart
+      POSTGRES_PASSWORD_FILE: /run/secrets/mart-password
+    secrets: [mart-password]
+    volumes:
+      - mart-db:/var/lib/postgresql
+      - ./mart-init.sql:/docker-entrypoint-initdb.d/10-mart.sql:ro
+
+  lake-realtime-init:
+    image: postgres:18.7
+    entrypoint: [chown, "9999:9999", /warehouse]
+    volumes:
+      - lake-realtime:/warehouse
+
+secrets:
+  ops-password:
+    file: ./.secrets/ops-password
+  mart-password:
+    file: ./.secrets/mart-password
+
+volumes:
+  ops-db:
+  mart-db:
+  lake-realtime:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${PWD}/lake/realtime

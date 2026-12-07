@@ -1,0 +1,13 @@
+.secrets/
+.venv/
+.tmp/
+.fixture.*/
+__pycache__/
+/storage/storage-contract.json
+/realtime/baseline/
+**/lake/
+**/runtime/
+*.log
+*.sqlite*
+*.pgpass
+*.dsn

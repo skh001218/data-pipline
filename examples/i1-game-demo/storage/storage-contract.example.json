@@ -1,0 +1,74 @@
+{
+  "version": 1,
+  "project": "elp-i1-game-demo",
+  "compose_file": "compose.yaml",
+  "database_access": {
+    "host": "127.0.0.1",
+    "internal_port": 5432,
+    "secrets": {
+      "directory": ".secrets",
+      "format": "one password per file",
+      "host_pgpass": ".secrets/pgpass"
+    },
+    "operational": {
+      "service": "elp-ops-db",
+      "database": "elp_ops",
+      "user": "elp_ops",
+      "host_port": 33006,
+      "password_file": ".secrets/ops-password",
+      "wal_level": "logical"
+    },
+    "mart": {
+      "service": "elp-mart-db",
+      "database": "elp_mart",
+      "user": "elp_mart",
+      "host_port": 33005,
+      "password_file": ".secrets/mart-password"
+    },
+    "game_reader": {
+      "service": "elp-ops-db",
+      "database": "elp_ops",
+      "user": "elp_i1_game_read",
+      "schema": "game_synthetic",
+      "secret_ref": "ELP_I1_GAME_SOURCE_RO_DSN",
+      "password_file": ".secrets/game-reader-password",
+      "host_dsn_file": ".secrets/game-reader.dsn",
+      "host_pgpass": ".secrets/game-reader.pgpass",
+      "host_port": 33006
+    }
+  },
+  "iceberg": {
+    "batch": {
+      "catalog_type": "SqlCatalog",
+      "catalog_name": "elp_i1_batch",
+      "relative_path": "lake/batch",
+      "catalog_file": "lake/batch/catalog.sqlite"
+    },
+    "realtime": {
+      "catalog_type": "HadoopCatalog",
+      "relative_path": "lake/realtime",
+      "volume": "elp-i1-game-demo_lake-realtime",
+      "compose_volume_key": "lake-realtime",
+      "mount_target": "/opt/flink/rt-state/warehouse",
+      "warehouse_uri": "file:///opt/flink/rt-state/warehouse",
+      "writer_uid_gid": "9999:9999",
+      "writer_services": [
+        "jobmanager",
+        "taskmanager"
+      ],
+      "batch_reader": {
+        "mount_mode": "ro",
+        "entrypoint": "elp.realtime.BronzeArchive",
+        "service": "bronze-reader"
+      }
+    }
+  },
+  "baseline": {
+    "commit": "21403885b3344aed1645021637d61226652e1d39",
+    "plan": "v21.12",
+    "path": "docs/plan-detail/integration.md"
+  },
+  "game_seed": {
+    "sha256": "f6e01efd98280154d7ba9e4e8afd33c57006802e302ff799a5e2addb9fc9c932"
+  }
+}

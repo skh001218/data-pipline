@@ -1,0 +1,128 @@
+# Merge after storage/compose.yaml and baseline/compose.yaml.
+name: elp-i1-game-demo
+
+x-flink-image: &flink-image "${I1_RT_FLINK_IMAGE:-elp-realtime-flink:1.20.1-iceberg1.9.2}"
+x-warehouse: &warehouse
+  type: volume
+  source: lake-realtime
+  target: /opt/flink/rt-state/warehouse
+  volume:
+    nocopy: true
+x-job-jar: &job-jar
+  type: bind
+  source: ${I1_RT_ASSETS:?set I1_RT_ASSETS to the absolute baseline directory}/jvm/target/realtime-0.1.0.jar
+  target: /jobs/realtime-0.1.0.jar
+  read_only: true
+  bind:
+    create_host_path: false
+
+services:
+  kafka:
+    ports: !reset []
+    environment:
+      KAFKA_LISTENERS: INTERNAL://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
+  collector-ack:
+    build:
+      context: ${I1_RT_ASSETS:?set I1_RT_ASSETS to the absolute baseline directory}
+  fluent-bit:
+    volumes: !override
+      - type: bind
+        source: ${I1_RT_ASSETS:?set I1_RT_ASSETS to the absolute baseline directory}/fluent-bit.conf
+        target: /fluent-bit/etc/elp.conf
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${RT_LOG_DIR:?set RT_LOG_DIR to a dedicated app log directory}
+        target: /input
+        read_only: true
+        bind:
+          create_host_path: false
+      - collector:/state
+  registry:
+    ports: !reset []
+    healthcheck:
+      test: [CMD, curl, -fsS, http://127.0.0.1:8081/subjects]
+      interval: 3s
+      timeout: 3s
+      retries: 25
+  clickhouse:
+    ports: !reset []
+    volumes: !override
+      - clickhouse:/var/lib/clickhouse
+      - type: bind
+        source: ${I1_RT_ASSETS:?set I1_RT_ASSETS to the absolute baseline directory}/clickhouse.sql
+        target: /docker-entrypoint-initdb.d/rt.sql
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          clickhouse-client --host 127.0.0.1 --user rt_local --query
+          "SELECT throwIf(count() != 5) FROM system.tables WHERE database = 'rt'
+          AND name IN ('window_revisions', 'events_1m', 'revenue_1m', 'active_users_5m', 'top_products_5m')"
+      interval: 3s
+      timeout: 4s
+      retries: 20
+  redis:
+    ports: !reset []
+    tmpfs: [/data]
+    healthcheck:
+      test: [CMD-SHELL, 'test "$$(redis-cli ping)" = PONG']
+      interval: 3s
+      timeout: 3s
+      retries: 15
+  jobmanager:
+    image: *flink-image
+    user: "9999:9999"
+    build:
+      context: ${I1_RT_ASSETS:?set I1_RT_ASSETS to the absolute baseline directory}
+    ports: !reset []
+    depends_on:
+      lake-realtime-init: {condition: service_completed_successfully}
+    volumes: !override
+      - flink-state:/opt/flink/rt-state
+      - *warehouse
+      - *job-jar
+      - type: bind
+        source: ${I1_RT_ASSETS:?set I1_RT_ASSETS to the absolute baseline directory}/events.avsc
+        target: /jobs-config/events.avsc
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: [CMD, curl, -fsS, http://127.0.0.1:8081/overview]
+      interval: 3s
+      timeout: 3s
+      retries: 25
+  taskmanager:
+    image: *flink-image
+    user: "9999:9999"
+    depends_on:
+      lake-realtime-init: {condition: service_completed_successfully}
+      jobmanager: {condition: service_healthy}
+    volumes:
+      - *warehouse
+  bronze-reader:
+    profiles: [realtime-read]
+    image: *flink-image
+    user: "9999:9999"
+    network_mode: none
+    hostname: bronze-reader
+    extra_hosts: [bronze-reader=127.0.0.1]
+    mem_limit: 384m
+    entrypoint:
+      - java
+      - -Xmx128m
+      - -cp
+      - /jobs/realtime-0.1.0.jar:/opt/flink/lib/*
+      - elp.realtime.BronzeArchive
+      - file:///opt/flink/rt-state/warehouse
+    volumes:
+      - <<: *warehouse
+        read_only: true
+      - *job-jar

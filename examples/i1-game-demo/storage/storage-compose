@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
+
+files=(-f compose.yaml)
+if [[ ${1:-} == --with-realtime ]]; then
+  shift
+  export I1_RT_ASSETS="$PWD/../realtime/baseline"
+  export RT_LOG_DIR="$PWD/runtime/realtime-input"
+  files+=(-f "$I1_RT_ASSETS/compose.yaml" -f ../realtime/compose.realtime.override.yaml)
+fi
+exec docker compose --env-file /dev/null --project-name elp-i1-game-demo "${files[@]}" "$@"

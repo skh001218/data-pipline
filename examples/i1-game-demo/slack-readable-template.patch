@@ -1,0 +1,220 @@
+--- a/slack_publisher.py
++++ b/slack_publisher.py
+@@ -29,10 +29,9 @@
+     "delivery_unknown": "스레드에서 기존 게시 여부를 확인한 뒤 다시 시도할 수 있습니다.",
+ }
+ APPROVAL_FIELDS = {
+-    "interpretation": "해석", "route": "경로", "mart_json": "마트 설계",
+-    "definitions": "업무 정의", "profile_answers": "데이터 특성", "joins": "조인",
+-    "examples": "예시", "preview": "표본 결과", "validation": "검증",
+-    "approval_digest": "승인본 해시",
++    "interpretation": "요청 이해", "definitions": "정한 규칙",
++    "profile_answers": "데이터 특성", "joins": "가져오는 표와 연결",
++    "examples": "예시", "validation": "자동 점검",
+ }
+ 
+ 
+@@ -94,32 +93,71 @@
+ 
+ 
+ def render(kind, payload):
++    # Render private tool results without changing authorization or action binding.
+     if kind == "query_result":
+         title = payload["summary"]
+-        return title, [plain(title), plain(payload["definition"])]
++        blocks = [plain(f"📊 {title}")]
++        detail = payload["definition"]
++        if payload.get("data_as_of"):
++            detail += f"\n데이터 기준 시각 {payload['data_as_of']}"
++        if payload.get("synthetic") is True:
++            detail += "\n출처: 합성 데이터 포함"
++        blocks.append(plain(detail))
++        if payload.get("preview_table"):
++            blocks.append(plain(payload["preview_table"]))
++        return title, blocks
+     if kind == "failure":
+-        title = "elp 요청 실패"
+-        return title, [plain(payload["message"]), plain(payload.get("retry_at") or payload["retry_condition"])]
++        title = "⚠️ 요청을 완료하지 못했어요"
++        retry = payload.get("retry_at") or payload["retry_condition"]
++        return title, [plain(title), plain(f"원인\n{payload['message']}"), plain(f"다시 하려면\n{retry}")]
+     if kind == "mart_completion":
+-        title = "마트 처리 · " + payload["status"]
+-        return title, [plain(title)]
++        # Unknown publication is not a failure or a signal to submit again.
++        status = payload["status"]
++        title, next_step = {
++            "published": ("✅ 마트를 게시했어요", None),
++            "published_with_warning": ("⚠️ 마트를 게시했지만 확인이 필요한 항목이 있어요", "마트 상태를 확인해 주세요."),
++            "publication_unknown": ("⚠️ 게시 여부를 확인하지 못했어요", "중복 요청하지 말고 게시 상태를 먼저 확인해 주세요."),
++            "failed": ("⚠️ 마트 만들기를 완료하지 못했어요", "실패 원인은 마트 상태에서 확인해 주세요."),
++            "cancelled": ("마트 만들기를 취소했어요", None),
++        }.get(status, ("마트 처리 상태 · " + status, None))
++        return title, [plain(title)] + ([plain(next_step)] if next_step else [])
+     if kind in ("query_confirmation", "realtime_query_confirmation"):
+         title = "조회 조건을 확인해 주세요."
+         return title, [plain(title), plain(json.dumps(payload["query"], ensure_ascii=False))]
+     if kind == "approval_card":
+-        title = "마트 초안 승인"
++        title = "📋 마트 초안"
+         if not matches(r"[0-9a-f]{64}", payload.get("approval_digest")):
+             raise PublishError("invalid_output")
+         if not isinstance(payload.get("interpretation"), str) or not payload["interpretation"].strip():
+             raise PublishError("invalid_output")
+         if payload.get("route") not in ("operator", "sql"):
+             raise PublishError("invalid_output")
+-        blocks = [plain(title)]
++        blocks = [plain(title), plain(f"요청 이해\n{payload['interpretation']}")]
++        definition = obj(json.loads(payload.get("mart_json", "{}")))
++        dimensions = definition.get("grains")
++        measures = definition.get("measures")
++        if dimensions:
++            blocks.append(plain("한 줄의 기준\n" + " × ".join(dimensions)))
++        if measures:
++            blocks.append(plain("계산하는 값\n" + ", ".join(measures)))
++        method = "정해진 계산 틀 사용" if payload["route"] == "operator" else "SQL 초안 사용 · 검토 전"
++        blocks.append(plain(f"만드는 방식\n{method}"))
+         for key, label in APPROVAL_FIELDS.items():
++            if key == "interpretation":
++                continue
+             value = payload.get(key)
+-            if value is not None:
+-                content = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+-                blocks.append(plain(f"{label}\n{content}"))
++            if value:
++                parts = (" · ".join(map(str, row)) if isinstance(row, (tuple, list)) else str(row)
++                         for row in (value if isinstance(value, (tuple, list)) else [value]))
++                blocks.append(plain(f"{label}\n" + "\n".join(parts)))
++        preview = obj(payload.get("preview"))
++        if preview.get("sample_scope"):
++            sample = [preview["sample_scope"], *preview.get("sample_rows", ())]
++            blocks.append(plain("표본 결과\n" + "\n".join(sample)))
++        estimate = preview.get("estimated_time")
++        if estimate:
++            blocks.append(plain(f"예상 시간 · {estimate}"))
++        blocks.append(plain(f"확인 번호 {payload['approval_digest'][:8]}"))
+         return title, blocks
+     raise PublishError("invalid_output")
+ 
+--- a/candidate/chart.py
++++ b/candidate/chart.py
+@@ -7,6 +7,26 @@
+ 
+ def _plain(text):
+     return {'type': 'section', 'text': {'type': 'plain_text', 'text': text[:3000]}}
++
++
++def _preview_table(rows, unit):
++    """Show a bounded tail of actual values without calculating new comparisons."""
++    if not rows:
++        return None
++    lines = ['시각 | 값 | 상태']
++    for row in rows[-5:]:
++        products = row.get('result', {}).get('products')
++        if products is not None:
++            value = ' · '.join(f"상품 {p['product_id']} {p['purchase_count']}건" for p in products)
++            value = value or '구매 상품 없음'
++        else:
++            value = f"{row['value']} {unit}" if row['value'] is not None else '—'
++        # Omit an oversized preview rather than cutting a number or a product entry.
++        lines.append(f"{row['event_date']} | {value} | {row.get('status_label') or '—'}")
++    if len(rows) > 5:
++        lines.append(f'전체 {len(rows):,}행 중 마지막 5행')
++    text = '\n'.join(lines)
++    return text if len(text) <= 3000 else None
+ 
+ 
+ def render_response(result, output_dir):
+@@ -55,4 +75,5 @@
+         summary = f"{UNREVIEWED}\n{summary}"
+         definition = f"{UNREVIEWED}\n{definition}"
+     return {'png_path': png_path, 'summary': summary, 'definition': definition,
++            'preview_table': _preview_table(rows, metric['unit']) if valid else None,
+             'blocks': [_plain(summary), _plain(definition)]}
+--- a/verify_r6.py
++++ b/verify_r6.py
+@@ -410,6 +410,16 @@
+             assert payload["status"] == "mixed" and payload["data_as_of"] == max(r["updated_at"] for r in expected)
+             assert "잠정·확정" in blocks[0]["text"]["text"] and payload["data_as_of"] in blocks[0]["text"]["text"]
+             assert "rt-v1" in blocks[1]["text"]["text"]
++            # The chart producer's exact rows must reach the same-thread attachment text.
++            table = blocks[2]["text"]["text"]
++            assert table.startswith("시각 | 값 | 상태\n")
++            assert all(row["window_start"] in table for row in expected)
++            assert "잠정" in table and "확정" in table
++            if metric == "rt.revenue_1m":
++                assert all(row["result"]["revenue"] in table for row in expected)
++            if metric == "rt.top_products_5m":
++                assert all(f"상품 {p['product_id']} {p['purchase_count']}건" in table
++                           for row in expected for p in row["result"]["products"])
+             print(f"PASS {metric}: matched direct SQL double, status/UTC cutoff, same-thread PNG, {count} share read(s)")
+ 
+         # Result sharing can fail after upload. Readback cannot authorize a second upload.
+--- /dev/null
++++ b/test_readable_reply.py
+@@ -0,0 +1,65 @@
++"""Exercise the actual Slack publisher with a network-free SDK double."""
++import unittest
++
++from slack_publisher import Destination, Scope, SlackPublisher, render
++
++
++class TemplateTest(unittest.TestCase):
++    def test_approval_keeps_actions_and_hides_raw_details_from_primary_summary(self):
++        scope = Scope('ATEST', 'TTEST', 'UTEST', 'CTEST')
++        thread = '1795440000.000001'
++        posts = []
++
++        class Slack:
++            def auth_test(self):
++                return dict(ok=True, team_id='TTEST', bot_id='BTEST', user_id='UBOT')
++
++            def chat_postMessage(self, **args):
++                posts.append(args)
++                ts = '1795440000.000002'
++                return dict(ok=True, channel='CTEST', ts=ts, message=dict(
++                    args, ts=ts, user='UBOT', bot_id='BTEST', app_id='ATEST'))
++
++        publisher = SlackPublisher(Slack(), scope, bot_id='BTEST', bot_user='UBOT',
++                                   authorize=lambda _: True, bridge=None)
++        digest = 'a' * 64
++        publisher.post(Destination(scope, thread), 'approval_card', dict(
++            token='b' * 32, route='operator', interpretation='날짜별 구매 건수를 세어요.',
++            mart_json='{"grains":["day"],"measures":["event_count"]}',
++            approval_digest=digest, validation='키 중복 없음', preview=dict(
++                sample_scope='합성 표본', sample_rows=['2026-11-29  event_count=2'],
++                estimated_time='전체 실행 미측정')))
++        post, = posts
++        self.assertEqual(post['thread_ts'], thread)
++        blocks = post['blocks']
++        self.assertEqual(blocks[0]['text']['text'], '📋 마트 초안')
++        self.assertIn('요청 이해', blocks[1]['text']['text'])
++        text = '\n'.join(b['text']['text'] for b in blocks[:-1])
++        for value in ('한 줄의 기준', '2026-11-29  event_count=2', '자동 점검', '확인 번호 aaaaaaaa'):
++            self.assertIn(value, text)
++        self.assertNotIn(digest, text)
++        self.assertEqual([b['action_id'] for b in blocks[-1]['elements']],
++                         ['elp_mart_create', 'elp_mart_revise', 'elp_mart_cancel'])
++
++    def test_query_keeps_exact_values_and_does_not_invent_empty_or_comparison(self):
++        payload = dict(summary='근사 구매액 · 잠정 · 기준 시각 10:05', definition='출처 · 변경 없음',
++                       preview_table='시각 | 값 | 상태\n10:00 | 0.10 USD | 잠정')
++        title, blocks = render('query_result', payload)
++        self.assertIn('잠정 · 기준 시각 10:05', title)
++        self.assertIn(payload['preview_table'], [b['text']['text'] for b in blocks])
++        self.assertEqual(len(render('query_result', dict(summary='해당 기간에 데이터가 없어요.', definition='출처'))[1]), 2)
++        self.assertNotIn('전일 대비', str(blocks))
++
++    def test_failure_is_readable_and_has_no_action(self):
++        title, blocks = render('failure', dict(message='조회할 수 없어요.', retry_condition='기간을 좁혀 주세요.'))
++        self.assertEqual(title, '⚠️ 요청을 완료하지 못했어요')
++        self.assertIn('원인\n조회할 수 없어요.', blocks[1]['text']['text'])
++        self.assertIn('다시 하려면\n기간을 좁혀 주세요.', blocks[2]['text']['text'])
++        self.assertTrue(all(b['type'] == 'section' for b in blocks))
++
++    def test_completion_distinguishes_confirmed_publication_from_unknown(self):
++        self.assertEqual(render('mart_completion', dict(status='published'))[0], '✅ 마트를 게시했어요')
++        title, blocks = render('mart_completion', dict(status='publication_unknown'))
++        self.assertIn('확인하지 못했어요', title)
++        self.assertIn('게시 상태를 먼저 확인', blocks[1]['text']['text'])
++        self.assertTrue(all(b['type'] == 'section' for b in blocks))
