@@ -1,0 +1,28 @@
+{
+  "contract_version": 2,
+  "source_id": "game_synthetic",
+  "connection": {
+    "kind": "postgres",
+    "secret_ref": "ELP_I1_GAME_SOURCE_RO_DSN",
+    "read_only": true,
+    "read_from": "replica_or_cdc"
+  },
+  "tables": {
+    "players": {
+      "role": "dimension",
+      "key": "player_id",
+      "capture": "cdc",
+      "history": "current"
+    },
+    "matches": {
+      "role": "event_stream",
+      "key": "match_id",
+      "time": "played_at",
+      "capture": "cdc",
+      "mapping": {"actor_id": "player_id"},
+      "measures_from": {"score": "score"}
+    }
+  },
+  "relationships": ["matches.player_id -> players.player_id"],
+  "definitions": {"timezone_for_calendar": "UTC"}
+}

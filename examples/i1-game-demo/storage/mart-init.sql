@@ -1,0 +1,2 @@
+CREATE SCHEMA silver;
+CREATE SCHEMA ctl;
