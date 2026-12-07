@@ -12,6 +12,7 @@ from psycopg.types.json import Jsonb
 from .b2_capture import OVERLAP
 from .b5_batch_backend import MART, _digest
 from .b5_batch_runtime import CONFIG_FILE, CONFIG_SHA256, REVISION, ROOT_ENV, PrivatePostgres
+from .b5_build_sql_evidence import read_published_build_sql as _read_build_sql
 from .b5_convergence import (
     PostgresDataRefresh, _read_private, approval_scope, make_refresh, postgres_policy_sha256,
 )
@@ -97,6 +98,12 @@ GRANT UPDATE (affected_days, pending_keys, candidate_ref, quality_ref, quality_p
               publish_ref, published_at) ON ctl.refresh_run TO b5_stage_writer;
 GRANT UPDATE (published_generation, published_version) ON ctl.mart_registry TO b5_stage_writer;
 """
+
+
+def read_published_build_sql(connection, binding_id, *, published_version=None):
+    """Resolve the current publication for this worker's registered B5 mart."""
+    return _read_build_sql(connection, binding_id, identity=(SOURCE, TABLE, MART, REVISION),
+                           config_digest=CONFIG_SHA256, published_version=published_version)
 
 
 class CtlStore:

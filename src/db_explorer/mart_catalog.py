@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from datetime import datetime, timedelta
 from hashlib import sha256
 import json
+from pathlib import Path
 import re
 
 import psycopg
@@ -11,8 +12,11 @@ from psycopg import sql
 from psycopg.rows import dict_row
 
 from .clickhouse import ClickHouseClient, ClickHouseConnectionError
+from .custom_mart_sql_evidence import CustomMartPublication, custom_mart_build_sql
+from .mart_build_sql import BuildSqlArtifacts, PublicationHead, b5_incremental_build_sql
 from .pg_catalog import DEFAULT_ROWS, MAX_ROWS, CatalogRequestError
 from .postgres import _failure_reason
+from generalization.b5_build_sql_evidence import read_published_build_sql
 
 
 # Refresh runs belong to a binding, and the current schema has no run-to-mart
@@ -23,6 +27,7 @@ SELECT m.binding_id, m.mart_id, m.operation, m.adapter_revision,
        s.source_id, s.source_table, s.state AS source_state,
        s.source_config_sha256, s.model_config_sha256,
        m.published_generation, m.published_version, p.published_at,
+       p.quality_passed AS published_quality_passed, p.quality_ref AS published_quality_ref,
        scope.mart_count = 1 AS exclusive_history,
        CASE WHEN scope.mart_count = 1 THEN recent.candidate_ref IS NOT NULL END AS has_candidate,
        recent.quality_passed AS latest_quality_passed
@@ -31,6 +36,7 @@ JOIN ctl.source_registry AS s USING (binding_id)
 LEFT JOIN ctl.refresh_run AS p
   ON (m.binding_id, m.published_generation, m.published_version) =
      (p.binding_id, p.generation, p.candidate_ref)
+ AND p.publish_ref IS NOT NULL AND p.published_at IS NOT NULL
 CROSS JOIN LATERAL (
     SELECT count(*) AS mart_count FROM ctl.mart_registry AS sibling
     WHERE sibling.binding_id = m.binding_id
@@ -45,7 +51,7 @@ LEFT JOIN LATERAL (
 """
 _HISTORY = """
 WITH selected AS (
-    SELECT m.binding_id, m.published_generation, NOT EXISTS (
+    SELECT m.binding_id, m.published_generation, m.published_version, NOT EXISTS (
         SELECT 1 FROM ctl.mart_registry AS sibling
         WHERE sibling.binding_id = m.binding_id AND sibling.mart_id <> m.mart_id
     ) AS exclusive_history
@@ -60,7 +66,8 @@ LEFT JOIN LATERAL (
     FROM ctl.refresh_run AS r
     JOIN ctl.capture_run AS c USING (binding_id, generation)
     WHERE r.binding_id = m.binding_id
-      AND (m.exclusive_history OR m.published_generation = r.generation)
+      AND (m.exclusive_history OR (m.published_generation, m.published_version) =
+                                 (r.generation, r.candidate_ref))
     ORDER BY c.committed_at DESC, r.generation DESC LIMIT %s
 ) AS recent ON true
 ORDER BY recent.capture_committed_at DESC, recent.generation DESC
@@ -77,6 +84,7 @@ _B5_HEAD = "SELECT 1 FROM ONLY b5_fixture.refresh_head WHERE singleton = 1 AND v
 _B5_STRUCTURE = """
 SELECT a.attname AS name, pg_catalog.format_type(a.atttypid, a.atttypmod) AS type,
        NOT a.attnotnull AS nullable, pg_catalog.col_description(c.oid, a.attnum) AS description,
+       CASE WHEN c.reltuples >= 0 THEN c.reltuples::bigint END AS estimated_rows,
        t.typnamespace = 'pg_catalog'::pg_catalog.regnamespace AND a.attgenerated = ''
            AND c.relkind = 'r' AND am.amname = 'heap' AND NOT c.relrowsecurity
            AND NOT c.relispartition AS supported
@@ -92,9 +100,25 @@ _RECEIPTS = """
 SELECT ref, body FROM b5_fixture.refresh_stage
 WHERE stage IN ('check_quality', 'refresh_silver') AND ref = ANY(%s)
 """
+_CUSTOM_PUBLICATION = """
+SELECT r.generation, r.candidate_ref, r.quality_ref, r.publish_ref,
+       q.body AS quality_body, p.body AS publish_body
+FROM ctl.mart_registry AS m
+JOIN ctl.refresh_run AS r ON (m.binding_id, m.published_generation, m.published_version)
+    = (r.binding_id, r.generation, r.candidate_ref)
+JOIN ctl.source_registry AS s ON s.binding_id = m.binding_id
+JOIN b5_fixture.refresh_stage AS q ON q.ref = r.quality_ref AND q.stage = 'check_quality'
+JOIN b5_fixture.refresh_stage AS p ON p.ref = r.publish_ref AND p.stage = 'publish'
+WHERE m.binding_id = %s AND m.mart_id = %s AND m.published_generation = %s
+  AND m.published_version = %s AND m.operation = 'custom' AND m.adapter_revision = %s
+  AND s.source_config_sha256 = %s AND r.quality_passed IS TRUE AND r.published_at IS NOT NULL
+  AND octet_length(q.body) <= 65536 AND octet_length(p.body) <= 4194304
+"""
 _REFRESH_MISSING = ("started_at", "ended_at", "processed_rows", "lag")
 _OVERVIEW_MISSING = ("description", "grain", "measures", "dimensions")
 _HEX_DIGEST = re.compile(r"[0-9a-f]{64}")
+_MAX_PREVIEW_OFFSET = 2**53 - 1
+_MAX_PREVIEW_SEARCH = 256
 
 
 def _pg(connection, statement, params=()):
@@ -169,21 +193,29 @@ def _serving_read(connection, mart, query=None, params=()):
                 return {"status": "unavailable", "reason": "publication_head_mismatch"}
             if query is None:
                 return {"status": "ok", "columns": columns}
-            return {"status": "ok", "rows": cursor.execute(query, params).fetchall()}
+            return {"status": "ok", "rows": cursor.execute(query, params).fetchall(),
+                    "estimated_rows": columns[0].get("estimated_rows")}
     except psycopg.Error as error:
         return _pg_unavailable(error)
 
 
-def _preview_mask(masked_columns):
+def _preview_mask(masked_columns, columns):
     if not isinstance(masked_columns, (tuple, list, set, frozenset)) or any(
-        type(name) is not str or name not in _B5_COLUMNS for name in masked_columns
+        type(name) is not str or name not in columns for name in masked_columns
     ):
         raise CatalogRequestError("invalid_mask")
     return set(masked_columns)
 
 
-def _preview_query(masked, sort_by, descending, filters):
-    visible = _B5_COLUMNS.keys() - masked
+def _preview_options(columns, masked_columns, limit, sort_by, descending, filters, offset, search):
+    if type(limit) is not int or limit < 1:
+        raise CatalogRequestError("invalid_limit")
+    if type(offset) is not int or not 0 <= offset <= _MAX_PREVIEW_OFFSET:
+        raise CatalogRequestError("invalid_request")
+    if type(search) is not str or len(search) > _MAX_PREVIEW_SEARCH or search and not search.isprintable():
+        raise CatalogRequestError("invalid_request")
+    masked = _preview_mask(masked_columns, columns)
+    visible = set(columns) - masked
     if type(descending) is not bool or (sort_by is not None and (
         type(sort_by) is not str or sort_by not in visible
     )):
@@ -192,24 +224,52 @@ def _preview_query(masked, sort_by, descending, filters):
         raise CatalogRequestError("invalid_filter")
     filters = dict(filters) if filters is not None else {}
     if any(
-        type(name) is not str or name not in visible or type(value) is not str or "\x00" in value
+        type(name) is not str or name not in visible or type(value) is not str
+        or re.search(r"[\x00\ud800-\udfff]", value)
         for name, value in filters.items()
     ):
         raise CatalogRequestError("invalid_filter")
-    columns = [sql.Identifier(name) if name in visible else
-               sql.SQL("NULL::pg_catalog.text AS {}").format(sql.Identifier(name))
-               for name in _B5_COLUMNS]
+    return masked, filters
+
+
+def _batch_preview_query(masked, sort_by, descending, filters, offset, search):
+    columns = [sql.SQL("NULL::pg_catalog.text AS {}").format(sql.Identifier(name))
+               if name in masked else sql.Identifier(name) for name in _B5_COLUMNS]
     query = sql.SQL("SELECT {} FROM ONLY b5_fixture.gold").format(sql.SQL(", ").join(columns))
-    if filters:
-        predicates = [sql.SQL("{}::pg_catalog.text COLLATE pg_catalog.\"C\" = %s").format(
-            sql.Identifier(name)
-        ) for name in filters]
+    predicates = [sql.SQL('({}::pg_catalog.text COLLATE pg_catalog."C") = %s').format(
+        sql.Identifier(name)
+    ) for name in filters]
+    values = list(filters.values())
+    if search:
+        matches = [
+            sql.SQL('pg_catalog.strpos(pg_catalog.lower({}::pg_catalog.text) COLLATE pg_catalog."C", '
+                    'pg_catalog.lower(%s)) > 0').format(sql.Identifier(name))
+            for name in _B5_COLUMNS if name not in masked
+        ]
+        predicates.append(sql.SQL("({})").format(sql.SQL(" OR ").join(matches))
+                          if matches else sql.SQL("FALSE"))
+        values.extend([search] * len(matches))
+    if predicates:
         query += sql.SQL(" WHERE ") + sql.SQL(" AND ").join(predicates)
+    order = []
     if sort_by is not None:
-        query += sql.SQL(" ORDER BY {} {}").format(
+        order.append(sql.SQL("{} {}").format(
             sql.Identifier(sort_by), sql.SQL("DESC" if descending else "ASC")
-        )
-    return query + sql.SQL(" LIMIT %s"), tuple(filters.values())
+        ))
+    if offset is not None and sort_by != "event_day":
+        # The pinned mart has one row per day. Never order by a masked value.
+        order.append(sql.SQL("ctid") if "event_day" in masked else sql.Identifier("event_day"))
+    if order:
+        query += sql.SQL(" ORDER BY ") + sql.SQL(", ").join(order)
+    return query + sql.SQL(" LIMIT %s"), values
+
+
+def _preview_page(columns, masked, rows, limit, cap):
+    has_more = len(rows) > cap
+    return {"status": "ok", "columns": list(columns),
+            "masked_columns": [name for name in columns if name in masked],
+            "rows": rows[:cap], "limit": cap, "has_more": has_more,
+            "limit_reached": limit > cap or has_more}
 
 
 def _unique_mapping(pairs):
@@ -383,6 +443,22 @@ class BatchMartCatalog:
             return result
         return {"status": "ok", "marts": [_mart(row) for row in result["rows"]]}
 
+    def lineage(self, binding_id, mart_id, *, source_config=None, model_config=None):
+        from .mart_lineage import derive_mart_lineage
+
+        result = _read_mart(self._connection, binding_id, mart_id)
+        if result["status"] != "ok":
+            return result
+        return derive_mart_lineage(result["mart"], source_config=source_config, model_config=model_config)
+
+    def examples(self, binding_id, mart_id):
+        from .mart_examples import batch_mart_examples
+
+        result = _read_mart(self._connection, binding_id, mart_id)
+        if result["status"] != "ok":
+            return result
+        return batch_mart_examples(result["mart"])
+
     def overview(self, binding_id, mart_id):
         result = _read_mart(self._connection, binding_id, mart_id)
         if result["status"] != "ok":
@@ -403,28 +479,48 @@ class BatchMartCatalog:
         return {**result, **fields, "row_count": row_count, "missing_fields": missing}
 
     def preview(self, binding_id, mart_id, *, masked_columns, limit=DEFAULT_ROWS, sort_by=None,
-                descending=False, filters=None):
+                descending=False, filters=None, offset=0, search=""):
         """Read published B5 rows. Filters match exact PostgreSQL text values."""
-        if type(limit) is not int or limit < 1:
-            raise CatalogRequestError("invalid_limit")
-        masked = _preview_mask(masked_columns)
-        query, values = _preview_query(masked, sort_by, descending, filters)
+        return self._preview(binding_id, mart_id, masked_columns, limit, sort_by, descending,
+                             filters, offset, search, simple=False)
+
+    def simple_preview(self, binding_id, mart_id, *, masked_columns, offset, search,
+                       sort_by=None, descending=False):
+        """Read a bounded page with the timestamp and verdict of its published refresh."""
+        return self._preview(binding_id, mart_id, masked_columns, DEFAULT_ROWS, sort_by, descending,
+                             None, offset, search, simple=True)
+
+    def _preview(self, binding_id, mart_id, masked_columns, limit, sort_by, descending,
+                 filters, offset, search, *, simple):
+        masked, filters = _preview_options(
+            _B5_COLUMNS, masked_columns, limit, sort_by, descending, filters, offset, search,
+        )
+        query, values = _batch_preview_query(masked, sort_by, descending, filters, offset, search)
         result = _read_mart(self._connection, binding_id, mart_id)
         if result["status"] != "ok":
             return result
+        mart = result["mart"]
         cap = min(limit, MAX_ROWS)
-        data = _serving_read(self._connection, result["mart"], query, (*values, cap + 1))
-        if data["status"] != "ok":
-            return data
-        rows = data["rows"]
-        return {"status": "ok", "columns": list(_B5_COLUMNS),
-                "masked_columns": [name for name in _B5_COLUMNS if name in masked],
-                "rows": rows[:cap], "limit": cap, "has_more": len(rows) > cap,
-                "limit_reached": limit > cap or len(rows) > cap}
+        data = _serving_read(self._connection, mart, query + sql.SQL(" OFFSET %s"),
+                             (*values, cap + 1, offset))
+        if data["status"] == "ok":
+            rows = data["rows"]
+            estimated_rows = data.get("estimated_rows")
+            data = _preview_page(_B5_COLUMNS, masked, rows, limit, cap)
+            if simple:
+                data.update(offset=offset, estimated_rows=estimated_rows if not search else None)
+        if simple:
+            data["publication"] = {
+                "generation": mart["published_generation"] if mart["published_at"] is not None else None,
+                "published_at": mart["published_at"],
+                "quality_passed": mart["published_quality_passed"],
+                "quality_ref": mart["published_quality_ref"],
+            }
+        return data
 
     def structure(self, binding_id, mart_id, *, masked_columns):
         """Describe the verified serving columns and their pinned model roles."""
-        masked = _preview_mask(masked_columns)
+        masked = _preview_mask(masked_columns, _B5_COLUMNS)
         result = _read_mart(self._connection, binding_id, mart_id)
         if result["status"] != "ok":
             return result
@@ -434,6 +530,7 @@ class BatchMartCatalog:
         columns = data["columns"]
         for column in columns:
             column.pop("supported")
+            column.pop("estimated_rows", None)
             column["role"] = _B5_COLUMNS[column["name"]][1]
             column["masked"] = column["name"] in masked
             if column["masked"]:
@@ -447,6 +544,73 @@ class BatchMartCatalog:
         if result["status"] != "ok":
             return result
         return _definition(result["mart"], source_config, model_config, approved_sql)
+
+    def build_sql(self, binding_id, mart_id, *, connection_id=None, source_config=None, approved_sql=None) -> dict:
+        """Do not use configured or approved SQL as a substitute for a build receipt."""
+        result = _read_mart(self._connection, binding_id, mart_id)
+        mart = result.get("mart")
+        if not isinstance(mart, dict):
+            return result
+        if not mart["has_publication"]:
+            return {"status": "missing", "reason": "unpublished"}
+        if mart["operation"] == "custom":
+            return self._custom_build_sql(mart, connection_id, source_config, approved_sql)
+        if not _has_b5_model(mart):
+            return {"status": "missing", "reason": "execution_receipt_missing"}
+        try:
+            with self._connection.transaction():
+                evidence = read_published_build_sql(self._connection, binding_id, identity=_B5_MART,
+                    config_digest=_B5_MODEL_SHA256, published_version=mart["published_version"])
+            if evidence is None:
+                return {"status": "missing", "reason": "execution_receipt_missing"}
+            config = Path(__file__).resolve().parents[1] / "generalization/b5_batch_runtime_config.json"
+            return b5_incremental_build_sql(evidence, config.read_bytes())
+        except psycopg.Error as error:
+            return _pg_unavailable(error)
+        except (KeyError, ValueError, TypeError, AttributeError, OSError):
+            return {"status": "missing", "reason": "invalid_execution_evidence"}
+
+    def _custom_build_sql(self, mart, connection_id, source_config, approved_sql):
+        # Pin the registry and both event bodies to the same observed head;
+        # a concurrent head change is not proof for either version.
+        generation, version = mart["published_generation"], mart["published_version"]
+        result = _pg(self._connection, _CUSTOM_PUBLICATION, (mart["binding_id"], mart["mart_id"],
+            generation, version, mart["adapter_revision"], mart["source_config_sha256"]))
+        if result["status"] != "ok":
+            return result
+        if not result["rows"]:
+            return {"status": "missing", "reason": "execution_receipt_missing"}
+        row = result["rows"][0]
+        if not isinstance(row, dict):
+            return {"status": "missing", "reason": "invalid_execution_evidence"}
+        try:
+            quality = _verified_receipt(row["quality_body"], row["quality_ref"], generation, "check_quality", version)
+            publish = _verified_receipt(row["publish_body"], row["publish_ref"], generation, "publish", row["quality_ref"])
+            if (quality["payload"].get("passed") is not True or quality["payload"].get("candidate_ref") != version
+                    or publish["payload"].get("version") != version):
+                raise ValueError("Mismatched custom publication chain")
+            evidence = publish["payload"].get("custom_build_sql")
+            if evidence is None:
+                return {"status": "missing", "reason": "execution_receipt_missing"}
+            if type(evidence) is not dict or evidence.keys() != {"receipt_sha256", "cross_sql"}:
+                raise ValueError("Invalid custom provenance shape")
+            receipt = evidence["receipt_sha256"]
+            if type(receipt) is not str or not _HEX_DIGEST.fullmatch(receipt):
+                raise ValueError("Invalid custom receipt SHA-256")
+            cross = evidence["cross_sql"]
+            if cross is not None and type(cross) is not str:
+                raise ValueError("Invalid cross-validation SQL")
+            approval = _definition(mart, source_config, None, approved_sql)
+            if approval["status"] != "ok":
+                return {"status": "missing", "reason": approval["reason"]}
+            head = PublicationHead(connection_id, mart["binding_id"], mart["mart_id"], generation, version,
+                                   "custom", mart["adapter_revision"])
+            publication = CustomMartPublication(head, receipt, mart["source_config_sha256"])
+            artifacts = BuildSqlArtifacts(source_config, "sqlite", "full", approved_sql,
+                                          cross_sql=cross.encode("utf-8") if cross is not None else None)
+            return custom_mart_build_sql(publication, registered_sql_sha256=approval["sql_sha256"], artifacts=artifacts)
+        except (KeyError, TypeError, ValueError, AttributeError):
+            return {"status": "missing", "reason": "invalid_execution_evidence"}
 
     def refresh_history(self, binding_id, mart_id, *, limit=20):
         """Order registered runs by capture commit time (the stored recency anchor)."""
@@ -498,6 +662,26 @@ ORDER BY window_start DESC, updated_at DESC, dimension ASC
 LIMIT 1 BY status LIMIT 3
 """ for name in REALTIME_MARTS}
 _WINDOW_FIELDS = ("window_start", "window_end", "status", "updated_at", "job_version")
+_RT_COLUMNS = ("window_start", "window_end", "dimension", "result", "status",
+               "updated_at", "job_version", "revision")
+
+
+def _realtime_preview_query(name, masked, sort_by, descending, filters, offset, search, cap):
+    def text_literal(value):
+        return "unhex('" + value.encode("utf-8").hex() + "')"
+
+    columns = [f"NULL AS {column}" if column in masked else column for column in _RT_COLUMNS]
+    predicates = [f"toString({column}) = {text_literal(value)}" for column, value in filters.items()]
+    visible = [column for column in _RT_COLUMNS if column not in masked]
+    if search:
+        needle = text_literal(search)
+        matches = [f"positionCaseInsensitiveUTF8(toString({column}), {needle}) > 0" for column in visible]
+        predicates.append("(" + " OR ".join(matches) + ")" if matches else "0")
+    order = [f"{sort_by} {'DESC' if descending else 'ASC'}"] if sort_by is not None else []
+    order.extend(f"{column} DESC" for column in visible if column != sort_by)
+    where = " WHERE " + " AND ".join(predicates) if predicates else ""
+    ordering = " ORDER BY " + ", ".join(order) if order else ""
+    return f"SELECT {', '.join(columns)} FROM {name}{where}{ordering} LIMIT {cap + 1} OFFSET {offset}"
 
 
 def _window(row):
@@ -531,6 +715,36 @@ class RealtimeMartCatalog:
             return {"status": "unavailable", "reason": "connection_unavailable",
                     "marts": list(REALTIME_MARTS)}
         return {"status": "ok", "marts": list(REALTIME_MARTS)}
+
+    def examples(self, name):
+        from .mart_examples import realtime_mart_examples
+
+        return realtime_mart_examples(name) if self._installed else {"status": "not_installed"}
+
+    def preview(self, name, *, masked_columns, offset=0, search="", limit=DEFAULT_ROWS,
+                sort_by=None, descending=False, filters=None):
+        if type(name) is not str or name not in _REALTIME_QUERIES:
+            return {"status": "missing", "reason": "unknown_mart"}
+        masked, filters = _preview_options(
+            _RT_COLUMNS, masked_columns, limit, sort_by, descending, filters, offset, search,
+        )
+        availability = self.list_marts()
+        if availability["status"] != "ok":
+            return {key: value for key, value in availability.items() if key != "marts"}
+        cap = min(limit, MAX_ROWS)
+        query = _realtime_preview_query(name, masked, sort_by, descending, filters, offset, search, cap)
+        try:
+            rows = self._client._request(query)
+        except ClickHouseConnectionError:
+            return {"status": "unavailable", "reason": "query_failed"}
+        if (type(rows) is not list or len(rows) > cap + 1 or any(
+            type(row) is not list or len(row) != len(_RT_COLUMNS) for row in rows
+        )):
+            return {"status": "unavailable", "reason": "invalid_window_data"}
+        return _preview_page(_RT_COLUMNS, masked, [
+            {column: None if column in masked else cell for column, cell in zip(_RT_COLUMNS, row)}
+            for row in rows
+        ], limit, cap)
 
     def latest_windows(self, name):
         if type(name) is not str or name not in _REALTIME_QUERIES:

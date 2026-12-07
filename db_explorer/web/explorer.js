@@ -18,6 +18,8 @@
     ["csrf", "요청을 확인할 수 없습니다. 비밀번호를 다시 입력하고 시도해 주세요."],
   ]);
   const registrations = new Map();
+  const MODE_KEY = "db-explorer:mode";
+  const MODE_CHANGE = "explorer:mode-change";
   let workspace;
 
   function element(tag, attributes = {}, content = "") {
@@ -100,17 +102,37 @@
   }
 
   function showTab(view, selected, focus = false) {
-    for (const tab of view.tabs.values()) {
+    for (const tab of view.navigation) {
       const active = tab === selected;
       tab.button.setAttribute("aria-selected", String(active));
       tab.button.tabIndex = active ? 0 : -1;
       tab.panel.hidden = !active;
-      if (!active && tab !== view.connecting) tab.password.value = "";
+      if (!active && tab !== view.connecting && tab.password) tab.password.value = "";
     }
     if (view.activeTab !== selected) {
-      if (view.activeTab) stopQuery(view.activeTab);
+      if (view.activeTab?.queryRoot) stopQuery(view.activeTab);
+      view.slackLifetime?.abort();
+      view.slackLifetime = null;
       view.activeTab = selected;
-      mountQuery(view, selected);
+      view.modeSwitch.hidden = selected.id === "slack";
+      if (selected.id === "slack") {
+        view.slackLifetime = new AbortController();
+        const signal = AbortSignal.any([view.controller.signal, view.slackLifetime.signal]);
+        window.DBExplorerSlackUsers.mount(selected.panel, {
+          user: { role: "user" }, signal,
+          async request(path, lifetime, options) {
+            const session = await readSession(view, lifetime);
+            try {
+              return await request(path, lifetime, { ...options, csrf: session.csrf });
+            } catch (error) {
+              if (error.code === "forbidden" || error.code === "csrf") unmount();
+              throw error;
+            }
+          },
+        });
+      } else {
+        mountQuery(view, selected);
+      }
     }
     if (focus) selected.button.focus();
   }
@@ -181,7 +203,31 @@
     }
   }
 
-  function mountPanes(tab) {
+  function sourceLink(view, mart, sourceId, relation, signal) {
+    const tab = view.tabs.get("operational");
+    const entry = tab.entries.get(sourceId);
+    const connection = tab.connection;
+    const state = tab.state;
+    if (entry?.engine !== "postgresql") return "이 소스와 일치하는 등록된 운영 DB가 없습니다.";
+    const connected = () => tab.entries.get(sourceId)?.engine === "postgresql"
+      && connection?.id === sourceId && tab.connection === connection && tab.picker.value === sourceId
+      && !view.loading && !view.connecting;
+    const disconnected = "등록된 운영 DB에 연결한 뒤 마트 상세를 다시 조회해 주세요.";
+    if (!connected() || !state?.resolveSqlSource) return disconnected;
+    return async () => {
+      const current = () => !signal.aborted && view.expertMode && view.activeTab === mart;
+      if (!current()) return;
+      if (!connected() || tab.state !== state || !state.resolveSqlSource) return disconnected;
+      const open = await state.resolveSqlSource(relation, signal);
+      if (!current()) return;
+      if (!connected() || tab.state !== state) return disconnected;
+      if (typeof open !== "function") return open;
+      showTab(view, tab);
+      open();
+    };
+  }
+
+  function mountPanes(view, tab) {
     tab.paneController?.abort();
     tab.paneController = null;
     tab.tree.replaceChildren();
@@ -196,9 +242,13 @@
       connection: tab.connection,
       hasRealtime: tab.hasRealtime,
       state: tab.state,
+      expertMode: tab.expertMode,
       signal,
+      sourceLink(sourceId, relation, readSignal) {
+        return sourceLink(view, tab, sourceId, relation, readSignal);
+      },
       setQueryStatus(text) {
-        if (!signal.aborted) tab.queryStatus.textContent = text;
+        if (!signal.aborted && tab.expertMode) tab.queryStatus.textContent = text;
       },
     };
     const panes = registrations.get(tab.id);
@@ -230,7 +280,7 @@
   }
 
   function canQuery(view, tab, target) {
-    return tab.queryAvailable && target && tab.connection === target
+    return tab.expertMode && tab.queryAvailable && target && tab.connection === target
       && target.id === tab.picker.value && tab === view.activeTab;
   }
 
@@ -286,7 +336,7 @@
               resetQuery(tab);
               tab.connection = null;
               tab.state = null;
-              mountPanes(tab);
+              mountPanes(view, tab);
               paintConnection(view, tab);
             }
             if (error.code === "not_found") resetQuery(tab);
@@ -326,7 +376,7 @@
           events: new EventTarget() };
       }
       tab.connection = Object.freeze({ ...entry, tls: result.tls });
-      mountPanes(tab);
+      mountPanes(view, tab);
       tab.queryAvailable = result.queryAvailable === true && tab.picker.value === entry.id;
       tab.queryRelations = tab.queryAvailable && Array.isArray(result.queryRelations) ? result.queryRelations : [];
       mountQuery(view, tab);
@@ -349,6 +399,31 @@
     }
   }
 
+  function savedExpertMode() {
+    try {
+      return window.localStorage.getItem(MODE_KEY) === "expert";
+    } catch {
+      return false;
+    }
+  }
+
+  function switchMode(view) {
+    view.expertMode = !view.expertMode;
+    view.modeSwitch.setAttribute("aria-checked", String(view.expertMode));
+    try {
+      window.localStorage.setItem(MODE_KEY, view.expertMode ? "expert" : "simple");
+    } catch {
+      // The current workspace can switch modes without browser storage.
+    }
+    for (const tab of view.tabs.values()) {
+      tab.expertMode = view.expertMode;
+      tab.queryStatus.textContent = "";
+      if (!view.expertMode) stopQuery(tab);
+      tab.state?.events.dispatchEvent(new CustomEvent(MODE_CHANGE, { detail: view.expertMode }));
+    }
+    if (view.expertMode && view.activeTab?.queryRoot) mountQuery(view, view.activeTab);
+  }
+
   function mount(root) {
     if (workspace?.root === root) return;
     if (!(root instanceof HTMLElement)) throw new TypeError("DBExplorer.mount requires an HTML element");
@@ -356,18 +431,25 @@
     const controller = new AbortController();
     const shell = element("div", { class: "explorer-shell" });
     const tablist = element("div", { class: "explorer-tabs", role: "tablist", "aria-label": "데이터베이스" });
-    shell.append(tablist);
-    const view = { root, shell, controller, tabs: new Map(), loading: false, connecting: null };
+    const expertMode = savedExpertMode();
+    const modeSwitch = element("button", {
+      class: "explorer-mode-switch", type: "button", role: "switch", "aria-checked": String(expertMode),
+    }, "전문가 모드");
+    const toolbar = element("div", { class: "explorer-toolbar" });
+    toolbar.append(tablist, modeSwitch);
+    shell.append(toolbar);
+    const view = { root, shell, controller, expertMode, modeSwitch, tabs: new Map(), navigation: [],
+      loading: false, connecting: null };
     workspace = view;
     const { signal } = controller;
-    for (const [id, label] of tabs) {
-      const tab = createTab(id, label);
-      view.tabs.set(id, tab);
+    modeSwitch.addEventListener("click", () => switchMode(view), { signal });
+    function addNavigation(tab) {
+      view.navigation.push(tab);
       tablist.append(tab.button);
       shell.append(tab.panel);
       tab.button.addEventListener("click", () => showTab(view, tab, true), { signal });
       tab.button.addEventListener("keydown", (event) => {
-        const items = Array.from(view.tabs.values());
+        const items = view.navigation;
         const index = items.indexOf(tab);
         let next;
         switch (event.key) {
@@ -380,6 +462,12 @@
         event.preventDefault();
         showTab(view, items[next], true);
       }, { signal });
+    }
+    for (const [id, label] of tabs) {
+      const tab = createTab(id, label);
+      tab.expertMode = expertMode;
+      view.tabs.set(id, tab);
+      addNavigation(tab);
       tab.picker.addEventListener("change", () => {
         resetQuery(tab);
         tab.password.value = "";
@@ -393,7 +481,13 @@
         connect(view, tab);
       }, { signal });
       tab.reload.hidden = true;
-      mountPanes(tab);
+      mountPanes(view, tab);
+    }
+    if (typeof window.DBExplorerSlackUsers?.mount === "function") {
+      const button = element("button", { id: "explorer-slack-tab", type: "button", role: "tab",
+        "aria-controls": "explorer-slack-panel" }, "Slack 사용자");
+      const panel = element("section", { id: "explorer-slack-panel", role: "tabpanel", "aria-labelledby": button.id });
+      addNavigation({ id: "slack", button, panel });
     }
     showTab(view, view.tabs.get("operational"));
     root.append(shell);
@@ -415,9 +509,10 @@
   }
 
   // Each optional pane is a synchronous mount function receiving
-  // { root, connection, state, signal, setQueryStatus(text) }. Both panes share
+  // { root, connection, state, expertMode, signal, setQueryStatus(text), sourceLink(...) }. Both panes share
   // one tab's state and can coordinate through state.events. Use signal for
   // listeners and requests, and clean up other resources when it aborts.
+  // Each tab emits explorer:mode-change with the new expertMode value.
   // Switching tabs hides the panel without remounting it. A new target resets
   // its state. Unregistering or replacing panes remounts with the same state.
   function registerPanes(tabId, { tree, details }) {
@@ -426,11 +521,11 @@
     }
     const registration = { tree, details };
     registrations.set(tabId, registration);
-    if (workspace) mountPanes(workspace.tabs.get(tabId));
+    if (workspace) mountPanes(workspace, workspace.tabs.get(tabId));
     return () => {
       if (registrations.get(tabId) !== registration) return;
       registrations.delete(tabId);
-      if (workspace) mountPanes(workspace.tabs.get(tabId));
+      if (workspace) mountPanes(workspace, workspace.tabs.get(tabId));
     };
   }
 

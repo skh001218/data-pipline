@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 from db_explorer.admission import MAX_QUERY_LENGTH
-from db_explorer.http_auth import AuthAPI
+from db_explorer.http_auth import AuthAPI, SLACK_USER_ROUTES
 from db_explorer.relay_connector import relay_connector
 from db_explorer.runtime_auth import configured_auth
 
@@ -30,6 +30,8 @@ ASSETS = {
     '/assets/operational.css': ('operational.css', 'text/css; charset=utf-8'),
     '/assets/marts.js': ('marts.js', 'text/javascript; charset=utf-8'),
     '/assets/marts.css': ('marts.css', 'text/css; charset=utf-8'),
+    '/assets/slack_users.js': ('slack_users.js', 'text/javascript; charset=utf-8'),
+    '/assets/slack_users.css': ('slack_users.css', 'text/css; charset=utf-8'),
     '/assets/query_history.js': ('query_history.js', 'text/javascript; charset=utf-8'),
     '/assets/query_pane.js': ('query_pane.js', 'text/javascript; charset=utf-8'),
     '/assets/query_pane.css': ('query_pane.css', 'text/css; charset=utf-8'),
@@ -107,6 +109,7 @@ def handler_for(web_root, auth_api: AuthAPI | None = None):
                 self._respond(200, 'application/json', b'{"status":"ok"}\n')
                 return
             if self.command == 'GET' and (target.path == '/api/session'
+                                          or target.path in SLACK_USER_ROUTES
                                           or target.path.startswith(('/api/admin/', '/api/explorer/'))):
                 self._dispatch(target.path)
                 return
@@ -126,7 +129,7 @@ def handler_for(web_root, auth_api: AuthAPI | None = None):
 
         def do_POST(self):
             self.close_connection = True
-            if self.path not in ('/api/auth/request', '/api/auth/verify', '/api/auth/logout',
+            if self.path not in SLACK_USER_ROUTES and self.path not in ('/api/auth/request', '/api/auth/verify', '/api/auth/logout',
                                  '/api/admin/users', '/api/explorer/connect', '/api/explorer/read', _QUERY):
                 self._respond(405, 'application/json', b'{"error":"not_available"}\n')
                 return

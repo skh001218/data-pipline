@@ -18,6 +18,8 @@ RUN python -m pip install --no-cache-dir --only-binary=:all: 'psycopg[binary]==3
 COPY src/db_explorer/ /app/src/db_explorer/
 COPY src/read_sql_tokens.py /app/src/read_sql_tokens.py
 COPY src/generalization/cli.py /app/src/generalization/cli.py
+COPY src/generalization/b5_build_sql_evidence.py src/generalization/b5_batch_runtime_config.json /app/src/generalization/
+COPY src/nl_mart/sql_allowlist.py /app/src/nl_mart/sql_allowlist.py
 COPY db_explorer/web/ /app/db_explorer/web/
 
 USER 10001:10001

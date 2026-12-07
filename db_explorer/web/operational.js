@@ -4,7 +4,9 @@
   const DEFAULT_ROWS = 20;
   const MAX_ROWS = 200;
   const MAX_REQUEST_BYTES = 4096;
+  const MAX_SEARCH_LENGTH = 256;
   const OBJECT_CHANGE = "operational:object-change";
+  const MODE_CHANGE = "explorer:mode-change";
   const groups = new Map([
     ["tables", "표"], ["views", "뷰"], ["functions", "함수"], ["procedures", "프로시저"],
   ]);
@@ -40,6 +42,7 @@
   ]);
   const pendingReads = new WeakMap();
   const formatNumber = new Intl.NumberFormat("ko-KR");
+  const compareNames = new Intl.Collator("ko-KR").compare;
 
   function node(tag, attributes = {}, text = "") {
     const element = document.createElement(tag);
@@ -70,7 +73,31 @@
     else if (object.catalog_kind && !entry.object.catalog_kind) entry.object = object;
     else if (state.activeObjectId === object.id && !focus) return;
     state.activeObjectId = object.id;
+    if (object.kind === "table") state.lastTableId = object.id;
     state.events.dispatchEvent(new CustomEvent(OBJECT_CHANGE, { detail: focus }));
+  }
+
+  function selectedEntry(state, simple) {
+    const entry = state.openObjects.get(state.activeObjectId);
+    if (!simple || entry?.object.kind === "table") return entry;
+    return state.openObjects.get(state.lastTableId)
+      || Array.from(state.openObjects.values()).findLast(({ object }) => object.kind === "table");
+  }
+
+  function inMode(mountPane) {
+    return (context) => {
+      const { root, signal, state, expertMode } = context;
+      let view;
+      function mount(expert) {
+        view?.abort();
+        view = new AbortController();
+        root.replaceChildren();
+        mountPane({ ...context, simple: !expert, readSignal: signal,
+          signal: AbortSignal.any([signal, view.signal]) });
+      }
+      state.events.addEventListener(MODE_CHANGE, (event) => mount(event.detail), { signal });
+      mount(expertMode);
+    };
   }
 
   class ReadError extends Error {
@@ -81,7 +108,7 @@
   }
 
   function read(context, op, args, viewSignal = context.signal, clamped = false) {
-    const { connection, signal, setQueryStatus } = context;
+    const { connection, readSignal: signal, setQueryStatus } = context;
     // Finish requests on the lease in order. A pane change can discard a result
     // even when the backend still needs to finish the read.
     const result = (pendingReads.get(signal) || Promise.resolve()).then(async () => {
@@ -128,13 +155,14 @@
   }
 
   function mountTree(context) {
-    const { root, connection, state, signal } = context;
+    const { root, connection, state, signal, simple } = context;
     const tree = node("div", { class: "operational-tree" });
     const search = node("input", { type: "search", id: "operational-search", autocomplete: "off" });
     const status = notice();
-    const refresh = button("새로고침", load);
+    const refresh = button(simple ? "다시 시도" : "새로고침", load);
+    refresh.hidden = simple;
     const toolbar = node("div", { class: "operational-toolbar" });
-    toolbar.append(field("개체 이름 검색", search), refresh);
+    toolbar.append(field(simple ? "테이블 찾기" : "개체 이름 검색", search), refresh);
     root.append(toolbar, status, tree);
     let catalog;
 
@@ -155,22 +183,55 @@
       return item;
     }
 
-    function objectButton(object, title) {
-      const control = button(title, () => selectObject(state, object), { class: "operational-object" });
+    function objectButton(object, title, schema) {
+      const control = button(title, () => {
+        if (schema) {
+          for (const key of ["connection", "database", schema.id, `${schema.id}/tables`]) {
+            state.expandedNodes.add(key);
+          }
+        }
+        selectObject(state, object);
+      }, { class: "operational-object" });
       control.dataset.objectId = object.id;
       return control;
     }
 
     function updateSelection() {
+      const selected = selectedEntry(state, simple)?.object.id;
       for (const item of tree.querySelectorAll("[data-object-id]")) {
-        if (item.dataset.objectId === state.activeObjectId) item.setAttribute("aria-current", "true");
+        if (item.dataset.objectId === selected) item.setAttribute("aria-current", "true");
         else item.removeAttribute("aria-current");
       }
+    }
+
+    function paintTables(query) {
+      const names = new Map();
+      const tables = catalog.schemas.flatMap((schema) => schema.tables.map((object) => ({ schema, object })));
+      for (const { object } of tables) names.set(object.name, (names.get(object.name) || 0) + 1);
+      const matches = tables.filter(({ object }) => object.name.toLocaleLowerCase().includes(query));
+      matches.sort((a, b) => compareNames(a.object.name, b.object.name) || compareNames(a.schema.name, b.schema.name));
+      const list = node("ul", { class: "operational-table-list" });
+      for (const { schema, object } of matches) {
+        const item = node("li");
+        const control = objectButton(object, object.name, schema);
+        if (names.get(object.name) > 1) {
+          control.append(node("span", { class: "operational-table-schema" }, ` · ${schema.name}`));
+        }
+        item.append(control);
+        list.append(item);
+      }
+      tree.replaceChildren(list);
+      status.textContent = matches.length ? "" : query ? "일치하는 테이블이 없습니다." : "표시할 테이블이 없습니다.";
+      updateSelection();
     }
 
     function paint() {
       if (!catalog) return;
       const query = search.value.trim().toLocaleLowerCase();
+      if (simple) {
+        paintTables(query);
+        return;
+      }
       const database = node("div");
       let matches = 0;
       for (const schema of catalog.schemas) {
@@ -213,28 +274,83 @@
       status.textContent = "카탈로그를 불러오는 중입니다.";
       try {
         catalog = await read(context, "pg.tree", {});
+        if (simple) refresh.hidden = true;
         paint();
       } catch (error) {
         if (!signal.aborted) {
           status.textContent = error instanceof ReadError ? error.message : "카탈로그를 불러올 수 없습니다.";
+          refresh.hidden = false;
         }
       } finally {
         if (!signal.aborted) {
           refresh.disabled = false;
           tree.removeAttribute("aria-busy");
-          if (restoreFocus && document.activeElement === document.body) refresh.focus();
+          if (restoreFocus && refresh.hidden) search.focus();
+          else if (restoreFocus && document.activeElement === document.body) refresh.focus();
         }
       }
     }
 
     state.events.addEventListener(OBJECT_CHANGE, updateSelection, { signal });
     search.addEventListener("input", paint, { signal });
-    if (!state.operationalTreeInitialized) {
+    if (!simple) {
+      state.resolveSqlSource = resolveSqlSource;
+      signal.addEventListener("abort", () => {
+        if (state.resolveSqlSource === resolveSqlSource) delete state.resolveSqlSource;
+      }, { once: true });
+    }
+    if (!simple && !state.operationalTreeInitialized) {
       state.expandedNodes.add("connection");
       state.expandedNodes.add("database");
       state.operationalTreeInitialized = true;
     }
     load();
+
+    async function resolveSqlSource(relation, originSignal) {
+      const parts = /^([a-z_][a-z0-9_$]*)\.([a-z_][a-z0-9_$]*)$/.exec(relation);
+      const outside = "운영 카탈로그에서 등록된 원본 테이블을 찾을 수 없습니다.";
+      if (!parts || parts[0] !== relation) return outside;
+      const [, schemaName, tableName] = parts;
+      const readSignal = AbortSignal.any([signal, originSignal]);
+      const maskUnknown = "원본 테이블의 가림 정책을 확인할 수 없습니다.";
+      try {
+        const fresh = await read(context, "pg.tree", {}, readSignal);
+        const matches = fresh.schemas.filter((schema) => schema.name === schemaName).flatMap((schema) =>
+          [...schema.tables, ...schema.views].filter((object) => object.name === tableName)
+            .map((object) => ({ schema, object })));
+        if (matches.length > 1) return "일치하는 운영 카탈로그 개체가 여러 개입니다.";
+        const { schema, object } = matches[0] ?? {};
+        if (object?.kind !== "table" || object.schema !== schemaName
+            || typeof object.id !== "string" || !/^table:[1-9][0-9]{0,9}$/.test(object.id)) {
+          return outside;
+        }
+
+        // The admitted preview is the only catalog read that reports effective masks.
+        const args = { object_id: object.id };
+        const preview = await read(context, "pg.preview", { ...args, limit: 1 }, readSignal);
+        if (!Array.isArray(preview.masked_columns)) return maskUnknown;
+        if (preview.masked_columns.length) return "가림이 적용된 원본 테이블은 이 링크로 열 수 없습니다.";
+        const confirmed = await read(context, "pg.describe", args, readSignal);
+        if (confirmed.id !== object.id || confirmed.schema !== schemaName || confirmed.name !== tableName
+            || confirmed.kind !== object.kind || confirmed.catalog_kind !== object.catalog_kind) return outside;
+
+        return () => {
+          catalog = fresh;
+          search.value = "";
+          for (const key of ["connection", "database", schema.id, `${schema.id}/tables`]) state.expandedNodes.add(key);
+          paint();
+          const previouslyOpen = state.openObjects.get(object.id)?.object;
+          if (previouslyOpen && (previouslyOpen.schema !== schemaName || previouslyOpen.name !== tableName)) {
+            state.openObjects.delete(object.id);
+          }
+          selectObject(state, object, "object");
+        };
+      } catch (error) {
+        if (readSignal.aborted) return;
+        if (error.code === "invalid_mask" || error.code === "preview_unavailable") return maskUnknown;
+        return error instanceof ReadError ? error.message : "운영 카탈로그를 조회할 수 없습니다.";
+      }
+    }
   }
 
   function field(text, control) {
@@ -284,15 +400,15 @@
   }
 
   function mountDetails(context) {
-    const { root, state, signal } = context;
+    const { root, state, signal, simple } = context;
     let view;
 
     function render(focus) {
       view?.abort();
       root.replaceChildren();
-      const entry = state.openObjects.get(state.activeObjectId);
+      const entry = selectedEntry(state, simple);
       if (!entry) {
-        root.append(node("p", { tabindex: "-1" }, "트리에서 개체를 선택해 주세요."));
+        root.append(node("p", { tabindex: "-1" }, simple ? "테이블을 선택해 주세요." : "트리에서 개체를 선택해 주세요."));
         if (focus) root.firstElementChild.focus();
         return;
       }
@@ -300,6 +416,11 @@
       view = new AbortController();
       const viewSignal = AbortSignal.any([signal, view.signal]);
       const { object } = entry;
+      if (simple) {
+        root.append(node("h3", { class: "operational-object-heading" }, labelOf(object, true)));
+        mountSimplePreview(root, context, object, viewSignal);
+        return;
+      }
       const open = Array.from(state.openObjects, ([id, value]) => ({
         id, text: labelOf(value.object, true),
       }));
@@ -371,12 +492,17 @@
     return String(value);
   }
 
-  function displayTable(label, headers, rows) {
+  function displayTable(label, headers, rows, renderHeader) {
     const region = node("div", { class: "operational-table", role: "region", "aria-label": label, tabindex: "0" });
     const table = node("table", { "aria-label": label });
     const head = node("thead");
     const headings = node("tr");
-    for (const header of headers) headings.append(node("th", { scope: "col" }, header));
+    for (const header of headers) {
+      const cell = node("th", { scope: "col" });
+      if (renderHeader) renderHeader(cell, header);
+      else cell.textContent = header;
+      headings.append(cell);
+    }
     head.append(headings);
     const body = node("tbody");
     for (const values of rows) {
@@ -554,6 +680,94 @@
     root.append(exact, status);
   }
 
+  function previewTable(data, rows, masked, sort) {
+    return displayTable("데이터 미리보기", data.columns, rows.map((row) => data.columns.map((name) => {
+      if (masked.has(name)) return node("span", { class: "operational-masked" }, "가림");
+      return Object.hasOwn(row, name) && row[name] !== null ? row[name] : node("span", {}, "NULL");
+    })), (cell, name) => {
+      if (masked.has(name)) cell.textContent = `${name} (가림)`;
+      else if (sort) sort(cell, name);
+      else cell.textContent = name;
+    });
+  }
+
+  function mountSimplePreview(root, context, object, signal) {
+    const form = node("form", { class: "operational-preview-controls operational-simple-search", method: "post" });
+    const search = node("input", { type: "search", autocomplete: "off" });
+    form.append(field("데이터 검색", search), node("button", { type: "submit" }, "검색"));
+    const status = notice();
+    const result = node("div");
+    const failure = node("div");
+    const pager = node("div", { class: "operational-pager", role: "group", "aria-label": "데이터 페이지" });
+    let args = { object_id: object.id, offset: 0, search: "" };
+    let loading = false;
+    const prev = button("이전", () => load({ ...args, offset: Math.max(0, args.offset - DEFAULT_ROWS) }));
+    const next = button("다음", () => load({ ...args, offset: args.offset + DEFAULT_ROWS }));
+    prev.disabled = next.disabled = true;
+    pager.append(prev, next);
+    root.append(form, status, result, failure, pager);
+
+    async function load(request) {
+      if (loading || signal.aborted) return;
+      loading = true;
+      const previousStatus = status.textContent;
+      status.textContent = "데이터를 불러오는 중입니다.";
+      result.setAttribute("aria-busy", "true");
+      try {
+        const data = await read(context, "pg.simple_preview", request, signal);
+        args = { ...request, offset: data.offset };
+        const rows = data.rows.slice(0, DEFAULT_ROWS);
+        const masked = new Set(data.masked_columns);
+        const previouslyFocused = document.activeElement;
+        let focusedHeader;
+        result.replaceChildren();
+        if (data.columns.length) {
+          result.append(previewTable(data, rows, masked, (cell, name) => {
+            const sorted = args.sort_by === name;
+            const descending = sorted && args.descending;
+            if (sorted) cell.setAttribute("aria-sort", descending ? "descending" : "ascending");
+            const control = button(name, () => load({ ...args, offset: 0, sort_by: name, descending: sorted && !descending }),
+              { class: "operational-sort", "data-sort-by": name });
+            if (sorted) control.append(node("span", { "aria-hidden": "true" }, descending ? " ↓" : " ↑"));
+            if (previouslyFocused?.getAttribute("data-sort-by") === name) focusedHeader = control;
+            cell.append(control);
+          }));
+        }
+        focusedHeader?.focus();
+        failure.replaceChildren();
+        status.textContent = rows.length ? `${formatNumber.format(args.offset + 1)}–${formatNumber.format(args.offset + rows.length)}행`
+          : "표시할 행이 없습니다.";
+        prev.disabled = args.offset === 0;
+        next.disabled = !data.has_more;
+      } catch (error) {
+        if (signal.aborted) return;
+        status.textContent = previousStatus;
+        renderError(failure, error, () => load(request));
+      } finally {
+        if (!signal.aborted) {
+          loading = false;
+          result.removeAttribute("aria-busy");
+        }
+      }
+    }
+
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      if (loading) return;
+      const query = search.value.trim();
+      if (Array.from(query).length > MAX_SEARCH_LENGTH) {
+        failure.replaceChildren(notice(`검색어는 ${MAX_SEARCH_LENGTH}자까지 입력할 수 있습니다.`, "alert"));
+        return;
+      }
+      if (/[\p{C}\p{Z}]/u.test(query.replaceAll(" ", ""))) {
+        failure.replaceChildren(notice("검색어에 사용할 수 없는 문자가 있습니다.", "alert"));
+        return;
+      }
+      load({ ...args, offset: 0, search: query });
+    }, { signal });
+    load(args);
+  }
+
   function mountPreview(root, context, object, signal) {
     const form = node("form", { class: "operational-preview", method: "post" });
     const fields = node("fieldset", { class: "operational-preview-controls" });
@@ -623,13 +837,7 @@
         const cap = clamped || data.limit_reached || data.has_more;
         status.textContent = `${rows.length}행${cap ? " · 상한 도달" : ""}`;
         if (!rows.length) result.append(node("p", {}, "표시할 행이 없습니다."));
-        if (data.columns.length) {
-          const headers = data.columns.map((name) => masked.has(name) ? `${name} (가림)` : name);
-          result.append(displayTable("데이터 미리보기", headers, rows.map((row) => data.columns.map((name) => {
-            if (masked.has(name)) return node("span", { class: "operational-masked" }, "가림");
-            return Object.hasOwn(row, name) && row[name] !== null ? row[name] : node("span", {}, "NULL");
-          }))));
-        }
+        if (data.columns.length) result.append(previewTable(data, rows, masked));
       } catch (error) {
         if (signal.aborted) return;
         status.textContent = "";
@@ -684,5 +892,5 @@
     load({ object_id: object.id, limit: DEFAULT_ROWS });
   }
 
-  window.DBExplorer.registerPanes("operational", { tree: mountTree, details: mountDetails });
+  window.DBExplorer.registerPanes("operational", { tree: inMode(mountTree), details: inMode(mountDetails) });
 })();

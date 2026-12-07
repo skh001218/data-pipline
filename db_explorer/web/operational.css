@@ -52,6 +52,17 @@
   inline-size: 100%;
 }
 
+.operational-table-list {
+  margin: .25rem 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.operational-table-schema {
+  font-size: .8em;
+  font-weight: 400;
+}
+
 .operational-object {
   text-align: start;
   border-color: transparent;
@@ -118,6 +129,23 @@
   opacity: .65;
 }
 
+.operational-simple-search {
+  margin-block: .5rem;
+}
+
+.operational-simple-search button {
+  inline-size: auto;
+  margin: 0;
+}
+
+.operational-pager {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: .5rem;
+  margin-block-start: .5rem;
+}
+
 .operational-filters,
 .operational-facts {
   display: grid;
@@ -156,6 +184,18 @@
 .operational-table th {
   position: sticky;
   inset-block-start: 0;
+}
+
+.operational-sort {
+  min-block-size: 1.75rem;
+  margin: -.25rem;
+  border-color: transparent;
+  padding-inline: .25rem;
+  background: transparent;
+  text-align: start;
+  text-decoration: underline;
+  text-underline-offset: .15em;
+  overflow-wrap: anywhere;
 }
 
 #operational-section-panel pre {

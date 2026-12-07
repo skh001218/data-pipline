@@ -5,9 +5,10 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 from psycopg import sql
 
@@ -27,6 +28,8 @@ DBT_ROLE = "b5_dbt_candidate"
 DBT_SCHEMA = "t2_b5_data_convergence"
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DBT_PROJECT = PROJECT_ROOT / "dbt/b5_data_path"
+BUILD_SQL_FORMAT = "b5/dbt-build-sql/1"
+_MODEL_PATH = Path("b5_data_path/models") / f"{MART}.sql"
 DATA_HEAD_DDL = """
 CREATE TABLE b5_fixture.data_head (
     singleton integer PRIMARY KEY CHECK (singleton = 1),
@@ -51,6 +54,36 @@ def dbt_project_sha256():
     files = ("dbt_project.yml", "macros/b5_candidate_table.sql",
              "models/daily_event_totals.sql", "models/sources.yml")
     return _digest([(name, sha256((DBT_PROJECT / name).read_bytes()).hexdigest()) for name in files])
+
+
+def _compiled_dbt_sql(target):
+    report = json.loads((target / "run_results.json").read_bytes())
+    results = report["results"]
+    if len(results) != 1:
+        raise ValueError("B5 dbt invocation must contain one model result")
+    result = results[0]
+    if (result.get("unique_id") != f"model.b5_data_path.{MART}" or result.get("status") != "success"
+            or result.get("compiled") is not True or not isinstance(result.get("compiled_code"), str)):
+        raise ValueError("B5 dbt invocation lacks a successful compiled model result")
+    query = (target / "compiled" / _MODEL_PATH).read_bytes()
+    if not query.strip() or query != result["compiled_code"].encode("utf-8"):
+        raise ValueError("B5 compiled query differs from the successful dbt result")
+    return query, report["metadata"]
+
+
+def _capture_dbt_sql(run_target, compile_target, run_id, candidate_oid, project_sha256):
+    query, run = _compiled_dbt_sql(run_target)
+    recompiled, compile_result = _compiled_dbt_sql(compile_target)
+    if query not in (run_target / "run" / _MODEL_PATH).read_bytes():
+        raise ValueError("B5 compiled query is absent from the executed dbt statement")
+    if (query != recompiled or compile_result["dbt_version"] != run["dbt_version"]
+            or compile_result["invocation_id"] == run["invocation_id"]):
+        raise ValueError("B5 independent dbt compilation differs from the successful run")
+    return {"format": BUILD_SQL_FORMAT, "silver_run": run_id, "candidate_oid": candidate_oid,
+            "dbt_project_sha256": project_sha256, "dbt_version": run["dbt_version"],
+            "dbt_invocation_id": run["invocation_id"], "dbt_compile_invocation_id": compile_result["invocation_id"],
+            "recompiled_sql_sha256": sha256(recompiled).hexdigest(),
+            "sql": query.decode("utf-8"), "sql_sha256": sha256(query).hexdigest()}
 
 
 def approval_scope(source_bytes, policy_sha256):
@@ -85,8 +118,10 @@ class PostgresDataRefresh(BatchRefresh):
         if stage == "refresh_gold":
             silver = history["refresh_silver"][1]
             impact = history["compute_impact"][1]
-            self._materialize(tx, silver["silver_run"])
-            return self._read_candidate(tx, silver, impact)
+            evidence = self._materialize(tx, silver["silver_run"])
+            if evidence is not None:
+                evidence = {**evidence, "dbt_days": silver["dbt_days"], "affected_days": impact["days"]}
+            return self._read_candidate(tx, silver, impact, evidence)
         if stage in {"check_quality", "publish"}:
             silver = history["refresh_silver"][1]
             impact = history["compute_impact"][1]
@@ -95,7 +130,8 @@ class PostgresDataRefresh(BatchRefresh):
                 tx.connection.execute(sql.SQL("LOCK TABLE {} IN ACCESS SHARE MODE").format(
                     self._relation(silver["silver_run"])
                 ))
-            observed = self._read_candidate(tx, silver, impact)
+            evidence = candidate.get("build_sql")
+            observed = self._read_candidate(tx, silver, impact, evidence)
             if not observed["dbt_verified"] or observed != candidate:
                 if stage == "publish":
                     raise ValueError("B5 dbt candidate differs from the passed quality receipt")
@@ -103,6 +139,8 @@ class PostgresDataRefresh(BatchRefresh):
                         "reason": "dbt_candidate_mismatch"}
             result = super()._execute(tx, stage, context, history)
             if stage == "publish":
+                if evidence is not None:
+                    result["build_sql_sha256"] = _digest(evidence)
                 tx.execute("UPDATE {table}data_head SET silver_run_id = ? WHERE singleton = 1",
                            (silver["silver_run"],))
             return result
@@ -161,18 +199,31 @@ class PostgresDataRefresh(BatchRefresh):
     def _relation(run_id):
         return sql.Identifier(DBT_SCHEMA, "daily_" + run_id)
 
-    def _candidate_owner(self, tx, run_id):
+    def _candidate_identity(self, tx, run_id):
         return tx.connection.execute("""
-            SELECT pg_get_userbyid(c.relowner), c.relkind
+            SELECT pg_get_userbyid(c.relowner), c.relkind, c.oid
             FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
             WHERE n.nspname = %s AND c.relname = %s
         """, (DBT_SCHEMA, "daily_" + run_id)).fetchone()
 
     def _materialize(self, tx, run_id):
-        # dbt's separate transaction can survive a lost stage receipt. An existing
-        # table still has to pass the same ownership, metadata and full row checks.
-        if self._candidate_owner(tx, run_id) is not None:
-            return
+        if not re.fullmatch(r"[a-z0-9_]{1,40}", run_id):
+            raise ValueError("invalid B5 Silver run ID")
+        handoff = self.work / f"dbt-build-sql-{run_id}.json"
+        identity = self._candidate_identity(tx, run_id)
+        if identity is not None:
+            # dbt commits separately. Only reuse a successful capture for this
+            # exact relation when the refresh_gold transaction needs a retry.
+            try:
+                evidence = json.loads(_read_private(handoff))
+            except FileNotFoundError:
+                return None
+            if (identity == (DBT_ROLE, "r", evidence["candidate_oid"])
+                    and evidence["silver_run"] == run_id
+                    and evidence["dbt_project_sha256"] == dbt_project_sha256()):
+                return evidence
+            return None
+        project_sha256 = dbt_project_sha256()
         with self.postgres.connect(DBT_ROLE, verify_system=True), \
                 self.postgres.socket_host() as host, TemporaryDirectory(dir=self.work) as dirname:
             root = Path(dirname)
@@ -183,20 +234,34 @@ class PostgresDataRefresh(BatchRefresh):
             }}}}
             # JSON is valid YAML and keeps the generated profile free of shell substitution.
             (root / "profiles.yml").write_text(json.dumps(profile))
-            args = ["--no-use-colors", "--no-partial-parse", "--log-path", str(root / "logs"),
-                    "run", "--project-dir", str(DBT_PROJECT), "--profiles-dir", str(root),
-                    "--target-path", str(root / "target"), "--select", MART,
-                    "--vars", json.dumps({"b5_silver_run": run_id, "b5_convergence": True})]
-            subprocess.run(
-                [os.environ["ELP_B5_DBT_PYTHON"], "-B", "-c",
-                 "import sys; from dbt.cli.main import dbtRunner; "
-                 "sys.exit(0 if dbtRunner().invoke(sys.argv[1:]).success else 1)", *args],
-                check=True, timeout=60, cwd=root, pass_fds=(int(Path(host).name),),
-            )
+            runner = [os.environ["ELP_B5_DBT_PYTHON"], "-B", "-c",
+                      "import sys; from dbt.cli.main import dbtRunner; "
+                      "sys.exit(0 if dbtRunner().invoke(sys.argv[1:]).success else 1)"]
+            options = ["--project-dir", str(DBT_PROJECT), "--profiles-dir", str(root), "--select", MART,
+                       "--vars", json.dumps({"b5_silver_run": run_id, "b5_convergence": True})]
+            for command in ("compile", "run"):
+                subprocess.run(
+                    [*runner, "--no-use-colors", "--no-partial-parse", "--write-json",
+                     "--log-path", str(root / "logs"), command, "--target-path", str(root / command), *options],
+                    check=True, timeout=60, cwd=root, pass_fds=(int(Path(host).name),),
+                )
+            identity = self._candidate_identity(tx, run_id)
+            if identity is None or identity[:2] != (DBT_ROLE, "r") or dbt_project_sha256() != project_sha256:
+                raise ValueError("B5 successful dbt run lacks its pinned candidate table")
+            evidence = _capture_dbt_sql(root / "run", root / "compile", run_id, identity[2], project_sha256)
+            # Publish the private handoff atomically while the Gold head lock
+            # still serializes workers. Never promote artifacts from a failed run.
+            with NamedTemporaryFile(dir=root, delete=False) as stream:
+                stream.write(json.dumps(evidence).encode("utf-8"))
+                stream.flush()
+                os.fsync(stream.fileno())
+            Path(stream.name).replace(handoff)
+            return evidence
 
-    def _read_candidate(self, tx, silver, impact):
+    def _read_candidate(self, tx, silver, impact, evidence):
         run_id = silver["silver_run"]
-        if self._candidate_owner(tx, run_id) != (DBT_ROLE, "r"):
+        identity = self._candidate_identity(tx, run_id)
+        if identity is None or identity[:2] != (DBT_ROLE, "r"):
             raise ValueError("B5 dbt candidate must be a table owned by the candidate role")
         rows = tx.connection.execute(sql.SQL("""
             SELECT event_day::text, event_count, amount_minor_sum, config_sha256, refresh_run_id
@@ -209,10 +274,13 @@ class PostgresDataRefresh(BatchRefresh):
         # the previous dbt Silver run. Verify all dbt rows before trimming scope.
         verified = (candidate["status"] == "ready_offline" and rows == expected
                     and days <= set(silver["dbt_days"]))
-        return {**impact, "bronze": silver["bronze"], "status": candidate["status"],
+        result = {**impact, "bronze": silver["bronze"], "status": candidate["status"],
                 "reason": candidate["reason"], "dbt_verified": verified, "silver_run": run_id,
                 "retail_bronze": silver["retail_bronze"], "dbt_content_sha256": _digest(rows),
                 "rows": [list(row[:3]) for row in rows if row[0] in days]}
+        if evidence is not None and evidence["candidate_oid"] == identity[2]:
+            result["build_sql"] = evidence
+        return result
 
 
 def postgres_policy_sha256(retail, customer=None):
