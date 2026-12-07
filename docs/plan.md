@@ -1,7 +1,8 @@
-# 기획서 v21.11 — 이커머스 로그 데이터 플랫폼: 배치·실시간 수집, Slack 자연어 마트와 대시보드
+# 기획서 v21.12 — 이커머스 로그 데이터 플랫폼: 배치·실시간 수집, Slack 자연어 마트와 대시보드
 
 > 학습·포트폴리오 프로젝트. 이 문서는 **지금 진행 중이고 실제로 쓰는 기획만** 담은 정본 요약이다. 세부는 `docs/plan-detail/`의 현재 문서 8개에 있다(§10).
-> 기준일 2026-12-08. **v21.11: C1 전에 통합 설치 단계 I1~I3을 추가했다(D-34). 상시 저장소를 새 운영 DB(PostgreSQL)·bronze(Iceberg, 공용 카탈로그)·마트 DB(PostgreSQL)·실시간 마트(ClickHouse)로 정했다(D-33). 세부는 `integration.md`.** 직전 판: `docs/history/plan-v21.10.md`.
+> 기준일 2026-12-08. **v21.12: bronze(Iceberg)는 배치와 실시간을 따로 저장한다(D-35). 테이블마다 쓰는 카탈로그는 하나이고, 다른 쪽은 읽기만 한다. 공용 카탈로그 통일은 C1(관리형 Lakehouse 카탈로그)로 미룬다.** 직전 판: `docs/history/plan-v21.11.md`.
+> v21.11: C1 전에 통합 설치 단계 I1~I3을 추가했다(D-34). 상시 저장소를 새 운영 DB(PostgreSQL)·bronze(Iceberg, 공용 카탈로그)·마트 DB(PostgreSQL)·실시간 마트(ClickHouse)로 정했다(D-33). 세부는 `integration.md`.** 직전 판: `docs/history/plan-v21.10.md`.
 > v21.10: 개발봇 결과로 실시간 상태를 갱신했다. R3(AC-R04·05, D-29·D-30 기준)·R4(AC-R06)·R5(AC-R07·08) 격리 시험 통과, R6 개발 중.** 직전 판: `docs/history/plan-v21.9.md`.
 > v21.9: Hermes 봇 LLM을 정했다(D-32: `openai-codex`, 본인 계정, `gpt-6.2-sol` medium, 본인만 사용, 고정 요청 반복 허용). U-05 해결. L5 실제 평가의 남은 조건은 약관 확인과 전용 프로필 로그인뿐이다.** 직전 판: `docs/history/plan-v21.8.md`.
 > v21.8: 진행 상태를 ① 개발 ② 격리 시험 ③ 실제 환경 검증 세 칸으로 나눴다(D-31). "개발 완료"와 "단계 통과"가 섞여 보이던 문제를 고쳤다.** 직전 판: `docs/history/plan-v21.7.md`.
@@ -57,7 +58,7 @@ Slack 요청 → Hermes 봇(LLM) 초안 → 재질문 → elp 도구 자동 검�
 | 서빙 | MetricFlow, Hermes 봇(Hermes Slack 연결, Socket Mode), elp 도구 계층 | — | 잠정·확정 표시 |
 | 자연어 설계 | Hermes 봇(로컬 구독 / 클라우드 API / 시험용 가짜 LLM) + elp 도구 계층 | 승인된 소스 설정·SQL 해시 | — |
 
-**로컬 통합 묶음(`integration.md`, D-33)**: 운영 DB(새 PostgreSQL) · bronze(Iceberg, 배치·실시간 공용 카탈로그) · 마트 DB(새 PostgreSQL: silver·gold·ctl) · 실시간 마트(ClickHouse + Redis)를 하나의 Docker 묶음으로 올린다.
+**로컬 통합 묶음(`integration.md`, D-33)**: 운영 DB(새 PostgreSQL) · bronze(Iceberg, 배치·실시간 따로 저장, D-35) · 마트 DB(새 PostgreSQL: silver·gold·ctl) · 실시간 마트(ClickHouse + Redis)를 하나의 Docker 묶음으로 올린다.
 
 **클라우드(GCP 관리형, `cloud.md`)**: Cloud SQL, Cloud Run, Cloud Composer, Cloud Storage + Lakehouse 카탈로그(Iceberg), BigQuery, Managed Service for Apache Kafka(+Schema Registry), 관리형 Flink(BigQuery Engine for Apache Flink, 상태 확인 필요), ClickHouse Cloud, Memorystore, Secret Manager. 인프라는 Terraform으로 만들고 지운다.
 
@@ -153,7 +154,7 @@ R0 → R1 → R2 → R3 → R4 ───────┴─▶ R5 → R6 ──�
 | R4 저장·장애 복구 | 장애 지점 ①②③ 재시작 결과 = 장애 없는 결과, 지연 기록 | AC-R06·09 |
 | R5 레이크 합류 | bronze 정확히 한 번, 확정값 = 배치 계산, 차이는 `late`로 설명 | AC-R07·08, AC-B14 |
 | R6 Slack 조회 | 실시간 조회 = ClickHouse 직접 조회, 잠정·확정 표시 | AC-R10 |
-| I1 묶음 기동 | 빈 환경에서 한 번에 기동, 첫 적재 = 원천, 배치·실시간 공용 bronze 카탈로그 | integration §4 |
+| I1 묶음 기동 | 빈 환경에서 한 번에 기동, 첫 적재 = 원천, bronze 테이블마다 쓰는 쪽 하나, 배치가 읽은 실시간 bronze = 실시간이 쓴 값 | integration §4 |
 | I2 종단 시험 | 실제 시계로 배치·자연어·실시간·DB 탐색 경로 결과 = 독립 대조값, 지연 기록, 승인 전 실행 0 | integration §4 |
 | I3 연속 운영·설치 재현 | 하루 운영 중 갱신 누락 0, 장애 뒤 결과 동일, 디스크 증가율 기록, 새 환경 재현 | integration §4 |
 | C1 기반 + 배치 | 로컬과 결과 같음(또는 차이 원인 기록), 잔여 자원 0 | cloud §5 |
@@ -218,7 +219,8 @@ R0 → R1 → R2 → R3 → R4 ───────┴─▶ R5 → R6 ──�
 | D-29 | 늦은 이벤트는 **창마다 따로** 판단한다. 한 이벤트가 1분 창에는 늦었고 5분 창은 아직 열려 있으면, 1분 마트에서는 빼고(`late`) 5분 마트에는 넣는다. 이벤트 분류는 창별로 기록한다 | 2026-12-01 사용자 | U-15 |
 | D-30 | `rt.top_products_5m`은 **구매 건수**로 순위를 매긴다. 동점이면 `product_id` 오름차순 | 2026-12-01 사용자 | U-16 |
 | D-31 | 진행 상태는 ① 개발(main 반영) ② 격리 시험 ③ 실제 환경 검증 세 칸으로 적는다. 단계의 최종 통과는 ③이다. 데브 보고도 같은 칸으로 한다 | 2026-12-01 사용자 | 새 |
-| D-33 | 로컬 상시 저장소는 하나의 Docker 묶음에 둔다: **운영 DB(새 PostgreSQL, 데모 원천)**, **bronze(Iceberg, 볼륨 + 배치·실시간 공용 카탈로그)**, **마트 DB(새 PostgreSQL: silver·gold·ctl)**, **실시간 마트(ClickHouse + Redis)**. 기존 `elp-stage0`·`elp-p1-environment` 컨테이너는 분리·유지 | 2026-12-08 사용자 | 새 |
+| D-35 | bronze(Iceberg)는 **배치와 실시간을 따로 저장**한다. 배치 bronze는 배치 카탈로그(현재 `SqlCatalog`)·`lake/batch`, 실시간 bronze는 Flink 카탈로그(현재 `HadoopCatalog`)·`lake/realtime`. **테이블마다 쓰는 쪽은 하나**, 다른 쪽(다음 날 확정 배치 등)은 읽기만 한다. 공용 카탈로그 통일은 C1에서 관리형 Lakehouse 카탈로그로 옮길 때 한다 | 2026-12-08 사용자 | 새 |
+| D-33 | 로컬 상시 저장소는 하나의 Docker 묶음에 둔다: **운영 DB(새 PostgreSQL, 데모 원천)**, **bronze(Iceberg, 볼륨; 배치·실시간 따로 저장은 D-35)**, **마트 DB(새 PostgreSQL: silver·gold·ctl)**, **실시간 마트(ClickHouse + Redis)**. 기존 `elp-stage0`·`elp-p1-environment` 컨테이너는 분리·유지 | 2026-12-08 사용자 | 새 |
 | D-34 | B·L·R 다음, C 앞에 **통합 설치 단계 I1~I3**을 둔다. I3 관찰 기간은 하루. Kafka 7일·ClickHouse 30일 보관(제안값), 담당은 데브(묶음 총괄·배치·자연어)와 개발봇(실시간·DB 탐색) | 2026-12-08 사용자 | 새 |
 | D-32 | Hermes 봇의 LLM: 제공자 `openai-codex`(사용자 본인 ChatGPT/Codex 구독 계정, OAuth 로그인), 모델 `gpt-6.2-sol`, 생각 수준 medium. 자연어 기능 사용자는 현재 본인 1명. 고정 시험 요청(L5 30건)은 구독 한도 안에서 반복 실행해도 된다(추가 과금 없음). 클라우드(C3)는 D-06에 따라 API 과금으로 별도 결정 | 2026-12-02 사용자 | U-05(#17) |
 | D-21 | 정본에는 현재 진행 중이고 쓰는 기획만 둔다. 지난 기획은 `docs/history/`로 옮긴다 | 2026-12-01 사용자 | 새 |
@@ -279,6 +281,7 @@ R0 → R1 → R2 → R3 → R4 ───────┴─▶ R5 → R6 ──�
 | 클라우드를 GCP 관리형 대응표로 다시 씀(C1~C3, Terraform 포함) | 사용자 결정 D-18, Terraform 누락 보완 |
 | LLM: 클라우드에서만 API 과금 허용(AC-L03, L1 수정) | 사용자 결정 D-06 |
 | 제외 범위에서 "초 단위 스트리밍"을 뺌. 장비 한계를 설계 제약에서 뺌 | D-15, D-17 |
+| (v21.12) bronze 배치·실시간 따로 저장(D-35), I1 조건 수정 | 공용 카탈로그 통일이 가장 큰 위험(데브·개발봇 공통 의견). 두 원본은 다른 테이블이고 격리 시험(R5-B5 같은 예약 실행)을 통과한 구조 |
 | (v21.11) 통합 설치 단계 I1~I3 추가(D-34), 상시 저장소 결정(D-33), `integration.md` 신설 | 사용자 결정: 서비스가 처음부터 끝까지 도는지 C1 전에 확인 |
 | (v21.10) §4 실시간 R0~R6 상태, realtime §14.1 | 사용자 지적: 개발봇이 R3·R4 격리 시험 완료라고 함 |
 | (v21.9) D-32 Hermes 봇 LLM 결정, U-05 해결, §4 L5, nl §11.1 | 사용자 결정 |
