@@ -1,5 +1,7 @@
 """Allowlisted explorer reads on a live user-owned lease, never arbitrary SQL."""
-from db_explorer.admission import Rejected
+from contextlib import contextmanager, nullcontext
+
+from db_explorer.admission import Rejected, current_source_scope
 
 
 _PG = {'pg.tree': 'tree', 'pg.describe': 'describe', 'pg.definition': 'definition',
@@ -19,7 +21,6 @@ _RT = {'rt.list': 'list_marts', 'rt.latest': 'latest_windows', 'rt.preview': 'pr
 _PREVIEW_OPTIONS = {'offset', 'search', 'limit', 'sort_by', 'descending', 'filters'}
 
 
-
 def build_masks(registry, configured_masks):
     if type(configured_masks) is not list:
         raise ValueError('masks must be an array')
@@ -37,12 +38,65 @@ def build_masks(registry, configured_masks):
     return masks
 
 
-def build_reader(registry, configured_masks, artifacts=None, *, ddl_history=None):
+def _in_scope(obj, tables):
+    return (obj.get('kind') == 'table' and obj.get('catalog_kind') in ('r', 'p')
+            and (obj.get('schema'), obj.get('name')) in tables)
+
+
+def _scoped_tree(tree, tables):
+    schemas = []
+    for schema in tree['schemas']:
+        selected = [obj for obj in schema['tables']
+                    if obj.get('schema') == schema['name'] and _in_scope(obj, tables)]
+        if selected:
+            groups = {'tables': selected, 'views': [], 'functions': [], 'procedures': []}
+            schemas.append({'id': schema['id'], 'name': schema['name'], **groups,
+                            'counts': {group: len(objects) for group, objects in groups.items()}})
+    return {'database': tree['database'], 'schemas': schemas}
+
+
+@contextmanager
+def _scoped_object(pg, connection, op, object_id, tables):
+    from psycopg import Error, sql
+    from db_explorer.postgres import PostgresConnectionError, _failure_reason
+
+    # Keep identity checks and the catalog operation in one transaction. Row
+    # reads keep their table locks until the final check and use live snapshots.
+    reads_rows = op in {'pg.preview', 'pg.simple_preview', 'pg.exact_count'}
+    try:
+        with pg._cursor(connection) as cursor:
+            if reads_rows:
+                cursor.execute('SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ ONLY')
+            else:
+                cursor.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY')
+            obj = pg._object(cursor, object_id)
+            if not _in_scope(obj, tables):
+                raise Rejected('object_not_found')
+            if op == 'pg.exact_count' and obj['catalog_kind'] == 'r':
+                # Keep the verified table locked before exact_count resolves the ID again.
+                relation = sql.Identifier(obj['schema'], obj['name'])
+                cursor.execute(sql.SQL('LOCK TABLE ONLY {} IN ACCESS SHARE MODE').format(relation))
+                if pg._object(cursor, object_id) != obj:
+                    raise Rejected('object_changed')
+            yield obj
+            if reads_rows and pg._object(cursor, object_id) != obj:
+                raise Rejected('object_changed')
+    except Error as error:
+        raise PostgresConnectionError(_failure_reason(error, opening=False)) from None
+
+
+def build_reader(registry, configured_masks, artifacts=None, *, ddl_history=None, current_scope=None):
+    """Apply the same live source callback as admission when source-only mode is enabled."""
     masks = build_masks(registry, configured_masks)
 
     def read(target, handle, op, args):
         from db_explorer.postgres import PostgresConnectionError
 
+        tables = None
+        if current_scope is not None and target.tab == 'operational':
+            tables = current_source_scope(current_scope).get(target.id)
+            if not tables:
+                raise Rejected('object_not_found')
         if op in _PG and target.tab == 'operational' and target.engine == 'postgresql':
             from db_explorer import pg_catalog as pg
 
@@ -53,28 +107,43 @@ def build_reader(registry, configured_masks, artifacts=None, *, ddl_history=None
                 raise Rejected('invalid_request')
             connection = handle.connection
             try:
-                if op in _PG_PREVIEW_ARGS:
-                    rules = masks.get(target.id, {})
+                if op == 'pg.tree':
+                    tree = pg.tree(connection)
+                    return tree if tables is None else _scoped_tree(tree, tables)
+                check = (nullcontext() if tables is None else
+                         _scoped_object(pg, connection, op, args['object_id'], tables))
+                with check as scoped_object:
+                    if op in _PG_PREVIEW_ARGS:
+                        rules = masks.get(target.id, {})
 
-                    def mask_for(obj):
-                        # A view can alias a masked source column; no evidence of its lineage here.
-                        if obj['kind'] == 'view' and rules:
-                            raise Rejected('preview_unavailable')
-                        return rules.get((obj.get('schema'), obj.get('name')), ())
+                        def mask_for(obj):
+                            if scoped_object is not None and obj != scoped_object:
+                                raise Rejected('object_changed')
+                            # A view can alias a masked source column.
+                            if obj['kind'] == 'view' and rules:
+                                raise Rejected('preview_unavailable')
+                            return rules.get((obj.get('schema'), obj.get('name')), ())
 
-                    return getattr(pg, _PG[op])(
-                        connection, masked_columns=(), mask_for=mask_for, **args,
-                    )
-                if op == 'pg.definition':
-                    def applied_history(schema, table):
-                        if ddl_history is not None:
-                            return ddl_history(target.id, schema, table)
-                        # No registered provenance: never pass reconstruction off as original.
-                        return {'source': 'registered_table_ddl', 'status': 'missing',
-                                'original': None, 'changes': []}
+                        return getattr(pg, _PG[op])(connection, masked_columns=(), mask_for=mask_for, **args)
+                    if op == 'pg.definition':
+                        def applied_history(schema, table):
+                            if ddl_history is not None:
+                                return ddl_history(target.id, schema, table)
+                            # No registered provenance: never pass reconstruction off as original.
+                            return {'source': 'registered_table_ddl', 'status': 'missing',
+                                    'original': None, 'changes': []}
 
-                    return pg.definition(connection, table_history=applied_history, **args)
-                return getattr(pg, _PG[op])(connection, **args)
+                        return pg.definition(connection, table_history=applied_history, **args)
+                    result = getattr(pg, _PG[op])(connection, **args)
+                    if tables is not None and op == 'pg.relationships':
+                        return {direction: [
+                            edge for edge in result[direction]
+                            if all((edge[end]['schema'], edge[end]['name']) in tables for end in ('source', 'target'))
+                        ] for direction in ('incoming', 'outgoing')} | {'references': []}
+                    if tables is not None and op == 'pg.describe':
+                        # Structured relationships above enforce scope for both endpoints.
+                        return {**result, 'constraints': [row for row in result['constraints'] if row['kind'] != 'f']}
+                    return result
             except pg.CatalogRequestError as error:
                 raise Rejected(error.reason) from None
             except PostgresConnectionError as error:

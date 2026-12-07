@@ -148,6 +148,7 @@ def verify(stage, *, realtime):
     from custom_sql_fixture import APPROVED_SQL as SAMPLE_SQL, CROSS_SQL, build_custom_sql_fixture  # pyright: ignore[reportMissingImports]
 
     primary = SAMPLE_SQL.replace(b'\r\n', b'\n')
+    verify_source = os.environ.get('DBX_VERIFY_SOURCE_WIZARD') == '1'
     verify_ddl = os.environ.get('DBX_VERIFY_TABLE_DDL') == '1'
     verify_query = os.environ.get('DBX_VERIFY_BATCH_QUERY') == '1'
     verify_rt_query = realtime and os.environ.get('DBX_VERIFY_REALTIME_QUERY') == '1'
@@ -210,7 +211,7 @@ marts:
         connections.append({'id': 'realtime', 'name': 'Realtime fixture', 'engine': 'clickhouse', 'tab': 'mart',
                             'host': 'clickhouse-fixture', 'port': 8123, 'database': 'rt', 'tls': 'disable'})
         pins['db-realtime'] = network + '.10'
-    stage.joinpath('install.json').write_text(json.dumps({'admin_email': ADMIN, 'mail': {
+    stage.joinpath('install.json').write_text(json.dumps({'admin_email': ADMIN, 'source_wizard': verify_source, 'mail': {
         'provider': 'smtp', 'from_email': 'sender@fixture.test', 'smtp_host': 'sink',
         'smtp_security': 'tls', 'smtp_port': 4465}, 'connections': connections,
         'masks': [{'connection': 'source', 'schema': 'public', 'table': 'items', 'columns': ['private_note']},
@@ -242,7 +243,8 @@ marts:
                'networks': {'databases': {'ipv4_address': pins['db-source']}}, 'volumes': [fixture_mount],
                'command': ['sh', '-ec', 'install -o postgres -m 600 /fixture/key.pem /tmp/key.pem; '
                            'install -o postgres -m 644 /fixture/cert.pem /tmp/cert.pem; '
-                           'exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/tmp/cert.pem -c ssl_key_file=/tmp/key.pem']},
+                           'exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/tmp/cert.pem -c ssl_key_file=/tmp/key.pem'
+                           + (' -c wal_level=logical' if verify_source else '')]},
         'sink': {'image': 'python:3.13.13-slim', 'pull_policy': 'never',
                  'networks': {'databases': {'ipv4_address': pins['mail']}},
                  'volumes': [fixture_mount, f'{stage / "capture"}:/capture', f'{__file__}:/fixture_sink.py:ro'],
@@ -319,6 +321,20 @@ marts:
             GRANT SELECT ON ALL TABLES IN SCHEMA ctl TO fixture_reader;
             {b5_rows}
         """)
+        if verify_source:
+            compose('exec', '-T', 'pg', 'psql', '-U', 'postgres', '-v', 'ON_ERROR_STOP=1', payload=f"""
+                CREATE SCHEMA u4c;
+                CREATE TABLE u4c.orders (id int PRIMARY KEY, created_at timestamptz NOT NULL);
+                INSERT INTO u4c.orders VALUES (1, '2026-12-01 00:00:00Z'), (2, '2026-12-02 00:00:00Z');
+                CREATE TABLE u4c.refunds (id int PRIMARY KEY);
+                INSERT INTO u4c.refunds VALUES (1);
+                GRANT USAGE ON SCHEMA u4c TO fixture_reader;
+                GRANT SELECT ON u4c.orders, u4c.refunds TO fixture_reader;
+                CREATE ROLE fixture_collector LOGIN REPLICATION PASSWORD '{secret}';
+                GRANT USAGE ON SCHEMA u4c TO fixture_collector;
+                GRANT SELECT ON u4c.orders, u4c.refunds TO fixture_collector;
+                CREATE PUBLICATION u4c_orders FOR TABLE u4c.orders;
+            """)
         def clickhouse(sql):
             return compose('exec', '-T', 'clickhouse-fixture', 'sh', '-ec',
                            'exec clickhouse-client --user "$CLICKHOUSE_USER" --password "$CLICKHOUSE_PASSWORD" --multiquery',
@@ -352,7 +368,7 @@ marts:
                 with response:
                     return response.status, json.load(response)
             return request, jar
-        admin, _ = client()
+        admin, admin_cookies = client()
         reader, reader_cookies = client()
         assert retry(lambda: admin('/healthz')) == (200, {'status': 'ok'})
         def login(request, email):
@@ -366,6 +382,52 @@ marts:
         a = login(admin, ADMIN)
         assert admin('/api/admin/users', {'email': READER, 'action': 'add'}, a)[0] == 200
         r = login(reader, READER)
+        if verify_source:
+            browser = os.environ['DBX_VERIFY_BROWSER_PYTHON']
+            source_count = int(compose('exec', '-T', 'pg', 'psql', '-U', 'postgres', '-At', '-c',
+                                       'SELECT count(*) FROM u4c.orders').stdout.strip())
+            hidden_oid = compose('exec', '-T', 'pg', 'psql', '-U', 'postgres', '-At', '-c',
+                                 "SELECT 'public.items'::regclass::oid").stdout.strip()
+            wal, writer, reader_writes, reader_replication = compose(
+                'exec', '-T', 'pg', 'psql', '-U', 'postgres', '-At', '-c',
+                "SELECT current_setting('wal_level'), has_table_privilege('fixture_writer','public.items','INSERT'), "
+                "has_table_privilege('fixture_reader','u4c.orders','INSERT,UPDATE,DELETE,TRUNCATE'), "
+                "(SELECT rolreplication FROM pg_roles WHERE rolname='fixture_reader')",
+            ).stdout.strip().split('|')
+            assert (writer, reader_writes) == ('t', 'f')
+            published = compose('exec', '-T', 'pg', 'psql', '-U', 'postgres', '-At', '-c',
+                                "SELECT tablename FROM pg_publication_tables WHERE pubname='u4c_orders'"
+                                " AND schemaname='u4c'").stdout.splitlines()
+            replicates = compose('exec', '-T', 'pg', 'psql', '-U', 'postgres', '-At', '-c',
+                                 "SELECT rolreplication FROM pg_roles WHERE rolname='fixture_collector'").stdout.strip()
+            assert wal == 'logical' and replicates == 't' and published == ['orders']
+            subprocess.run([browser, '-B', str(ROOT / 'db_explorer/verify_source_wizard_browser.py'), str(cert)],
+                           input=json.dumps({'url': url, 'password': secret, 'count': source_count,
+                                             'wal': wal, 'reader_replication': reader_replication == 't',
+                                             'published': published,
+                                             'hidden_id': f'table:{hidden_oid}', 'reader_csrf': r, 'admin_csrf': a,
+                                             'admin_actor': ADMIN,
+                                             'admin': {cookie.name: cookie.value for cookie in admin_cookies},
+                                             'reader': {cookie.name: cookie.value for cookie in reader_cookies}}),
+                           text=True, check=True, timeout=85)
+            # The existing baseline exercises legacy admission separately. This
+            # scenario intentionally keeps the wizard scope enabled throughout.
+            assert secret not in compose('logs', '--no-color').stdout
+            scan = """from pathlib import Path
+import os, sys
+secret = sys.stdin.buffer.read()
+state = Path(os.environ['DB_EXPLORER_STATE_DIR'])
+assert (state / 'sources.sqlite3').is_file()
+assert all(secret not in path.read_bytes() for path in state.rglob('*') if path.is_file())
+assert len(list((state / 'source-loads').glob('*/silver.sqlite'))) == 2
+"""
+            compose('exec', '-T', 'db-explorer', 'python', '-c', scan, payload=secret)
+            assert compose('exec', '-T', 'pg', 'psql', '-U', 'postgres', '-At', '-c',
+                           'SELECT count(*) FROM b5_fixture.gold').stdout.strip() == '2'
+            assert compose('exec', '-T', 'pg', 'psql', '-U', 'postgres', '-At', '-c',
+                           'SELECT count(*) FROM pg_replication_slots').stdout.strip() == '0'
+            print('PASS U4c: no plaintext credential in temporary state or logs; first-load files and fixture mart remain.', flush=True)
+            return
         def connect(request, csrf, username, id='source'):
             return request('/api/explorer/connect', {'id': id, 'username': username, 'password': secret}, csrf)
         assert connect(admin, a, 'fixture_reader')[0] == 403

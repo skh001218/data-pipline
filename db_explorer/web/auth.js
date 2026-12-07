@@ -30,6 +30,32 @@
   let enteringCode = false;
   let timer;
   let busy = false;
+  let sourceWizard = null;
+  const sourcePanel = byId("admin-source-panel");
+
+  function clearSourceWizard() {
+    sourceWizard?.destroy();
+    sourceWizard = null;
+  }
+
+  sourcePanel?.addEventListener("toggle", () => {
+    if (!sourcePanel.open || !isAdmin()) {
+      clearSourceWizard();
+      return;
+    }
+    if (sourceWizard) return;
+    const actor = session.user.email;
+    sourceWizard = window.DBExplorerSourceWizard?.mount(byId("admin-source-wizard"), {
+      administrator: true,
+      request(path, init = {}) {
+        // The server verifies the current administrator independently.
+        if (!isAdmin() || session.user.email !== actor) throw new Error("세션이 만료되었습니다.");
+        const headers = new Headers(init.headers);
+        if (init.method === "POST") headers.set("X-CSRF-Token", session.csrf);
+        return fetch(path, { ...init, headers, credentials: "same-origin", cache: "no-store", redirect: "error" });
+      },
+    });
+  });
 
   function isAdmin() {
     return session.user?.role === "admin";
@@ -112,6 +138,10 @@
   function showSession(nextSession) {
     const previousUser = session.user?.email;
     session = nextSession;
+    if (!isAdmin() || previousUser !== session.user?.email) {
+      clearSourceWizard();
+      if (sourcePanel) sourcePanel.open = false;
+    }
     loginView.hidden = Boolean(session.user);
     sessionView.hidden = !session.user;
     adminView.hidden = !isAdmin();
