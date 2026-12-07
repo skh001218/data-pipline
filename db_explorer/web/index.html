@@ -13,6 +13,8 @@
     <script src="/assets/marts.js" defer></script>
     <script src="/assets/slack_users.js" defer></script>
     <script src="/assets/auth.js" defer></script>
+    <script src="/assets/source_wizard.js" defer></script>
+    <link rel="stylesheet" href="/assets/source_wizard.css">
     <link rel="stylesheet" href="/assets/app.css">
     <link rel="stylesheet" href="/assets/explorer.css">
     <link rel="stylesheet" href="/assets/operational.css">
@@ -93,6 +95,10 @@
         <div id="explorer-root" hidden></div>
 
         <div class="admin-view" id="admin-view" hidden>
+          <details id="admin-source-panel">
+            <summary>소스 연결</summary>
+            <div id="admin-source-wizard"></div>
+          </details>
           <div class="session-header">
             <h2>이용자 관리</h2>
             <button id="refresh-admin" type="button">관리 정보 새로고침</button>

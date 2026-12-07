@@ -14,9 +14,10 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 from db_explorer.admission import MAX_QUERY_LENGTH
-from db_explorer.http_auth import AuthAPI, SLACK_USER_ROUTES
+from db_explorer.http_auth import AuthAPI, SLACK_USER_ROUTES, SOURCE_POST_ROUTES
 from db_explorer.relay_connector import relay_connector
 from db_explorer.runtime_auth import configured_auth
+from db_explorer.source_transport import source_connector
 
 
 ASSETS = {
@@ -24,6 +25,8 @@ ASSETS = {
     '/assets/app.css': ('app.css', 'text/css; charset=utf-8'),
     '/assets/theme.js': ('theme.js', 'text/javascript; charset=utf-8'),
     '/assets/auth.js': ('auth.js', 'text/javascript; charset=utf-8'),
+    '/assets/source_wizard.js': ('source_wizard.js', 'text/javascript; charset=utf-8'),
+    '/assets/source_wizard.css': ('source_wizard.css', 'text/css; charset=utf-8'),
     '/assets/explorer.js': ('explorer.js', 'text/javascript; charset=utf-8'),
     '/assets/explorer.css': ('explorer.css', 'text/css; charset=utf-8'),
     '/assets/operational.js': ('operational.js', 'text/javascript; charset=utf-8'),
@@ -129,7 +132,7 @@ def handler_for(web_root, auth_api: AuthAPI | None = None):
 
         def do_POST(self):
             self.close_connection = True
-            if self.path not in SLACK_USER_ROUTES and self.path not in ('/api/auth/request', '/api/auth/verify', '/api/auth/logout',
+            if self.path not in SLACK_USER_ROUTES | SOURCE_POST_ROUTES and self.path not in ('/api/auth/request', '/api/auth/verify', '/api/auth/logout',
                                  '/api/admin/users', '/api/explorer/connect', '/api/explorer/read', _QUERY):
                 self._respond(405, 'application/json', b'{"error":"not_available"}\n')
                 return
@@ -261,6 +264,7 @@ def main():
     mail_relay = Path(egress) / 'mail.sock' if egress else None
     with configured_auth(os.environ.get('DB_EXPLORER_CONFIG'), os.environ.get('DB_EXPLORER_STATE_DIR'),
                          connector=relay_connector(egress) if egress else None,
+                         collection_connector=source_connector(egress) if egress else None,
                          artifact_root=os.environ.get('DB_EXPLORER_ARTIFACT_ROOT'),
                          ddl_root=os.environ.get('DB_EXPLORER_DDL_ROOT'),
                          mail_relay=mail_relay, require_mail_relay=True) as api:

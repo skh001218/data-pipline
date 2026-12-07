@@ -10,6 +10,10 @@ _CSRF = '__Host-explorer-csrf'
 _TOKEN = re.compile(r'[A-Za-z0-9_-]{32,128}')
 _POST_ROUTES = {'/api/auth/request', '/api/auth/verify', '/api/auth/logout', '/api/admin/users'}
 SLACK_USER_ROUTES = frozenset({'/api/slack-users', '/api/slack-users/lookup'})
+SOURCE_POST_ROUTES = frozenset('/api/admin/sources/' + name for name in (
+    'probe', 'discover', 'inspect', 'validate', 'connect', 'change',
+))
+_SOURCE_READ = re.compile(r'/api/admin/sources(?:/(?:history|job)/[A-Za-z0-9_-]{1,64})?')
 
 
 def _cookie(name, value):
@@ -36,11 +40,12 @@ def _valid_csrf(csrf, headers):
 
 
 class AuthAPI:
-    def __init__(self, store=None, enqueue=None, connections=(), admission=None, *, slack_users=None):
+    def __init__(self, store=None, enqueue=None, connections=(), admission=None, *, slack_users=None, source_admin=None):
         self.store = store
         self.enqueue = enqueue
         self.admission = admission
         self.slack_users = slack_users
+        self.source_admin = source_admin
         # Never project extra configuration fields, even when the install config grows.
         self.connections = tuple({key: row[key] for key in ('id', 'name', 'engine', 'host', 'port', 'database')}
                                  for row in connections)
@@ -66,6 +71,22 @@ class AuthAPI:
                 return 503, {'error': 'not_configured'}, []
             status, data = self.slack_users(method, route, session['email'], payload)
             return status, data, []
+        if _SOURCE_READ.fullmatch(route) or route in SOURCE_POST_ROUTES:
+            # No credentials or catalogue operations reach the wizard before
+            # the installation administrator and request intent are verified.
+            if not session or session.get('role') != 'admin':
+                return 403, {'error': 'forbidden'}, []
+            if method == 'POST' and not _valid_csrf(csrf, headers):
+                return 403, {'error': 'csrf'}, []
+            if (not (method == 'GET' and _SOURCE_READ.fullmatch(route))
+                    and not (method == 'POST' and route in SOURCE_POST_ROUTES)):
+                return 405, {'error': 'not_available'}, []
+            if method == 'POST' and type(payload) is not dict:
+                return 400, {'error': 'invalid_request'}, []
+            if self.source_admin is None:
+                return 503, {'error': 'not_configured'}, []
+            status, body = self.source_admin(method, route, session['email'], token, payload)
+            return status, body, []
         if route.startswith('/api/explorer/'):
             if not session or session.get('role') != 'user':
                 return 403, {'error': 'forbidden'}, []
@@ -94,6 +115,8 @@ class AuthAPI:
                     self.store.logout(token)
                     if self.admission is not None:
                         self.admission.revoke_session(token)
+                    if self.source_admin is not None:
+                        self.source_admin.revoke(token)
                 user = self.store.session(result)
                 if user is None:
                     return 401, {'error': 'verification_failed'}, []
@@ -104,6 +127,8 @@ class AuthAPI:
                     self.store.logout(token)
                     if self.admission is not None:
                         self.admission.revoke_session(token)
+                    if self.source_admin is not None:
+                        self.source_admin.revoke(token)
                 return 200, {'status': 'ok'}, [_cookie(_SESSION, ''), _cookie(_CSRF, '')]
         if route.startswith('/api/admin/'):
             if not session or session.get('role') != 'admin':

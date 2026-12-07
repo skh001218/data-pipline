@@ -1,5 +1,6 @@
 """Session-bound DB admission; connectors are chosen only by the installation."""
 
+from collections.abc import Mapping
 from threading import Lock
 
 from db_explorer.connections import Connections
@@ -24,9 +25,30 @@ _READ_REASONS = {**_REASONS, 'invalid_request': 400, 'invalid_object_id': 400, '
                  'exact_count_unavailable': 422}
 
 
+def current_source_scope(callback):
+    """Snapshot active, loaded sources as installed target IDs to table pairs."""
+    try:
+        scope = callback()
+        if isinstance(scope, Mapping):
+            snapshot = {}
+            for target_id, pairs in scope.items():
+                if type(target_id) is not str or not isinstance(pairs, (tuple, list, set, frozenset)):
+                    continue
+                pairs = tuple(pairs)
+                if pairs and all(type(pair) is tuple and len(pair) == 2 and
+                                 all(type(name) is str and name and '\x00' not in name for name in pair)
+                                 for pair in pairs):
+                    snapshot[target_id] = frozenset(pairs)
+            return snapshot
+    except Exception:
+        # A failed scope lookup grants no visibility and can contain internal diagnostics.
+        pass
+    return {}
+
+
 class Admission:
     def __init__(self, store, registry, connector, reader=None, *, query_runner=None, query_targets=None,
-                 query_relations=None):
+                 query_relations=None, current_scope=None):
         self.store = store
         self.registry = registry
         self.connector = connector
@@ -34,6 +56,7 @@ class Admission:
         self.query_runner = query_runner
         self.query_targets = query_targets
         self.query_relations = query_relations
+        self.current_scope = current_scope
         self.leases = Connections()
         self._lock = Lock()
         self._connecting = set()
@@ -42,7 +65,12 @@ class Admission:
         if not session or session['role'] != 'user':
             return 403, {'error': 'forbidden'}, []
         if method == 'GET' and route == _GET:
-            return 200, {'connections': self.registry.public_connections()}, []
+            connections = self.registry.public_connections()
+            if self.current_scope is not None:
+                scope = current_source_scope(self.current_scope)
+                # Published marts have independent installation bindings and read policies.
+                connections = [row for row in connections if row['tab'] != 'operational' or row['id'] in scope]
+            return 200, {'connections': connections}, []
         if method == 'POST' and route == _READ:
             return self._read(session, token, payload)
         if method == 'POST' and route == _QUERY:
@@ -56,7 +84,7 @@ class Admission:
                for key, limit in (('username', 256), ('password', 1024))):
             return 400, {'error': 'invalid_request'}, []
         try:
-            target = self.registry.resolve(payload['id'])
+            target, tables = self._resolve(payload['id'])
         except UnknownTargetError:
             return 404, {'error': 'unknown_target'}, []
         subject = session['email']
@@ -68,6 +96,8 @@ class Admission:
                 return 409, {'error': 'connection_busy'}, []
             self._connecting.add(subject)
         try:
+            if not self._scope_matches(target, tables):
+                return 404, {'error': 'unknown_target'}, []
             try:
                 handle = self.connector(target, payload['username'], payload['password'])
             except Rejected as error:
@@ -78,6 +108,12 @@ class Admission:
             except Exception:
                 # Drivers may include credentials/addresses in their raw diagnostic text.
                 return 503, {'error': 'connection_failed'}, []
+            if not self._scope_matches(target, tables):
+                try:
+                    handle.close()
+                except Exception:
+                    pass
+                return 404, {'error': 'unknown_target'}, []
             self.leases.replace(key, subject, target.id, handle)
             response = {'status': 'connected', 'id': target.id, 'tls': target.tls}
             if self._query_allowed(target):
@@ -92,6 +128,19 @@ class Admission:
             with self._lock:
                 self._connecting.discard(subject)
 
+    def _resolve(self, target_id):
+        target = self.registry.resolve(target_id)
+        tables = None
+        if self.current_scope is not None and target.tab == 'operational':
+            tables = current_source_scope(self.current_scope).get(target.id)
+            if not tables:
+                raise UnknownTargetError('unknown connection id')
+        return target, tables
+
+    def _scope_matches(self, target, tables):
+        return (self.current_scope is None or target.tab != 'operational'
+                or current_source_scope(self.current_scope).get(target.id) == tables)
+
     def _read(self, session, token, payload):
         if self.reader is None:
             return 503, {'error': 'not_configured'}, []
@@ -100,15 +149,17 @@ class Admission:
                 type(payload['args']) is not dict):
             return 400, {'error': 'invalid_request'}, []
         try:
-            target = self.registry.resolve(payload['id'])
+            target, tables = self._resolve(payload['id'])
         except UnknownTargetError:
             return 404, {'error': 'unknown_target'}, []
-        return self._run_on_lease(session, token, target,
+        return self._run_on_lease(session, token, target, tables,
                                   lambda handle: self.reader(target, handle, payload['op'], payload['args']),
                                   _READ_REASONS)
 
     def _query_allowed(self, target):
-        if self.query_runner is None or self.query_targets is None:
+        # Existing runners enforce fixed mart policies. They cannot enforce a live source table scope.
+        if ((self.current_scope is not None and target.tab == 'operational')
+                or self.query_runner is None or self.query_targets is None):
             return False
         try:
             return bool(self.query_targets(target))
@@ -124,16 +175,16 @@ class Admission:
         if type(sql) is not str or not 1 <= len(sql) <= MAX_QUERY_LENGTH or not sql.strip():
             return 400, {'error': 'invalid_request'}, []
         try:
-            target = self.registry.resolve(payload['id'])
+            target, tables = self._resolve(payload['id'])
         except UnknownTargetError:
             return 404, {'error': 'unknown_target'}, []
         if not self._query_allowed(target):
             return 404, {'error': 'not_found'}, []
         # The injected runner owns SQL policy and execution limits.
-        return self._run_on_lease(session, token, target,
+        return self._run_on_lease(session, token, target, tables,
                                   lambda handle: self.query_runner(target, handle, sql), _REASONS)
 
-    def _run_on_lease(self, session, token, target, run, reasons):
+    def _run_on_lease(self, session, token, target, tables, run, reasons):
         key = self.store.session_key(token)
         if key is None or not self.store.user_session_active(key):
             return 403, {'error': 'forbidden'}, []
@@ -144,6 +195,8 @@ class Admission:
             self._connecting.add(subject)
         try:
             with self.leases.borrow(key, target.id) as handle:
+                if not self._scope_matches(target, tables):
+                    return 404, {'error': 'unknown_target'}, []
                 if handle is None:
                     return 409, {'error': 'connection_required'}, []
                 try:
@@ -157,6 +210,8 @@ class Admission:
                     return 503, {'error': 'connection_failed'}, []
             if not self.store.user_session_active(key):
                 return 403, {'error': 'forbidden'}, []
+            if not self._scope_matches(target, tables):
+                return 404, {'error': 'unknown_target'}, []
             return 200, {'data': result}, []
         finally:
             with self._lock:

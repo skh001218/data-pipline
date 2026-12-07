@@ -117,7 +117,7 @@ def _query_options(registry, configured, configured_masks):
 
 @contextmanager
 def configured_auth(config_path, state_path, *, connector=None, mail_relay=None, require_mail_relay=False,
-                    artifact_root=None, ddl_root=None, slack_directory=None):
+                    artifact_root=None, ddl_root=None, slack_directory=None, collection_connector=None):
     if config_path is None:
         yield AuthAPI()
         return
@@ -140,7 +140,6 @@ def configured_auth(config_path, state_path, *, connector=None, mail_relay=None,
 
         history = DDLHistoryProvider(registry, ddl_root, definitions)
     mask_rules = config.get('masks', [])
-    reader = build_reader(registry, mask_rules, provider, ddl_history=history)
     query_options = _query_options(registry, config.get('query_connections', []), mask_rules)
     mail = config.get('mail')
     if not mail:
@@ -161,8 +160,27 @@ def configured_auth(config_path, state_path, *, connector=None, mail_relay=None,
             workspace_id=config['slack_workspace_id'], directory=slack_directory))
     mailer = build_mailer(mail, relay_socket=mail_relay, require_relay=require_mail_relay)
     with mail_queue(store, mailer) as enqueue:
-        admission = Admission(store, registry, connector, reader, **query_options) if connector is not None else None
-        api = AuthAPI(store, enqueue, registry.admin_connections(), admission, slack_users=slack_users)
+        source_admin = None
+        wizard_enabled = config.get('source_wizard') is True
+        # Wizard-enabled installations must not silently fall back to the
+        # unscoped legacy registry when collection is not configured.
+        current_scope = (lambda: {}) if wizard_enabled else None
+        if wizard_enabled and connector is not None and collection_connector is not None:
+            from db_explorer.source_admin import SourceAdmin
+            from db_explorer.source_store import SourceStore
+
+            version_store = SourceStore(state / 'sources.sqlite3', state / 'sources.key')
+            load_root = state / 'source-loads'
+            load_root.mkdir(mode=0o700, exist_ok=True)
+            if load_root.is_symlink() or load_root.stat().st_uid != os.geteuid() or load_root.stat().st_mode & 0o077:
+                raise ValueError('source loads require a private directory')
+            source_admin = SourceAdmin(registry, collection_connector, store=version_store, load_root=load_root)
+            current_scope = version_store.operational_scope
+        reader = build_reader(registry, mask_rules, provider, ddl_history=history, current_scope=current_scope)
+        admission = (Admission(store, registry, connector, reader, current_scope=current_scope, **query_options)
+                     if connector is not None else None)
+        api = AuthAPI(store, enqueue, registry.admin_connections(), admission, slack_users=slack_users,
+                      source_admin=source_admin)
         if admission is None:
             # Until deployment provides a verified egress transport, do not dial databases.
             yield api
@@ -172,6 +190,8 @@ def configured_auth(config_path, state_path, *, connector=None, mail_relay=None,
         def expire_leases():
             while not stop.wait(5):
                 admission.reap()
+                if source_admin is not None:
+                    source_admin.reap()
 
         reaper = Thread(target=expire_leases, name='db-leases', daemon=True)
         reaper.start()
@@ -180,4 +200,6 @@ def configured_auth(config_path, state_path, *, connector=None, mail_relay=None,
         finally:
             stop.set()
             reaper.join(timeout=2)
+            if source_admin is not None:
+                source_admin.close()
             admission.leases.close()

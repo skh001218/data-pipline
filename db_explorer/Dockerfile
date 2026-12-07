@@ -14,7 +14,7 @@ USER 10001:10001
 
 FROM runtime AS explorer
 ENV PYTHONPATH=/app/src
-RUN python -m pip install --no-cache-dir --only-binary=:all: 'psycopg[binary]==3.3.9' 'PyYAML==6.0.4'
+RUN python -m pip install --no-cache-dir --only-binary=:all: 'psycopg[binary]==3.3.9' 'PyYAML==6.0.4' 'cryptography==51.0.1' 'pyiceberg[pyarrow,sql-sqlite]==0.12.0'
 COPY src/db_explorer/ /app/src/db_explorer/
 COPY src/read_sql_tokens.py /app/src/read_sql_tokens.py
 COPY src/generalization/cli.py /app/src/generalization/cli.py
