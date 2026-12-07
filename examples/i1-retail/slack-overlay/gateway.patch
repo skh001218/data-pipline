@@ -1,0 +1,23 @@
+--- a/gateway/elp_host_bootstrap.py
++++ b/gateway/elp_host_bootstrap.py
+@@ -215,7 +215,7 @@
+         from slack_publisher import Scope
+         scope = Scope(APP, slack["workspace"], USER, CHANNEL)
+         source = LocalSource(scope)
+-        inputs = import_module("gateway.elp_standing_inputs")
++        inputs = import_module("gateway.elp_i109_inputs")
+         boundary = await asyncio.to_thread(inputs.open_boundary, source, home, data)
+         require(callable(boundary), "data_backend_unavailable")
+         source.boundary = boundary
+--- a/gateway/elp_standing_policy.py
++++ b/gateway/elp_standing_policy.py
+@@ -14,7 +14,8 @@
+ _GREET = re.compile(r"(?:안녕(?:하세요|하십니까)?|반가워(?:요)?|좋은 아침(?:이에요)?|하이|hello|hi|hey)[!?.~\s]*")
+ _HELP = re.compile(r"(?:뭐\s*(?:할 수 있어|해 줄 수 있어)|무슨 일을 해|사용법|도움말|도와줄 수 있|기능을 알려|what can you do)")
+ _DOMAIN = re.compile(
+-    r"마트|매출|주문|구매|방문|전환|지표|스키마|소스|집계|퍼널|활성 사용자|이벤트 수|경기 수|활성 플레이어|점수 합계|게임|"
++    r"마트|매출|주문|구매|방문|전환|지표|스키마|소스|집계|퍼널|활성 사용자|이벤트 수|경기 수|활성 플레이어|점수 합계|게임|리테일|실시간|"
++    r"\b(?:online_retail_ii|daily_sales|order_tier|orders_by_tier|retail|realtime|rt\.(?:events_1m|revenue_1m|active_users_5m|top_products_5m))\b|"
+     r"\b(?:marts?|metrics?|revenue|sales|orders?|purchases?|schema|sources?|funnel|active users|matches|active players|total score|game)\b"
+ )
+ _REQUEST = re.compile(
