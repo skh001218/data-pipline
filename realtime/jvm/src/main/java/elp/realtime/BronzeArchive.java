@@ -77,19 +77,21 @@ public final class BronzeArchive {
         return hadoop;
     }
 
-    /** Read committed rows for a UTC event date, a half-open Kafka offset range, or their intersection. */
+    /** Read committed rows, optionally identifying the exact Iceberg snapshot scanned for a UTC date. */
     public static void main(String[] args) throws Exception {
         if (args.length < 2 || args.length > 4) {
-            throw new IllegalArgumentException("usage: BronzeArchive <warehouse> <date | start end | date start end>");
+            throw new IllegalArgumentException(
+                    "usage: BronzeArchive <warehouse> <date [--snapshot] | start end | date start end>");
         }
+        boolean pinSnapshot = args.length == 3 && "--snapshot".equals(args[2]);
         Expression filter = Expressions.alwaysTrue();
-        if (args.length == 2 || args.length == 4) {
+        if (args.length == 2 || args.length == 4 || pinSnapshot) {
             LocalDate date = LocalDate.parse(args[1]);
             long start = date.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli();
             long end = date.plusDays(1).atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli();
             filter = Expressions.and(Expressions.greaterThanOrEqual("event_ts", start), Expressions.lessThan("event_ts", end));
         }
-        if (args.length >= 3) {
+        if (args.length >= 3 && !pinSnapshot) {
             long start = Long.parseLong(args[args.length - 2]);
             long end = Long.parseLong(args[args.length - 1]);
             if (start < 0 || end < start) throw new IllegalArgumentException("invalid Kafka offset range");
@@ -98,24 +100,40 @@ public final class BronzeArchive {
         }
 
         var matches = new ArrayList<ObjectNode>();
-        try (var catalog = new HadoopCatalog(configuration(), args[0]);
-                var rows = IcebergGenerics.read(catalog.loadTable(EVENTS)).where(filter).build()) {
-            for (var row : rows) {
-                matches.add(RealtimeJob.JSON.createObjectNode()
-                        .put("event_id", row.getField("event_id").toString())
-                        .put("event_ts", (Long) row.getField("event_ts"))
-                        .put("classification", row.getField("classification").toString())
-                        .put("normalized_json", row.getField("normalized_json").toString())
-                        .put("raw_b64", row.getField("raw_b64").toString())
-                        .put("topic", row.getField("topic").toString())
-                        .put("partition", (Integer) row.getField("partition"))
-                        .put("offset", (Long) row.getField("offset"))
-                        .put("received_at", (Long) row.getField("received_at")));
+        long snapshotId = 0;
+        try (var catalog = new HadoopCatalog(configuration(), args[0])) {
+            var table = catalog.loadTable(EVENTS);
+            var scan = IcebergGenerics.read(table).where(filter);
+            if (pinSnapshot) {
+                var snapshot = table.currentSnapshot();
+                if (snapshot == null) throw new IllegalStateException("Bronze archive has no committed snapshot");
+                snapshotId = snapshot.snapshotId();
+                scan.useSnapshot(snapshotId);
+            }
+            try (var rows = scan.build()) {
+                for (var row : rows) {
+                    matches.add(RealtimeJob.JSON.createObjectNode()
+                            .put("event_id", row.getField("event_id").toString())
+                            .put("event_ts", (Long) row.getField("event_ts"))
+                            .put("classification", row.getField("classification").toString())
+                            .put("normalized_json", row.getField("normalized_json").toString())
+                            .put("raw_b64", row.getField("raw_b64").toString())
+                            .put("topic", row.getField("topic").toString())
+                            .put("partition", (Integer) row.getField("partition"))
+                            .put("offset", (Long) row.getField("offset"))
+                            .put("received_at", (Long) row.getField("received_at")));
+                }
             }
         }
         matches.sort(Comparator.comparing((ObjectNode row) -> row.get("topic").textValue())
                 .thenComparingInt(row -> row.get("partition").intValue())
                 .thenComparingLong(row -> row.get("offset").longValue()));
-        System.out.println("BRONZE_ROWS=" + RealtimeJob.JSON.writeValueAsString(matches));
+        if (pinSnapshot) {
+            var payload = RealtimeJob.JSON.createObjectNode().put("snapshot_id", snapshotId);
+            payload.putArray("rows").addAll(matches);
+            System.out.println("BRONZE_SNAPSHOT=" + RealtimeJob.JSON.writeValueAsString(payload));
+        } else {
+            System.out.println("BRONZE_ROWS=" + RealtimeJob.JSON.writeValueAsString(matches));
+        }
     }
 }
