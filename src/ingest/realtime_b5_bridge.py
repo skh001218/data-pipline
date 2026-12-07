@@ -8,6 +8,7 @@ from hashlib import sha256
 from pathlib import Path
 
 from ingest.realtime_batch_daily_close import batch_daily_close
+from ingest.realtime_bronze_snapshot import _snapshot_path, frozen_bronze_rows
 from ingest.realtime_close_store import CloseStore
 
 _B5_LOCK_SHA256 = "683611233b5c5cd9f6cd1cd9e3425854dda6453b660e20e229036e3c288df651"
@@ -52,8 +53,22 @@ def run_realtime_close(root, *, data_interval_start, data_interval_end):
 
     day = start.date()
     refresh_once = _candidate_lock(root)
-    rows = json.loads((root / f"{day.isoformat()}.bronze.json").read_bytes())
+    warehouse = os.environ.get("ELP_R5_ICEBERG_WAREHOUSE")
+    if warehouse or os.path.lexists(_snapshot_path(root, day)):
+        rows = frozen_bronze_rows(day, root, warehouse)
+    else:
+        rows = json.loads((root / f"{day.isoformat()}.bronze.json").read_bytes())
     store = CloseStore("http://127.0.0.1:18123", user="rt_local")
     close = batch_daily_close(day, rows, store, root, refresh_once=refresh_once)
+    if os.environ.get("ELP_R5_VERIFY_LOCAL_REDIS") == "1":
+        from redis import Redis
+
+        from ingest.realtime_final_cache import sync_final_cache
+
+        finals = store.read_day(day)
+        if len(finals) != len(close.final_rows):
+            raise RuntimeError("cannot refresh cache from an incomplete final date")
+        with Redis(host="127.0.0.1", port=16379, socket_connect_timeout=3, socket_timeout=3) as client:
+            sync_final_cache(finals, client)
     return {"date": day.isoformat(), "silver_rows": len(close.silver_rows),
             "final_rows": len(close.final_rows), "differences": len(close.differences)}
