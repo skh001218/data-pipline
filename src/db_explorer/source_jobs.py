@@ -73,6 +73,16 @@ CREATE TABLE IF NOT EXISTS source_first_load_receipts (
     FOREIGN KEY (source_id, version) REFERENCES source_collection_outcomes (source_id, version)
 )
 """
+_VERIFIED_FIRST_LOAD_RECEIPTS = """
+SELECT r.object_id, r.config_sha256, r.job_directory, r.silver_sha256, r.schema_name,
+       r.relation_name, r.key_column, r.configured_mode, r.target_table,
+       r.source_count, r.bronze_count, r.silver_count
+FROM source_first_load_receipts AS r
+JOIN source_loads AS l USING (source_id, version)
+JOIN source_collection_outcomes AS o USING (source_id, version)
+WHERE r.source_id = ? AND r.version = ? AND l.status = 'active'
+  AND o.verified_at IS NOT NULL AND o.failure_code IS NULL
+"""
 _JOB_DIRECTORY = re.compile(r'[A-Za-z0-9_-]{32}')  # token_urlsafe(24)
 _LOAD_TABLE = re.compile(r'relation_[1-9][0-9]*')
 _SHA256 = re.compile(r'[0-9a-f]{64}')
@@ -99,6 +109,29 @@ def _matches_loaded_relation(table, row):
         and all(type(count) is int and count >= 0 for count in counts)
         and len(set(counts)) == 1
     )
+
+
+def _read_first_load_receipts(connection, version, *, object_id=None):
+    if not connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'source_first_load_receipts'",
+    ).fetchone():
+        return {}
+    query = _VERIFIED_FIRST_LOAD_RECEIPTS
+    parameters = (version.source_id, version.version)
+    if object_id is not None:
+        query += ' AND r.object_id = ?'
+        parameters += (object_id,)
+    return {registered_id: receipt for registered_id, *receipt in connection.execute(query, parameters)}
+
+
+def _decode_first_load_receipt(version, table, receipt):
+    digest, job, silver_digest, schema, name, key, mode, target, *counts = receipt
+    if digest != version.config_sha256 or type(silver_digest) is not str or not _SHA256.fullmatch(silver_digest):
+        raise ValueError('invalid first-load digest')
+    row = RelationLoad(schema, name, () if key is None else (key,), CollectionMode(mode), target, *counts)
+    if not _matches_loaded_relation(table, row):
+        raise ValueError('invalid first-load relation')
+    return row, job, silver_digest
 
 
 def read_collection_status(store, version):
@@ -196,35 +229,79 @@ class SourceJobs:
                 if len(matches) != 1 or matches[0]['objectId'] != provenance.object_id or not provenance.object_id:
                     return None
                 table = matches[0]
-                if not connection.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'source_first_load_receipts'",
-                ).fetchone():
-                    return None
-                receipt = connection.execute(
-                    """SELECT r.config_sha256, r.job_directory, r.silver_sha256, r.schema_name,
-                              r.relation_name, r.key_column, r.configured_mode, r.target_table,
-                              r.source_count, r.bronze_count, r.silver_count
-                       FROM source_first_load_receipts AS r
-                       JOIN source_loads AS l USING (source_id, version)
-                       JOIN source_collection_outcomes AS o USING (source_id, version)
-                       WHERE r.source_id = ? AND r.version = ? AND r.object_id = ?
-                         AND l.status = 'active' AND o.verified_at IS NOT NULL""",
-                    (version.source_id, version.version, table['objectId']),
-                ).fetchone()
+                receipts = _read_first_load_receipts(connection, version, object_id=provenance.object_id)
+                receipt = receipts.get(provenance.object_id)
             if receipt is None:
                 return None
-            digest, job, silver_digest, schema, name, key, mode, target, *counts = receipt
-            if digest != version.config_sha256 or type(silver_digest) is not str or not _SHA256.fullmatch(silver_digest):
-                return None
-            row = RelationLoad(schema, name, () if key is None else (key,), CollectionMode(mode), target, *counts)
-            if not _matches_loaded_relation(table, row):
-                return None
+            row, job, silver_digest = _decode_first_load_receipt(version, table, receipt)
             directory = _load_directory(self.directory, job)
         except (KeyError, OSError, RuntimeError, TypeError, ValueError):
             return None
         registered = SourceProvenance(version.source_id, version.version, version.config_sha256,
                                       table['objectId'], f'{row.schema}.{row.table}')
         return FirstLoadEvidence(registered, FirstLoadResult(directory, (row,))), silver_digest
+
+    def read_first_load_snapshot(
+        self, source_id: str, relations: tuple[str, ...],
+    ) -> 'tuple[tuple[FirstLoadEvidence, ...], str] | None':
+        """Return evidence in request order for the complete selection of one snapshot load.
+
+        Require at least two distinct schema.table selectors. The selection is
+        all registered tables for an initial load, or the pending baseline
+        tables for a load triggered by a registration change.
+        """
+        from .stage2_source import FirstLoadEvidence, SourceProvenance
+
+        if (type(source_id) is not str or not source_id or type(relations) is not tuple
+                or len(relations) < 2 or any(type(name) is not str for name in relations)
+                or len(set(relations)) != len(relations)):
+            return None
+        try:
+            with closing(self.store._connect()) as connection:
+                connection.execute('BEGIN')
+                version = self.store._get_version(connection, source_id, None)
+                if version is None or sha256(version.canonical_config).hexdigest() != version.config_sha256:
+                    return None
+                config = version.config
+                if config['status'] not in ('connecting', 'active'):
+                    return None
+                registered = config['tables']
+                pending = config.get('baselinePending', [table['objectId'] for table in registered])
+                if not isinstance(pending, list) or any(type(key) is not str or not key for key in pending):
+                    return None
+                selected_ids = set(pending)
+                selected = [table for table in registered if table['objectId'] in selected_ids]
+                tables = {f'{table["schema"]}.{table["name"]}': table for table in selected}
+                if (set(relations) != tables.keys()
+                        or len(tables) != len(selected) or len(tables) != len(pending)
+                        or {table['objectId'] for table in selected} != selected_ids):
+                    return None
+                receipts = _read_first_load_receipts(connection, version)
+                if receipts.keys() != selected_ids:
+                    return None
+
+            rows, jobs, targets = [], set(), set()
+            for table in tables.values():
+                row, job, silver_digest = _decode_first_load_receipt(version, table, receipts[table['objectId']])
+                if row.configured_mode != CollectionMode.SNAPSHOT or row.target_table in targets:
+                    return None
+                rows.append(row)
+                jobs.add((job, silver_digest))
+                targets.add(row.target_table)
+            if len(jobs) != 1:
+                return None
+            job, silver_digest = jobs.pop()
+            result = FirstLoadResult(_load_directory(self.directory, job), tuple(rows))
+        except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+            return None
+        evidence = tuple(
+            FirstLoadEvidence(
+                SourceProvenance(source_id, version.version, version.config_sha256, tables[name]['objectId'], name),
+                result,
+            )
+            for name in relations
+        )
+        return evidence, silver_digest
 
     def read_first_load_evidence(self, provenance: 'SourceProvenance') -> 'FirstLoadEvidence | None':
         """Adapt the receipt lookup to resolve_stage2_source's first_load callback."""
