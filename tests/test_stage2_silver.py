@@ -1,9 +1,17 @@
 """합성 bronze 입력으로 최소 silver 동작을 검증한다."""
 
+import hashlib
+import sqlite3
+from contextlib import closing
+from dataclasses import replace
 from datetime import UTC, date, datetime
 from decimal import Decimal
 
 import pytest
+
+from db_explorer import stage2_silver
+from db_explorer.source_first_load import _write_silver
+from db_explorer.stage2_source import FirstLoadArtifacts
 
 DAY = date(2019, 10, 1)
 SOURCE = "a" * 64
@@ -371,3 +379,248 @@ def test_write_rejects_unbalanced_counts_before_staging(tmp_path):
     with pytest.raises(ValueError, match="행 수"):
         write_silver_candidates(backend, run_id="v1-a", day=DAY, result=result)
     assert not backend.data.exists()
+
+
+SILVER_PAYLOAD = '{"Booked day":"2026-12-08","order-total":1,"private":"private-marker"}'
+
+
+@pytest.fixture
+def first_load_silver(tmp_path):
+    def build(rows=((1, "private-key", SILVER_PAYLOAD),), *, schema=None):
+        directory = tmp_path / "attempt"
+        directory.mkdir()
+        database = directory / "silver.sqlite"
+        if schema is None:
+            _write_silver(directory, [list(rows)], lambda *_: None)
+        else:
+            with closing(sqlite3.connect(database)) as connection, connection:
+                connection.executescript(schema)
+        artifacts = FirstLoadArtifacts(
+            bronze_catalog_name="source_first_load",
+            bronze_catalog=directory / "catalog.sqlite",
+            bronze_warehouse=directory / "warehouse",
+            bronze_identifier=("bronze", "relation_1"),
+            silver_database=database,
+            silver_table="relation_1",
+        )
+        return artifacts, hashlib.sha256(database.read_bytes()).hexdigest()
+
+    return build
+
+
+def read_approved(artifacts, digest, *, count=1, **overrides):
+    options = {
+        "expected_sha256": digest,
+        "expected_source_count": count,
+        "expected_bronze_count": count,
+        "expected_silver_count": count,
+        "day_column": "Booked day",
+        "amount_column": "order-total",
+    }
+    return stage2_silver.read_stage2_silver(artifacts, **(options | overrides))
+
+
+def test_approved_silver_preserves_precision_and_projects_only_requested_fields(first_load_silver):
+    amount = "12345678901234567890.0123456789012345678900"
+    wide_integer = "9" * 5000
+    artifacts, digest = first_load_silver([
+        (1, None, SILVER_PAYLOAD.replace(":1,", f":{amount},")),
+        (2, None, SILVER_PAYLOAD.replace(":1,", f":{wide_integer},")),
+        (3, None, SILVER_PAYLOAD),
+    ])
+
+    rows = read_approved(artifacts, digest, count=3)
+
+    assert rows == (
+        {"Booked day": "2026-12-08", "order-total": Decimal(amount)},
+        {"Booked day": "2026-12-08", "order-total": Decimal(wide_integer)},
+        {"Booked day": "2026-12-08", "order-total": 1},
+    )
+    assert rows[0]["order-total"].as_tuple() == Decimal(amount).as_tuple()
+    assert type(rows[2]["order-total"]) is int
+
+
+def test_approved_silver_accepts_attested_empty_relation(first_load_silver):
+    artifacts, digest = first_load_silver([])
+    assert read_approved(artifacts, digest, count=0) == ()
+
+
+def test_approved_silver_rejects_same_size_tamper_before_sqlite(first_load_silver, monkeypatch):
+    artifacts, digest = first_load_silver()
+    path = artifacts.silver_database
+    original = path.read_bytes()
+    tampered = original.replace(b"private-marker", b"tampered-value")
+    assert tampered != original and len(tampered) == len(original)
+    path.write_bytes(tampered)
+    monkeypatch.setattr(sqlite3, "connect", lambda *_: pytest.fail("opened unverified bytes"))
+    with pytest.raises(stage2_silver.Stage2SilverError, match="^silver_sha256_mismatch$"):
+        read_approved(artifacts, digest)
+
+
+def test_approved_silver_reads_detached_verified_bytes_with_query_only(
+    first_load_silver, monkeypatch,
+):
+    artifacts, digest = first_load_silver()
+    path = artifacts.silver_database
+    original = path.read_bytes()
+    replacement = path.with_name("replacement.sqlite")
+    replacement.write_bytes(original.replace(b'":1,', b'":9,'))
+    assert replacement.read_bytes() != original
+    path.chmod(0o400)
+    connect = sqlite3.connect
+    reads = []
+
+    class CheckedConnection(sqlite3.Connection):
+        def execute(self, sql, parameters=(), /):
+            if sql.startswith("SELECT row_number,"):
+                assert super().execute("PRAGMA query_only").fetchone() == (1,)
+                with pytest.raises(sqlite3.OperationalError, match="readonly"):
+                    super().execute("DELETE FROM relation_1")
+                reads.append(sql)
+            return super().execute(sql, parameters)
+
+    def replace_after_digest(database):
+        assert database == ":memory:"
+        replacement.replace(path)
+        return connect(database, factory=CheckedConnection)
+
+    monkeypatch.setattr(sqlite3, "connect", replace_after_digest)
+    assert read_approved(artifacts, digest)[0]["order-total"] == 1
+    assert len(reads) == 1
+    assert path.read_bytes() == original.replace(b'":1,', b'":9,')
+    assert list(path.parent.iterdir()) == [path]
+
+
+@pytest.mark.parametrize("schema", [
+    "CREATE VIEW relation_1 AS SELECT 1 AS row_number, NULL AS source_key, '{}' AS payload;",
+    "CREATE TABLE RELATION_1 (row_number INTEGER PRIMARY KEY, source_key TEXT, payload TEXT NOT NULL);",
+    "CREATE TABLE relation_2 (row_number INTEGER PRIMARY KEY, source_key TEXT, payload TEXT NOT NULL);",
+    "CREATE TABLE relation_1 (row_number INTEGER, source_key TEXT, payload TEXT NOT NULL);",
+])
+def test_approved_silver_rejects_wrong_sqlite_object(first_load_silver, schema):
+    artifacts, digest = first_load_silver(schema=schema)
+    with pytest.raises(stage2_silver.Stage2SilverError, match="^silver_table_mismatch$"):
+        read_approved(artifacts, digest)
+
+
+@pytest.mark.parametrize("table", ["relation_01", "relation_101", "Relation_1", "relation_1; SELECT 1", "relation_2"])
+def test_approved_silver_rejects_unbound_table_identifier(first_load_silver, table):
+    artifacts, digest = first_load_silver()
+    with pytest.raises(stage2_silver.Stage2SilverError, match="^silver_table_mismatch$"):
+        read_approved(replace(artifacts, silver_table=table), digest)
+
+
+@pytest.mark.parametrize(("row_numbers", "expected", "code"), [
+    ((1, 2), 1, "silver_count_mismatch"),
+    ((1,), 2, "silver_count_mismatch"),
+    ((1,), 0, "silver_count_mismatch"),
+    ((1, 3), 2, "silver_row_number_mismatch"),
+    ((0, 1), 2, "silver_row_number_mismatch"),
+])
+def test_approved_silver_rejects_count_or_sequence_mismatch(first_load_silver, row_numbers, expected, code):
+    artifacts, digest = first_load_silver((number, None, SILVER_PAYLOAD) for number in row_numbers)
+    with pytest.raises(stage2_silver.Stage2SilverError, match=f"^{code}$"):
+        read_approved(artifacts, digest, count=expected)
+
+
+@pytest.mark.parametrize("counts", [
+    {"expected_bronze_count": 2},
+    {"expected_silver_count": True},
+    {"count": -1},
+    {"count": 10_001},
+])
+def test_approved_silver_rejects_inconsistent_or_out_of_bounds_receipt_counts(first_load_silver, counts):
+    artifacts, digest = first_load_silver()
+    with pytest.raises(stage2_silver.Stage2SilverError, match="^silver_expected_counts_invalid$"):
+        read_approved(artifacts, digest, **counts)
+
+
+@pytest.mark.parametrize("payload", [
+    '{"private":"private-marker"',
+    '["private-marker"]',
+    SILVER_PAYLOAD.replace('"order-total":1', '"order-total":1,"order-total":2'),
+    SILVER_PAYLOAD.replace(":1,", ":NaN,"),
+    SILVER_PAYLOAD.replace(":1,", ':true,'),
+    SILVER_PAYLOAD.replace(":1,", ':"1.50",'),
+    SILVER_PAYLOAD.replace(":1,", ":null,"),
+    SILVER_PAYLOAD.replace('"order-total"', '"different-column"'),
+    SILVER_PAYLOAD.replace("2026-12-08", "2026-02-30"),
+    SILVER_PAYLOAD.replace("2026-12-08", "2026-12-08T00:00:00"),
+    SILVER_PAYLOAD.replace("private-marker", "x" * (1024 * 1024)),
+    b"\xffprivate-marker",
+], ids=[
+    "broken-json", "array", "duplicate", "nonfinite", "boolean", "string", "null",
+    "missing", "invalid-day", "timestamp", "oversized", "blob",
+])
+def test_approved_silver_rejects_malformed_payload_without_row_content(first_load_silver, payload):
+    artifacts, digest = first_load_silver([(1, None, SILVER_PAYLOAD), (2, None, payload)])
+    with pytest.raises(stage2_silver.Stage2SilverError, match="^silver_payload_invalid$") as error:
+        read_approved(artifacts, digest, count=2)
+    assert error.value.__context__ is None
+
+
+def test_approved_silver_sanitizes_sqlite_text_decoding_errors(first_load_silver):
+    artifacts, digest = first_load_silver(schema="""
+        CREATE TABLE relation_1 (row_number INTEGER PRIMARY KEY, source_key TEXT, payload TEXT NOT NULL);
+        INSERT INTO relation_1 VALUES (1, NULL, CAST(x'707269766174652d6d61726b6572ff' AS TEXT));
+    """)
+    with pytest.raises(stage2_silver.Stage2SilverError, match="^silver_sqlite_read_failed$") as error:
+        read_approved(artifacts, digest)
+    assert error.value.__context__ is None
+
+
+def test_approved_silver_rejects_another_attempts_path(first_load_silver):
+    artifacts, digest = first_load_silver()
+    other = artifacts.silver_database.parent.with_name("other")
+    other.mkdir()
+    copied = other / "silver.sqlite"
+    copied.write_bytes(artifacts.silver_database.read_bytes())
+    with pytest.raises(stage2_silver.Stage2SilverError, match="^silver_provenance_mismatch$"):
+        read_approved(replace(artifacts, silver_database=copied), digest)
+
+
+@pytest.mark.parametrize("component", ["file", "directory"])
+def test_approved_silver_rejects_symlinks(first_load_silver, component):
+    artifacts, digest = first_load_silver()
+    path = artifacts.silver_database
+    target = path if component == "file" else path.parent
+    moved = target.with_name(target.name + "-original")
+    target.rename(moved)
+    target.symlink_to(moved, target_is_directory=component == "directory")
+    with pytest.raises(stage2_silver.Stage2SilverError, match="^silver_file_unavailable$"):
+        read_approved(artifacts, digest)
+
+
+def test_approved_silver_rejects_an_oversized_database(first_load_silver):
+    artifacts, digest = first_load_silver()
+    with artifacts.silver_database.open("r+b") as handle:
+        handle.truncate(stage2_silver._MAX_DATABASE_BYTES + 1)
+    with pytest.raises(stage2_silver.Stage2SilverError, match="^silver_size_invalid$"):
+        read_approved(artifacts, digest)
+
+
+def test_approved_silver_rejects_a_nonregular_file(first_load_silver):
+    artifacts, digest = first_load_silver()
+    path = artifacts.silver_database
+    path.unlink()
+    path.mkdir()
+    with pytest.raises(stage2_silver.Stage2SilverError, match="^silver_file_invalid$"):
+        read_approved(artifacts, digest)
+
+
+def test_approved_silver_rejects_wal_header_without_a_sidecar(first_load_silver):
+    artifacts, _ = first_load_silver()
+    path = artifacts.silver_database
+    with closing(sqlite3.connect(path)) as connection:
+        assert connection.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+    assert not path.with_name("silver.sqlite-wal").exists()
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    with pytest.raises(stage2_silver.Stage2SilverError, match="^silver_sqlite_format_invalid$"):
+        read_approved(artifacts, digest)
+
+
+def test_approved_silver_rejects_wal_sidecar(first_load_silver):
+    artifacts, digest = first_load_silver()
+    artifacts.silver_database.with_name("silver.sqlite-wal").touch()
+    with pytest.raises(stage2_silver.Stage2SilverError, match="^silver_wal_present$"):
+        read_approved(artifacts, digest)

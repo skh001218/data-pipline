@@ -7,6 +7,7 @@ from enum import StrEnum
 from time import monotonic
 from typing import Literal
 
+from .adapters import CliAdapter
 from .confirmation import PendingConfirmations
 from .offline_adapter import DraftError, Failure, ScriptedAdapter
 from .planning import (
@@ -37,9 +38,17 @@ class DesignContext:
     source_id: str | None
     relations: tuple[str, ...]
     metrics: tuple[str, ...] = ()
+    thread_id: str | None = None
+
+    def __post_init__(self) -> None:
+        if any("\0" in value for value in (self.user_id, self.channel_id, self.thread_id) if value is not None):
+            raise ValueError("Design actor identifiers must be NUL-free.")
 
     @property
     def actor_key(self) -> tuple[str, str]:
+        if self.thread_id is not None:
+            # NUL separates channel and thread within the store's two-part key.
+            return f"{self.channel_id}\0{self.thread_id}", self.user_id
         return self.channel_id, self.user_id
 
 
@@ -69,6 +78,7 @@ class DesignTurn:
 
     detail: DesignDetail = field(repr=False)
     continuation: str | None = field(default=None, repr=False)
+    source_version: int | None = field(default=None, repr=False, compare=False)
 
     def model_output(self) -> dict[str, str]:
         if isinstance(self.detail, Question):
@@ -97,7 +107,7 @@ class _Prepared:
 
 
 class DataPipelineDesign:
-    """Run design through L2 validation with a scripted model.
+    """Run design through L2 validation with an injected scripted or local CLI adapter.
 
     load_scope supplies a PlanningScope for the exact selected source version and
     its relations. B3 table names are literal names in that source's pinned schema.
@@ -111,7 +121,7 @@ class DataPipelineDesign:
         snapshot: Callable[[str], ConnectedSource | None],
         load_scope: Callable[[ConnectedSource], PlanningScope | None],
         explorer_url: str,
-        adapter: ScriptedAdapter,
+        adapter: ScriptedAdapter | CliAdapter,
         clock: Callable[[], float] = monotonic,
     ) -> None:
         self._gate = gate
@@ -236,4 +246,7 @@ class DataPipelineDesign:
                     DesignReview(result.kind, result.questions, result.examples, result.invalid_answer), continuation,
                 )
             return DesignTurn(result, continuation)
+        if isinstance(result, ApprovalCardInput):
+            assert isinstance(prepared, _Prepared)
+            return DesignTurn(result, source_version=prepared.source.version)
         return DesignTurn(result)

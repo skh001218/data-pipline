@@ -1,4 +1,4 @@
-"""Offline natural-language planning through the approval-card input boundary."""
+"""Natural-language planning through the approval-card input boundary."""
 
 import json
 import math
@@ -9,7 +9,7 @@ from typing import Literal
 
 from generalization.source_v2.validator import validate
 
-from .adapters import Environment, run_request
+from .adapters import CliAdapter, run_request
 from .draft_validation import OPERATORS, Catalog, check_draft, required_definitions
 from .offline_adapter import DraftError, Failure, FormatError, RawResponse, ScriptedAdapter, parse_object
 
@@ -158,16 +158,16 @@ def _prompt(request: str, scope: PlanningScope) -> str:
     }, ensure_ascii=False, allow_nan=False)
 
 
-def plan_request(request: str, adapter: ScriptedAdapter, *, scope: PlanningScope) -> Result:
-    """Plan with L1's scripted backend. All scope and examples are trusted caller inputs."""
-    if not isinstance(adapter, ScriptedAdapter):
-        raise TypeError("L2 planning requires a scripted adapter.")
+def plan_request(request: str, adapter: ScriptedAdapter | CliAdapter, *, scope: PlanningScope) -> Result:
+    """Plan with an injected scripted or local CLI adapter and trusted scope and examples."""
+    if not isinstance(adapter, (ScriptedAdapter, CliAdapter)):
+        raise TypeError("L2 planning requires a scripted or local CLI adapter.")
     scope = deepcopy(scope)
     if scope.model_training:
         return Failure(DraftError.MODEL_TRAINING)
     if not scope.allowed_operations <= OPERATORS:
         raise ValueError("Unknown operator in planning scope.")
-    draft = run_request(_prompt(request, scope), adapter, environment=Environment.CI,
+    draft = run_request(_prompt(request, scope), adapter,
                         validate_response=lambda raw: _parse_draft(raw, scope))
     if isinstance(draft, Failure):
         return draft
