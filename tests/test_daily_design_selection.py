@@ -5,7 +5,9 @@ import pytest
 
 from db_explorer.stage2_source import SourceProvenance, Stage2Source
 from generalization.source_v2.inspect_offline import MetadataSnapshot
-from nl_mart.daily_design_selection import DesignSelectionError, RegisteredDesignSource, select_daily_design
+from nl_mart.daily_design_selection import (
+    DesignSelectionError, RegisteredDesignSource, RegisteredMetricDescription, select_daily_design,
+)
 from nl_mart.data_pipline_design import DesignContext
 from nl_mart.offline_adapter import RawResponse, ScriptedAdapter
 from nl_mart.planning import Question
@@ -83,6 +85,25 @@ def test_unapproved_literal_is_not_sent_and_cannot_enter_design(registered):
     question = select_daily_design('일별 완료 결제액', registered=registered, adapter=adapter)
     assert isinstance(question, Question) and question.key == 'status_scope'
     assert 'COMPLETED' not in adapter.requests[0].prompt
+
+
+def test_registered_metrics_are_metadata_only_and_query_does_not_prepare_a_design():
+    adapter = scripted({'route': 'query'})
+    metric = RegisteredMetricDescription('dm_daily_payment.total', '완료 결제액의 일별 합계')
+    result = select_daily_design('11월 1~10일 결제액 보여줘', registered={}, adapter=adapter,
+                                 registered_metrics=(metric,))
+    assert isinstance(result, Question) and result.key == 'query_scope'
+    prompt = json.loads(adapter.requests[0].prompt)
+    assert prompt['catalog'] == {}
+    assert prompt['registered_metrics'] == [{'name': metric.name, 'description': metric.description}]
+    assert 'not design clarification' in prompt['query_routing']
+
+
+def test_missing_metrics_keep_the_existing_design_clarification(registered):
+    adapter = scripted({'route': 'clarify', 'slots': ['status_scope']})
+    result = select_daily_design('결제액 마트', registered=registered, adapter=adapter)
+    assert isinstance(result, Question) and result.key == 'status_scope'
+    assert 'registered_metrics' not in json.loads(adapter.requests[0].prompt)
 
 
 @pytest.mark.parametrize('change', [{'day': 'foreign_time'}, {'source': 'foreign_source'}, {'sql': 'SELECT 1'}])
