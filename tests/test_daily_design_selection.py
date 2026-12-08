@@ -5,7 +5,7 @@ import pytest
 
 from db_explorer.stage2_source import SourceProvenance, Stage2Source
 from generalization.source_v2.inspect_offline import MetadataSnapshot
-from nl_mart.daily_design_selection import RegisteredDesignSource, select_daily_design
+from nl_mart.daily_design_selection import DesignSelectionError, RegisteredDesignSource, select_daily_design
 from nl_mart.data_pipline_design import DesignContext
 from nl_mart.offline_adapter import RawResponse, ScriptedAdapter
 from nl_mart.planning import Question
@@ -31,7 +31,7 @@ def registered():
 
 
 def proposal(case):
-    return {'route': 'create', 'source': case['table'], 'name': 'daily_metric', 'day': case['day'],
+    return {'route': 'create', 'source': case['table'], 'name': case['id'].replace('-', '_'), 'day': case['day'],
             'timezone': FIXTURE['timezone'], 'filter': case.get('filter'), 'operation': case['op'],
             'column': case.get('column')}
 
@@ -61,12 +61,13 @@ def test_game_cases_select_then_use_existing_design_review(registered, case):
     provenance = registered[table].source.provenance
     connected = ConnectedSource(provenance.source_id, 'fixture', ((provenance.relation, tuple(FIXTURE['tables'][table])),), 3)
     context = DesignContext('user', 'channel', provenance.source_id, (provenance.relation,))
-    mart = {'name': 'daily_metric', 'op': 'aggregate', 'grains': ['day'],
+    mart = {'name': proposal(case)['name'], 'op': 'aggregate', 'grains': ['day'],
             'measures': ['sum_paid_amount' if case['op'] == 'sum' else 'daily_count']}
     flow, _ = pipeline(result, connected, context, scripted_response(mart, 'daily aggregate'))
     review = flow.start(case['text'], context=context)
     card = flow.follow_up(review.continuation, {'example_calculation': 'confirm'}, context=context).detail
     plan = result.approved_plan(card)
+    assert plan.mart_name == proposal(case)['name']
     assert plan.provenance == provenance and plan.date_column == case['day'] and plan.timezone == FIXTURE['timezone']
     assert (plan.filter_column, plan.filter_value) == tuple(case.get('filter', (None, None)))
     if case['op'] == 'sum':
@@ -89,3 +90,20 @@ def test_out_of_scope_proposals_fail_before_design(registered, change):
     with pytest.raises(ValueError):
         select_daily_design('일별 완료 결제액', registered=registered,
                             adapter=scripted(proposal(FIXTURE['cases'][0]) | change))
+
+
+@pytest.mark.parametrize(('change', 'field', 'rule'), [
+    ({'name': '결제 합계'}, 'name', 'ascii_identifier_required'),
+    ({'source': 'game_demo.purchases'}, 'source', 'registered_catalog_key_required'),
+    ({'day': 'purchases.purchased_at'}, 'day', 'registered_date_column_required'),
+    ({'timezone': '+09:00'}, 'timezone', 'iana_timezone_required'),
+    ({'operation': 'SUM'}, 'operation', 'aggregate_allowlist'),
+    ({'filter': 'COMPLETED'}, 'filter', 'exact_column_value_pair_required'),
+    ({'column': 'private_amount'}, 'column', 'registered_measure_column_required'),
+])
+def test_diagnostics_report_rule_not_model_value(registered, change, field, rule):
+    with pytest.raises(DesignSelectionError) as raised:
+        select_daily_design('daily sales', registered=registered,
+                            adapter=scripted(proposal(FIXTURE['cases'][0]) | change))
+    assert (raised.value.field, raised.value.rule) == (field, rule)
+    assert next(iter(change.values())) not in str(raised.value)
