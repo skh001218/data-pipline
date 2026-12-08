@@ -8,7 +8,7 @@ import sqlite3
 import stat
 from collections.abc import Generator, Iterator
 from contextlib import closing
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
@@ -127,19 +127,25 @@ def _filter_value(fields: dict[str, object], filter_column: str) -> str | None:
     raise Stage2SilverError("silver_payload_invalid")
 
 
+def _parse_offset_timestamp(value: object) -> datetime:
+    if type(value) is str and _OFFSET_TIMESTAMP.fullmatch(value):
+        timestamp = datetime.fromisoformat(value)
+        if timestamp.utcoffset() is not None:
+            return timestamp
+    raise ValueError("invalid_offset_timestamp")
+
+
 def _day_value(fields: dict[str, object], day_column: str, date_is_timestamptz: bool) -> str:
     day = fields.get(day_column)
     if type(day) is str:
         try:
             if date_is_timestamptz:
-                valid_day = (_OFFSET_TIMESTAMP.fullmatch(day) is not None
-                             and datetime.fromisoformat(day).utcoffset() is not None)
-            else:
-                valid_day = len(day) == 10 and date.fromisoformat(day).isoformat() == day
+                _parse_offset_timestamp(day)
+                return day
+            if len(day) == 10 and date.fromisoformat(day).isoformat() == day:
+                return day
         except ValueError:
-            valid_day = False
-        if valid_day:
-            return day
+            pass
     raise Stage2SilverError("silver_payload_invalid")
 
 
@@ -244,6 +250,43 @@ def _verified_payloads(
     else:
         return
     raise Stage2SilverError("silver_sqlite_read_failed")
+
+
+def read_stage2_observed_timestamp(
+    artifacts: FirstLoadArtifacts,
+    *,
+    expected_sha256: str,
+    expected_source_count: int,
+    expected_bronze_count: int,
+    expected_silver_count: int,
+    column: str,
+) -> str | None:
+    """Preview the latest verified TIMESTAMPTZ as scalar metadata in UTC.
+
+    The trusted caller supplies the approved TIMESTAMPTZ column and first-load
+    receipt. Empty tables and columns containing only nulls yield None.
+    """
+    latest: datetime | None = None
+    with closing(_verified_payloads(
+        artifacts,
+        expected_sha256=expected_sha256,
+        expected_source_count=expected_source_count,
+        expected_bronze_count=expected_bronze_count,
+        expected_silver_count=expected_silver_count,
+        columns=(column,),
+    )) as payloads:
+        for payload in payloads:
+            fields = _payload_fields(payload)
+            value = fields.get(column)
+            if value is None and column in fields:
+                continue
+            try:
+                timestamp = _parse_offset_timestamp(value).astimezone(UTC)
+            except (ValueError, OverflowError):
+                raise Stage2SilverError("silver_payload_invalid") from None
+            if latest is None or timestamp > latest:
+                latest = timestamp
+    return latest.isoformat() if latest is not None else None
 
 
 def read_stage2_silver(
