@@ -63,6 +63,7 @@
     permission_denied: '데이터베이스 권한을 확인해 주세요.',
     connection_failed: 'PostgreSQL 연결에 실패했습니다.',
     read_only_required: '쓰기 권한이 있는 계정은 연결할 수 없습니다.',
+    public_temp_required_revoke: '이 DB는 PUBLIC에 TEMP 권한을 부여해 모든 계정이 상속합니다. 개별 계정에서 TEMP를 회수해도 해결되지 않습니다. DB 소유자에게 기존 이용자 영향 검토 또는 별도 읽기 전용 DB를 요청해 주세요.',
     writer_role: '쓰기 권한이 있는 계정은 연결할 수 없습니다.',
     unregistered_target: '설치에 등록되지 않은 접속 대상입니다.',
     no_readable_tables: '이 계정이 읽을 수 있는 테이블이 없습니다.',
@@ -432,9 +433,13 @@
       const password = field(form, '비밀번호', { type: 'password' });
       password.autocomplete = 'off';
       field(form, 'TLS', {
-        options: [['require', 'TLS 사용'], ['disable', 'TLS 사용 안 함']],
+        options: [['require', 'TLS: 인증서와 호스트 이름 검증 (verify-full)'], ['disable', 'TLS 없음 — 사전 허용된 사설 경로만']],
         value: connection.tls, update: value => { connection.tls = value; },
       });
+      const readerGuide = node('details', undefined, form);
+      node('summary', '읽기 전용 계정 만들기 (DB 소유자용 예시)', readerGuide);
+      node('p', 'DB·스키마·테이블 이름은 허용할 대상으로 바꾸세요. 비밀번호는 소유자의 안전한 절차로 설정하세요. PUBLIC의 TEMP/CREATE 및 상속·소유권은 별도로 점검해야 하며 이 예시는 현재 권한을 변경하지 않습니다.', readerGuide);
+      node('pre', 'CREATE ROLE explorer_reader LOGIN;\nGRANT CONNECT ON DATABASE example_db TO explorer_reader;\nGRANT USAGE ON SCHEMA example_schema TO explorer_reader;\nGRANT SELECT ON TABLE example_schema.example_table TO explorer_reader;', readerGuide);
       formAction(form, '연결 확인 및 테이블 검색', () => {
         draft.name = draft.name.trim();
         connection.host = connection.host.trim();

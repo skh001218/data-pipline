@@ -21,6 +21,18 @@ _SOURCE_PRIVILEGES = postgres._PRIVILEGES.replace(
 )
 
 
+# Diagnose only a rejected session; never make a privilege exception here.
+_PUBLIC_TEMP = """
+SELECT EXISTS (
+    SELECT 1 FROM pg_catalog.pg_database d
+    CROSS JOIN LATERAL pg_catalog.aclexplode(
+        COALESCE(d.datacl, pg_catalog.acldefault('d', d.datdba))) AS a
+    WHERE d.datname = current_database() AND a.grantee = 0
+      AND a.privilege_type = 'TEMPORARY'
+)
+"""
+
+
 def source_connector(directory):
     """Build a connector for installer-registered targets and trusted collection queries."""
     root = Path(directory)
@@ -70,6 +82,10 @@ def source_connector(directory):
                 with connection.cursor() as cursor:
                     cursor.execute(_SOURCE_PRIVILEGES, (username,))
                     checks = cursor.fetchone()
+                    if checks == (True, True):
+                        cursor.execute(_PUBLIC_TEMP)
+                        if cursor.fetchone() == (True,):
+                            raise Rejected("public_temp_required_revoke")
 
                 if checks == (True, False):
                     connection.rollback()
