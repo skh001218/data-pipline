@@ -17,8 +17,13 @@ _REGISTRY = {
     _SHIPMENTS: {
         "posted_on": "date", "arrived_on": "date", "units": "bigint", "boxes": "integer",
         "event_at": "timestamp with time zone", "legacy_day": "text", "forecast": "double precision",
+        "recorded_at": "timestamp(3) with time zone", "wall_time": "timestamp without time zone",
+        "service level": "character varying(40)", "label": "varchar",
     },
-    _CREDITS: {"credit date": "date", 'amount "net"': "numeric(38,10)", "adjustment": "numeric"},
+    _CREDITS: {
+        "credit date": "date", 'amount "net"': "numeric(38,10)", "adjustment": "numeric",
+        "credited_at": "timestamp with time zone", "memo": "text",
+    },
 }
 
 
@@ -114,7 +119,8 @@ def test_numeric_preserves_wide_precision_and_finest_observed_scale():
 @pytest.mark.parametrize(("relation", "day", "measure", "reason"), [
     (("other_schema", "Shipments"), "posted_on", "units", "registered_relation_required"),
     (_SHIPMENTS, "credit date", "units", "registered_postgres_date_required"),
-    (_SHIPMENTS, "event_at", "units", "registered_postgres_date_required"),
+    (_SHIPMENTS, "event_at", "units", "iana_timezone_required"),
+    (_SHIPMENTS, "wall_time", "units", "registered_postgres_date_required"),
     (_SHIPMENTS, "legacy_day", "units", "registered_postgres_date_required"),
     (_SHIPMENTS, None, "units", "registered_postgres_date_required"),
     (_SHIPMENTS, "posted_on", "forecast", "registered_exact_sum_measure_required"),
@@ -185,3 +191,140 @@ def test_empty_verified_rows_are_valid_but_missing_or_malformed_input_is_rejecte
     for invalid in (None, "", {}):
         with pytest.raises(ValueError, match="^silver_rows_iterable_required$"):
             prepare_stage2_daily_aggregate(_REGISTRY, _SHIPMENTS, invalid, **options)
+
+
+@pytest.mark.parametrize(("zone", "expected"), [
+    ("UTC", (("2026-05-01", 3), ("2026-05-02", 4))),
+    ("Asia/Seoul", (("2026-05-01", 1), ("2026-05-02", 6))),
+])
+def test_timestamp_bucketing_at_utc_and_seoul_midnight(zone, expected):
+    silver = (
+        {"event_at": datetime(2026, 5, 2, tzinfo=timezone.utc), "units": 4},
+        {"event_at": "2026-05-01 14:59:59.999999+00", "units": 1},
+        {"event_at": "2026-05-02T00:00:00+09:00", "units": 2},
+    )
+    candidate = prepare_stage2_daily_aggregate(
+        _REGISTRY, _SHIPMENTS, silver, date_column="event_at", measure_column="units", timezone=zone,
+    )
+    assert candidate.rows == expected
+
+
+@pytest.mark.parametrize(("before_midnight", "at_midnight", "expected"), [
+    ("2026-03-09T03:59:59.999Z", "2026-03-09T04:00:00Z", (("2026-03-08", 1), ("2026-03-09", 2))),
+    ("2026-11-02T04:59:59.999Z", "2026-11-02T05:00:00Z", (("2026-11-01", 1), ("2026-11-02", 2))),
+])
+def test_timestamp_precision_and_dst_midnight(before_midnight, at_midnight, expected):
+    candidate = prepare_stage2_daily_aggregate(
+        _REGISTRY, _SHIPMENTS,
+        [{"recorded_at": before_midnight, "units": 1}, {"recorded_at": at_midnight, "units": 2}],
+        date_column="recorded_at", measure_column="units", timezone="America/New_York",
+    )
+    assert candidate.rows == expected
+
+
+@pytest.mark.parametrize("value", [
+    date(2026, 5, 1), datetime(2026, 5, 1), 1777593600, "2026-05-01",
+    "2026-05-01T00:00:00", "2026-05-01T00:00Z", "2026-05-01T00:00:00Z ",
+    "2026-05-01T00:00:00.1234567Z", "2026-05-01T00:00:00+01:60", "2026-02-29T00:00:00Z",
+])
+def test_timestamp_requires_an_exact_offset_aware_value(value):
+    with pytest.raises(ValueError, match="^row 1: invalid_offset_timestamp$"):
+        prepare_stage2_daily_aggregate(
+            _REGISTRY, _SHIPMENTS, [{"event_at": value, "units": 1}],
+            date_column="event_at", measure_column="units", timezone="UTC",
+        )
+
+
+@pytest.mark.parametrize(("day", "zone", "filter_args", "reason"), [
+    ("posted_on", "UTC", {}, "timezone_not_allowed_for_date"),
+    ("event_at", "", {}, "iana_timezone_required"),
+    ("event_at", "+09:00", {}, "iana_timezone_required"),
+    ("event_at", "Asia/Unknown", {}, "iana_timezone_required"),
+    ("event_at", "/etc/localtime", {}, "iana_timezone_required"),
+    ("event_at", "localtime", {}, "iana_timezone_required"),
+    ("event_at", 9, {}, "iana_timezone_required"),
+    ("posted_on", None, {"filter_column": "label"}, "filter_column_and_value_required"),
+    ("posted_on", None, {"filter_value": ""}, "filter_column_and_value_required"),
+    ("posted_on", None, {"filter_column": "absent", "filter_value": "x"}, "registered_postgres_text_filter_required"),
+    ("posted_on", None, {"filter_column": "units", "filter_value": "1"}, "registered_postgres_text_filter_required"),
+    ("posted_on", None, {"filter_column": "label", "filter_value": 1}, "invalid_text_filter_literal"),
+    ("posted_on", None, {"filter_column": "label", "filter_value": "x\x00"}, "invalid_text_filter_literal"),
+])
+def test_invalid_timezone_and_filter_bindings_fail_before_reading(day, zone, filter_args, reason):
+    def unreadable():
+        pytest.fail("Silver rows were read before resolving timezone and filter bindings")
+        yield
+
+    with pytest.raises(DailyAggregateClarification, match=f"^{reason}$"):
+        prepare_stage2_daily_aggregate(
+            _REGISTRY, _SHIPMENTS, unreadable(), date_column=day, measure_column="units",
+            timezone=zone, **filter_args,
+        )
+
+
+@pytest.mark.parametrize(("column", "literal"), [
+    ("legacy_day", " A' OR 1=1 "),
+    ("legacy_day", "NULL"),
+    ("service level", "01"),
+    ("label", ""),
+])
+def test_filter_matches_literal_text_only(column, literal):
+    silver = (
+        {"posted_on": "2026-05-01", "units": 5, column: literal},
+        {column: literal + " "},
+        {column: None},
+    )
+    result = prepare_stage2_daily_aggregate(
+        _REGISTRY, _SHIPMENTS, silver, date_column="posted_on", measure_column="units",
+        filter_column=column, filter_value=literal,
+    )
+    assert result.rows == (("2026-05-01", 5),)
+
+
+@pytest.mark.parametrize(("filter_data", "reason"), [
+    ({}, "filter_column_missing"),
+    ({"label": 1}, "invalid_text_filter_value"),
+    ({"label": "x\x00"}, "invalid_text_filter_value"),
+])
+def test_filter_column_must_be_present_and_text_or_null(filter_data, reason):
+    silver = (
+        {"posted_on": "2026-05-01", "units": 1, "label": "1"},
+        {"posted_on": "2026-05-01", "units": 2, **filter_data},
+    )
+    with pytest.raises(ValueError, match=f"^row 2: {reason}$"):
+        prepare_stage2_daily_aggregate(
+            _REGISTRY, _SHIPMENTS, silver, date_column="posted_on", measure_column="units",
+            filter_column="label", filter_value="1",
+        )
+
+
+def test_filtered_timestamp_sum_preserves_exact_numeric_values():
+    large = Decimal("1234567890123456789012345678.1234567890")
+    silver = (
+        {"credited_at": "2026-05-01T15:00:00Z", "adjustment": large, "memo": "credit"},
+        {"credited_at": "2026-05-02T00:00:01+09:00", "adjustment": Decimal("0.0000000001"), "memo": "credit"},
+        {"credited_at": "2026-05-01T15:15:00Z", "adjustment": large.copy_negate(), "memo": "credit"},
+        {"credited_at": "2026-05-01T15:15:00Z", "adjustment": 100, "memo": "Credit"},
+    )
+    with localcontext() as context:
+        context.prec = 2
+        context.traps[Inexact] = True
+        candidate = prepare_stage2_daily_aggregate(
+            _REGISTRY, _CREDITS, silver, date_column="credited_at", measure_column="adjustment",
+            timezone="Asia/Seoul", filter_column="memo", filter_value="credit",
+        )
+    assert len(candidate.rows) == 1
+    day, total = candidate.rows[0]
+    assert day == "2026-05-02"
+    assert total.as_tuple() == Decimal("0.0000000001").as_tuple()
+
+
+def test_date_aggregate_explicit_defaults_match_legacy_call():
+    silver = [{"posted_on": date(2026, 5, 1), "units": 2}, {"posted_on": "2026-05-01", "units": 3}]
+    options = {"date_column": "posted_on", "measure_column": "units"}
+    legacy = prepare_stage2_daily_aggregate(_REGISTRY, _SHIPMENTS, silver, **options)
+    explicit = prepare_stage2_daily_aggregate(
+        _REGISTRY, _SHIPMENTS, silver, **options, timezone=None, filter_column=None, filter_value=None,
+    )
+    assert legacy == explicit
+    assert explicit.rows == (("2026-05-01", 5),)

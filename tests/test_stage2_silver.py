@@ -1,6 +1,7 @@
 """합성 bronze 입력으로 최소 silver 동작을 검증한다."""
 
 import hashlib
+import json
 import sqlite3
 from contextlib import closing
 from dataclasses import replace
@@ -420,6 +421,86 @@ def read_approved(artifacts, digest, *, count=1, **overrides):
     return stage2_silver.read_stage2_silver(artifacts, **(options | overrides))
 
 
+def read_choices(artifacts, digest, *, count=1, **overrides):
+    options = {
+        "expected_sha256": digest,
+        "expected_source_count": count,
+        "expected_bronze_count": count,
+        "expected_silver_count": count,
+        "filter_column": "Customer ID",
+    }
+    return stage2_silver.read_stage2_filter_choices(artifacts, **(options | overrides))
+
+
+def filter_payload(value):
+    return json.dumps({**json.loads(SILVER_PAYLOAD), "Customer ID": value})
+
+
+def test_silver_filter_projects_only_exact_text_and_null(first_load_silver):
+    values = ["0001", " 0001 ", None, "Cafe\u0301", "Café", "0001"]
+    artifacts, digest = first_load_silver(
+        (number, "private-key", filter_payload(value)) for number, value in enumerate(values, 1)
+    )
+
+    assert read_approved(artifacts, digest, count=len(values), filter_column="Customer ID") == tuple(
+        {"Booked day": "2026-12-08", "order-total": 1, "Customer ID": value} for value in values
+    )
+    assert read_choices(artifacts, digest, count=len(values)) == (" 0001 ", "0001", "Cafe\u0301", "Café")
+
+
+@pytest.mark.parametrize("value", [7, True, ["0001"], {"id": "0001"}])
+def test_filter_readers_reject_nontext_payload_values(first_load_silver, value):
+    artifacts, digest = first_load_silver([(1, None, filter_payload(value))])
+    with pytest.raises(stage2_silver.Stage2SilverError, match="^silver_payload_invalid$"):
+        read_approved(artifacts, digest, filter_column="Customer ID")
+    with pytest.raises(stage2_silver.Stage2SilverError, match="^silver_payload_invalid$"):
+        read_choices(artifacts, digest)
+
+
+def test_filter_readers_require_the_exact_column_name(first_load_silver):
+    artifacts, digest = first_load_silver([(1, None, filter_payload("0001"))])
+    with pytest.raises(stage2_silver.Stage2SilverError, match="^silver_payload_invalid$"):
+        read_approved(artifacts, digest, filter_column="customer id")
+    with pytest.raises(stage2_silver.Stage2SilverError, match="^silver_payload_invalid$"):
+        read_choices(artifacts, digest, filter_column="customer id")
+    with pytest.raises(stage2_silver.Stage2SilverError, match="^silver_projection_invalid$"):
+        read_approved(artifacts, digest, filter_column="Booked day")
+
+
+def test_filter_choices_reads_one_column_and_ignores_nulls(first_load_silver):
+    artifacts, digest = first_load_silver([
+        (1, "private-key", '{"Customer ID":"0001","order-total":"invalid for publishing"}'),
+        (2, "another-key", '{"Customer ID":null}'),
+    ])
+    assert read_choices(artifacts, digest, count=2) == ("0001",)
+
+
+def test_filter_choices_accepts_an_attested_empty_relation(first_load_silver):
+    artifacts, digest = first_load_silver([])
+    assert read_choices(artifacts, digest, count=0) == ()
+
+
+@pytest.mark.parametrize("value", ["", "x\nprivate", "\x00", "\u202e", "\ud800", "x" * 257])
+def test_filter_choices_rejects_unsafe_or_oversized_values(first_load_silver, value):
+    artifacts, digest = first_load_silver([(1, None, filter_payload(value))])
+    with pytest.raises(stage2_silver.Stage2SilverError, match="^silver_filter_value_invalid$") as error:
+        read_choices(artifacts, digest)
+    assert error.value.__context__ is None
+
+
+@pytest.mark.parametrize("distinct", [100, 101])
+def test_filter_choices_bounds_distinct_values(first_load_silver, distinct):
+    values = [f"{number:0256d}" for number in range(distinct)]
+    artifacts, digest = first_load_silver(
+        (number, None, filter_payload(value)) for number, value in enumerate([values[0], *values], 1)
+    )
+    if distinct == 100:
+        assert read_choices(artifacts, digest, count=distinct + 1) == tuple(values)
+    else:
+        with pytest.raises(stage2_silver.Stage2SilverError, match="^silver_filter_choices_limit$"):
+            read_choices(artifacts, digest, count=distinct + 1)
+
+
 def test_approved_silver_preserves_precision_and_projects_only_requested_fields(first_load_silver):
     amount = "12345678901234567890.0123456789012345678900"
     wide_integer = "9" * 5000
@@ -440,6 +521,39 @@ def test_approved_silver_preserves_precision_and_projects_only_requested_fields(
     assert type(rows[2]["order-total"]) is int
 
 
+def test_approved_silver_projects_exact_aware_timestamps_when_requested(first_load_silver):
+    timestamps = (
+        "2026-12-08T00:00:00.123456+00:00",
+        "2026-12-08 00:00:00+00",
+        "2026-12-08T09:00:00+09:00",
+        "2026-12-08T00:00:00Z",
+    )
+    artifacts, digest = first_load_silver(
+        (ordinal, "private-key", filter_payload("0001").replace("2026-12-08", timestamp))
+        for ordinal, timestamp in enumerate(timestamps, 1)
+    )
+    assert read_approved(
+        artifacts, digest, count=len(timestamps), filter_column="Customer ID", date_is_timestamptz=True,
+    ) == tuple(
+        {"Booked day": timestamp, "order-total": 1, "Customer ID": "0001"} for timestamp in timestamps
+    )
+    with pytest.raises(stage2_silver.Stage2SilverError, match="^silver_payload_invalid$"):
+        read_approved(artifacts, digest, count=len(timestamps))
+
+
+@pytest.mark.parametrize("value", [
+    None, 1777593600, "2026-12-08", "infinity", "2026-12-08T00:00:00",
+    "2026-12-08T00:00Z", "2026-12-08T00:00:00Z ", "2026-12-08T00:00:00.1234567Z",
+    "2026-12-08T00:00:00+01:60", "2026-02-29T00:00:00Z",
+])
+def test_approved_silver_rejects_invalid_or_naive_timestamps(first_load_silver, value):
+    payload = json.dumps({**json.loads(SILVER_PAYLOAD), "Booked day": value})
+    artifacts, digest = first_load_silver([(1, None, payload)])
+    with pytest.raises(stage2_silver.Stage2SilverError, match="^silver_payload_invalid$") as error:
+        read_approved(artifacts, digest, date_is_timestamptz=True)
+    assert error.value.__context__ is None
+
+
 def test_approved_silver_accepts_attested_empty_relation(first_load_silver):
     artifacts, digest = first_load_silver([])
     assert read_approved(artifacts, digest, count=0) == ()
@@ -455,16 +569,20 @@ def test_approved_silver_rejects_same_size_tamper_before_sqlite(first_load_silve
     monkeypatch.setattr(sqlite3, "connect", lambda *_: pytest.fail("opened unverified bytes"))
     with pytest.raises(stage2_silver.Stage2SilverError, match="^silver_sha256_mismatch$"):
         read_approved(artifacts, digest)
+    with pytest.raises(stage2_silver.Stage2SilverError, match="^silver_sha256_mismatch$"):
+        read_choices(artifacts, digest)
 
 
+@pytest.mark.parametrize("choices_only", [False, True])
 def test_approved_silver_reads_detached_verified_bytes_with_query_only(
-    first_load_silver, monkeypatch,
+    first_load_silver, monkeypatch, choices_only,
 ):
-    artifacts, digest = first_load_silver()
+    artifacts, digest = first_load_silver([(1, None, filter_payload("0001"))])
     path = artifacts.silver_database
     original = path.read_bytes()
     replacement = path.with_name("replacement.sqlite")
-    replacement.write_bytes(original.replace(b'":1,', b'":9,'))
+    tampered = original.replace(b'"0001"', b'"0009"')
+    replacement.write_bytes(tampered)
     assert replacement.read_bytes() != original
     path.chmod(0o400)
     connect = sqlite3.connect
@@ -485,9 +603,14 @@ def test_approved_silver_reads_detached_verified_bytes_with_query_only(
         return connect(database, factory=CheckedConnection)
 
     monkeypatch.setattr(sqlite3, "connect", replace_after_digest)
-    assert read_approved(artifacts, digest)[0]["order-total"] == 1
+    if choices_only:
+        assert read_choices(artifacts, digest) == ("0001",)
+    else:
+        assert read_approved(artifacts, digest, filter_column="Customer ID") == (
+            {"Booked day": "2026-12-08", "order-total": 1, "Customer ID": "0001"},
+        )
     assert len(reads) == 1
-    assert path.read_bytes() == original.replace(b'":1,', b'":9,')
+    assert path.read_bytes() == tampered
     assert list(path.parent.iterdir()) == [path]
 
 
@@ -501,6 +624,8 @@ def test_approved_silver_rejects_wrong_sqlite_object(first_load_silver, schema):
     artifacts, digest = first_load_silver(schema=schema)
     with pytest.raises(stage2_silver.Stage2SilverError, match="^silver_table_mismatch$"):
         read_approved(artifacts, digest)
+    with pytest.raises(stage2_silver.Stage2SilverError, match="^silver_table_mismatch$"):
+        read_choices(artifacts, digest)
 
 
 @pytest.mark.parametrize("table", ["relation_01", "relation_101", "Relation_1", "relation_1; SELECT 1", "relation_2"])
@@ -518,9 +643,11 @@ def test_approved_silver_rejects_unbound_table_identifier(first_load_silver, tab
     ((0, 1), 2, "silver_row_number_mismatch"),
 ])
 def test_approved_silver_rejects_count_or_sequence_mismatch(first_load_silver, row_numbers, expected, code):
-    artifacts, digest = first_load_silver((number, None, SILVER_PAYLOAD) for number in row_numbers)
+    artifacts, digest = first_load_silver((number, None, filter_payload("0001")) for number in row_numbers)
     with pytest.raises(stage2_silver.Stage2SilverError, match=f"^{code}$"):
         read_approved(artifacts, digest, count=expected)
+    with pytest.raises(stage2_silver.Stage2SilverError, match=f"^{code}$"):
+        read_choices(artifacts, digest, count=expected)
 
 
 @pytest.mark.parametrize("counts", [

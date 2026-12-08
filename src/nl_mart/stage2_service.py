@@ -11,6 +11,7 @@ from datetime import date
 from threading import Lock
 from uuid import uuid4
 
+from db_explorer import stage2_silver
 from db_explorer.source_jobs import SourceJobs
 from db_explorer.stage2_silver import read_stage2_silver
 from db_explorer.stage2_source import FirstLoadEvidence, Stage2Source, resolve_stage2_source
@@ -36,7 +37,6 @@ from .stage2_query import (
 )
 from .stage2_query_planning import plan_stage2_query
 
-
 @dataclass(frozen=True)
 class Stage2CreateCard:
     """Server-owned card content; the target and digest shown are the bound ones."""
@@ -53,6 +53,10 @@ class Stage2CreateCard:
     interpretation: str
     synthetic_examples: tuple[str, ...]
     model_notice: str | None
+    timezone: str | None = None
+    filter_column: str | None = None
+    filter_value: str | None = None
+    filter_choices: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -62,6 +66,7 @@ class Stage2QueryCard:
     start: date
     end: date
     model_notice: str | None
+    timezone: str | None = None
 
 
 @dataclass(frozen=True)
@@ -96,10 +101,14 @@ class Stage2Service:
         gold_schema: str, open_gold: Callable[[PublicationEnrollment], Stage2GoldStore],
         model: ScriptedAdapter | CliAdapter, send_rows: Callable[[SlackQueryContext, Rows], None],
         explorer_url: str = '', metric_label: str | None = None,
+        timezone: str | None = None, filter_column: str | None = None, filter_value: str | None = None,
     ) -> None:
         self._jobs, self._gate, self._target = jobs, gate, target
         self._metric_id, self._metric_label = metric_id, metric_label or metric_id
         self._relation, self._date_column, self._measure_column = relation, date_column, measure_column
+        if (filter_column is None) != (filter_value is None):
+            raise ValueError('filter_column_and_default_value_required')
+        self._timezone, self._filter_column, self._filter_value = timezone, filter_column, filter_value
         self._gold_schema, self._open_gold, self._model = gold_schema, open_gold, model
         self._send_rows = send_rows
         self._model_notice = 'LLM 응답 재연' if isinstance(model, ScriptedAdapter) else None
@@ -134,9 +143,12 @@ class Stage2Service:
             PublicationSource(p.source_id, p.version, p.relation, receipt[1]), self._gold_schema,
         ))
 
-    def _designer(self, current: _Input) -> Stage2Design:
-        return Stage2Design(current.source, date_column=self._date_column,
-                            measure_column=self._measure_column, mart_name=self._target.name)
+    def _designer(self, current: _Input, filter_value: str | None = None) -> Stage2Design:
+        return Stage2Design(
+            current.source, date_column=self._date_column, measure_column=self._measure_column,
+            mart_name=self._target.name, timezone=self._timezone, filter_column=self._filter_column,
+            filter_value=self._filter_value if filter_value is None else filter_value,
+        )
 
     def _planning_scope(self, connected):
         try:
@@ -193,10 +205,42 @@ class Stage2Service:
         return review.binding if (current.enrollment == review.binding.enrollment
                                   and current.source.provenance == review.plan.provenance) else None
 
-    def prepare_create(self, turn: DesignTurn, context: PublicationContext) -> Stage2CreateCard | Outcome:
+    def prepare_create(
+        self, turn: DesignTurn, context: PublicationContext, *, selected_filter_value: str | None = None,
+    ) -> Stage2CreateCard | Outcome:
+        """Issue a new card for a trusted human selection (never a model tool argument)."""
         review = self._review(context)
         if review is None or review.turn is not turn or not isinstance(turn.detail, ApprovalCardInput):
             return Outcome(Status.INVALID)
+        choices: tuple[str, ...] = ()
+        if self._filter_column is None:
+            if selected_filter_value is not None:
+                return Outcome(Status.INVALID)
+        else:
+            if self._current_binding(context, review.binding.draft.draft_id) != review.binding:
+                return Outcome(Status.CHANGED)
+            try:
+                current = self._input()
+                if current.enrollment != review.binding.enrollment or current.source.provenance != review.plan.provenance:
+                    return Outcome(Status.CHANGED)
+                # Give only categorical choices to the human; this lookup
+                # returns no measure data and no choices reach the model.
+                choices = stage2_silver.read_stage2_filter_choices(
+                    current.source.artifacts, filter_column=self._filter_column, **_counts(current),
+                )
+                selected = review.plan.filter_value if selected_filter_value is None else selected_filter_value
+                if type(selected) is not str or selected not in choices:
+                    return Outcome(Status.INVALID)
+                if selected != review.plan.filter_value:
+                    plan = self._designer(current, selected).approved_plan(turn.detail)
+                    draft = ValidatedPublicationDraft(uuid4().hex, current.enrollment.source, plan.draft_digest)
+                    with self._lock:
+                        if self._reviews.get(context) is not review:
+                            return Outcome(Status.CHANGED)
+                        review = _Review(turn, plan, PublicationBinding(current.enrollment, draft))
+                        self._reviews[context] = review
+            except ValueError:
+                return Outcome(Status.INVALID)
         token = self._approval.prepare(context, review.binding)
         if isinstance(token, Outcome):
             return token
@@ -204,7 +248,8 @@ class Stage2Service:
         return Stage2CreateCard(token, plan.provenance.source_id, plan.provenance.version,
                                plan.provenance.relation, review.binding.enrollment.gold_target, plan.mart_name,
                                plan.date_column, plan.measure_column, plan.draft_digest,
-                               turn.detail.interpretation, turn.detail.example_rows, self._model_notice)
+                               turn.detail.interpretation, turn.detail.example_rows, self._model_notice,
+                               plan.timezone, plan.filter_column, plan.filter_value, choices)
 
     def _publish(self, context: PublicationContext, binding: PublicationBinding) -> Outcome:
         try:
@@ -216,18 +261,18 @@ class Stage2Service:
                     or not self._allowed_to_create(context)):
                 return Outcome(Status.CHANGED)
             plan = review.plan
-            (relation_load,) = current.evidence.result.relations
+            projection = {} if plan.filter_column is None else {'filter_column': plan.filter_column}
+            day_type = {} if plan.timezone is None else {'date_is_timestamptz': True}
             rows = read_stage2_silver(
-                current.source.artifacts, expected_sha256=current.enrollment.source.silver_identity,
-                expected_source_count=relation_load.source_count, expected_bronze_count=relation_load.bronze_count,
-                expected_silver_count=relation_load.silver_count,
-                day_column=plan.date_column, amount_column=plan.measure_column,
+                current.source.artifacts, day_column=plan.date_column, amount_column=plan.measure_column,
+                **_counts(current), **projection, **day_type,
             )
             schema, table = plan.provenance.relation.split('.')
             types = {name: field['type_name'] for name, field in current.source.metadata.tables[table]['columns'].items()}
             candidate = prepare_stage2_daily_aggregate(
                 {(schema, table): types}, (schema, table), rows,
                 date_column=plan.date_column, measure_column=plan.measure_column,
+                timezone=plan.timezone, filter_column=plan.filter_column, filter_value=plan.filter_value,
             )
             store = self._open_gold(binding.enrollment)
             version = store.publish_and_register(
@@ -287,7 +332,14 @@ class Stage2Service:
         pending = self.prepare_query(plan, context)
         if isinstance(pending, QueryStatus):
             return pending
-        return Stage2QueryCard(pending.token, plan.metric, plan.start, plan.end, self._model_notice)
+        return Stage2QueryCard(pending.token, plan.metric, plan.start, plan.end, self._model_notice, self._timezone)
 
     def view(self, token: str, context: SlackQueryContext) -> QueryStatus:
         return self._query.click(token, context)
+
+
+def _counts(current: _Input) -> dict:
+    (relation,) = current.evidence.result.relations
+    return dict(expected_sha256=current.enrollment.source.silver_identity,
+                expected_source_count=relation.source_count, expected_bronze_count=relation.bronze_count,
+                expected_silver_count=relation.silver_count)

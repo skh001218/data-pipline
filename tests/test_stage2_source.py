@@ -32,12 +32,19 @@ def registration(tmp_path, monkeypatch):
         ("id", "bigint", False),
         ("order_date", "date", False),
         ("created_at", "timestamp(3) with time zone", True),
+        ("imported_at", "timestamp with time zone", False),
+        ("invalid_precision", "timestamp(7) with time zone", False),
+        ("timestamp_alias", "timestamptz", False),
         ("amount", "numeric(12,2)", True),
         ("subtotal", "double precision", None),
         ("clock", "time without time zone", True),
         ("days", "date[]", True),
         ("money_domain", "private.amount_domain", True),
         ("description", "text", True),
+        ("region", "character varying(30)", False),
+        ("category_code", "varchar", None),
+        ("labels", "text[]", True),
+        ("category_domain", "private.category", True),
         ("QuotedNumber", "integer", True),
     ])
     customers = inspected_table("customers", [("credit_limit", "numeric", True)])
@@ -113,17 +120,36 @@ def test_verified_handoff_separates_registered_metadata_from_artifacts(registrat
         "date_columns": [
             {"name": "order_date", "type_name": "date", "nullable": False},
             {"name": "created_at", "type_name": "timestamp(3) with time zone", "nullable": True},
+            {"name": "imported_at", "type_name": "timestamp with time zone", "nullable": False},
         ],
         "numeric_columns": [
             {"name": "id", "type_name": "bigint", "nullable": False},
             {"name": "amount", "type_name": "numeric(12,2)", "nullable": True},
             {"name": "subtotal", "type_name": "double precision", "nullable": None},
         ],
+        "categorical_columns": [
+            {"name": "description", "type_name": "text", "nullable": True},
+            {"name": "region", "type_name": "character varying(30)", "nullable": False},
+            {"name": "category_code", "type_name": "varchar", "nullable": None},
+        ],
     }
     context["numeric_columns"].clear()
+    context["categorical_columns"][0]["name"] = "changed"
     assert len(source.model_context()["numeric_columns"]) == 3
+    assert source.model_context()["categorical_columns"][0]["name"] == "description"
     for private in ("private-", "fixture-admin", "internal-target", "customers", "relation_2", "sqlite"):
         assert private not in json.dumps(source.model_context())
+
+
+def test_no_categorical_key_for_a_relation_without_text_columns(registration, evidence):
+    _, version, _ = registration
+    customer = replace(
+        evidence, provenance=SourceProvenance(
+            "src_shop", version.version, version.config_sha256, "pg:public:customers", "public.customers",
+        ),
+    )
+    source = resolve(registration, lambda _: customer, relation="public.customers")
+    assert "categorical_columns" not in source.model_context()
 
 
 def test_status_telemetry_and_files_do_not_supply_evidence(registration, evidence):

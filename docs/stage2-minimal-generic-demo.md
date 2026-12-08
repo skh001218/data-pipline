@@ -1,6 +1,6 @@
 # 2단계 최소 범용 시연 — 서비스 인계와 수락 기준
 
-기준: 기획 v21.14 및 DB 탐색기 v3.5, main `2d2dc9c`. 범위는 등록된 PostgreSQL 테이블 하나, `DATE` 일자와 정수/`NUMERIC` 측정값의 일별 합계 마트 하나, 등록 지표 조회 한 건이다. 지속 CDC나 10분 갱신, I1 마감, AC-R09, 기존 Retail 자원은 대상이 아니다.
+기준: 기획 v21.14 및 DB 탐색기 v3.5. 범위는 등록된 PostgreSQL 테이블 하나의 일별 합계 마트 하나와 등록 지표 조회 한 건이다. `DATE`는 그대로 사용하고, `TIMESTAMPTZ`는 명시한 IANA 시간대의 날짜로 집계한다. 측정값은 정수/`NUMERIC`이며, 선택적으로 서버가 허용한 문자열 열 하나의 실제 관측값과 정확히 일치하는 행만 더한다. 지속 CDC나 10분 갱신, I1 마감, AC-R09, 기존 Retail 자원은 대상이 아니다.
 
 ## 서비스 경계
 
@@ -34,4 +34,13 @@
 
 - 격리 PostgreSQL 18.7, Iceberg Bronze, SQLite Silver, PostgreSQL Gold와 가짜 Slack 전송기로 `shipping.parcel_tally`(정수)와 `billing.credit_ledger`(고정밀 NUMERIC)를 시험했다. 실제 등록 마법사부터 자연어 요청/초안 응답 재연, 검토·승인, 게시·지표 등록, [보기]까지 각 1회 연결했다. 독립 원천 SQL의 일별 집계는 각 Gold 게시본 및 같은 범위의 Slack 전송 행과 일치했다. 승인 전 Silver 실행과 [보기] 전 결과 읽기, 모델 페이로드의 원천/결과값 전송은 모두 0이었다.
 - 관련 회귀와 종단 시험 714건이 통과했다. 기존 dbt `test_declares_minimal_fact_checks_and_create_only_materialization`의 `replace` 정규식 실패는 변경 전 `2d2dc9c`에서도 재현했으며, 이 시연에서 dbt 경로는 변경하지 않았다.
-- 실제 `#data-report`, 운영 데이터와 구독 모델 검증은 아직 수행하지 않았다. 운영 입력(사용자가 생성할 테이블/표본), 데브의 게시 서비스 연결과 프로비저닝, 정해진 시험 사용자·채널에 대한 적용 및 실행 범위 확인이 남아 있다.
+- 실제 `#data-report`, 운영 데이터와 구독 모델 검증은 아직 수행하지 않았다. 운영 입력은 사용자가 적재하며, 데브가 게시 서비스를 연결하고 권한을 준비한다.
+
+## 이번 시연: 일별 완료 결제액
+
+- 운영 준비값: `game_demo.purchases` / `purchase_id` / `purchased_at` / `Asia/Seoul` / `paid_amount` / `payment_status = 'COMPLETED'` / `dm_daily_payment` / 게시 대상 `gold_<source_id>`. 조회 범위 `2026-11-01`~`2026-11-10`(양 끝 포함). 나머지 게임 테이블은 이 마트에 등록하거나 조인하지 않는다.
+- `Stage2Service` 생성 시 `timezone`, `filter_column`, 기본 `filter_value`를 운영 설정으로 전달한다. `prepare_create` 승인 카드에는 `timezone`, `filter_column`, `filter_value`, `filter_choices`를 사람에게만 표시한다. `filter_choices`는 검증된 Silver에서 읽은 한 열의 제한된 고유값 목록이다. Slack에서 링크·멘션 등을 해석하지 않는 일반 텍스트로 표시한다. 목록 선택 이벤트는 사람의 인증된 요청으로 받아 `prepare_create(..., selected_filter_value=...)`로 새 카드를 발행한다. 선택이 바뀌면 이전 토큰으로 게시하지 못한다. 모델은 목록이나 선택값을 도구에서 받지 않는다.
+- 독립 정답 SQL: `SELECT (purchased_at AT TIME ZONE 'Asia/Seoul')::date AS day, SUM(paid_amount) FROM game_demo.purchases WHERE payment_status = 'COMPLETED' GROUP BY 1 ORDER BY 1;`. 취소·환불은 제외하고, 합계는 47,300이다.
+- 제공 원본을 재현하려면 격리 테스트 환경에서 `STAGE2_GAME_SOURCE_SQL=/absolute/path/game_source_tables-postgres.sql .venv/bin/python -m pytest -q tests/test_stage2_game_source_e2e.py`를 사용한다. 이 SQL을 운영 DB에 쓰는 주체는 사용자이며, 시연 시험 코드는 운영 DB에 연결하지 않는다.
+- 격리 PostgreSQL 18.7에서 제공 SQL의 원천 정답 시험과 등록 → Bronze/Silver → 승인 → Gold/등록 → [보기] 종단 시험이 통과했다. 일별 값은 11/01 6,600, 11/02 11,000, 11/03 2,200, 11/08 5,500, 11/09 11,000, 11/10 11,000으로 원천 독립 SQL·Gold·격리 Slack 전송값이 모두 같았다. 기존 714건을 포함해 관련 회귀 795건이 통과했다.
+- 사용자 수 `COUNT(DISTINCT ...)`와 추가 마트는 첫 시연을 막지 않도록 후속 범위로 둔다.
