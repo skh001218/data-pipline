@@ -69,7 +69,7 @@ class Element {
   }
 }
 
-async function harness({ user = alice, csrf = "csrf-alice", values = new Map(), mode = "expert" } = {}) {
+async function harness({ user = alice, csrf = "csrf-alice", values = new Map(), mode = "expert", connections } = {}) {
   const document = { createElement: (tag) => new Element(tag, document) };
   const page = document.createElement("body");
   for (const [, tag, id] of index.matchAll(/<(\w+)\b[^>]*\bid="([^"]+)"/g)) {
@@ -91,6 +91,11 @@ async function harness({ user = alice, csrf = "csrf-alice", values = new Map(), 
   const requests = [];
   const server = {
     user, csrf,
+    connections: connections ?? (() => ({ connections: [
+      { id: "batch", name: "Batch", tab: "mart", engine: "postgresql", queryAvailable: true },
+      { id: "realtime", name: "Realtime", tab: "mart", engine: "clickhouse" },
+      { id: "source", name: "Source", tab: "operational", engine: "postgresql" },
+    ] })),
     connect: ({ id }) => connected(id),
     query: () => result("result value"),
   };
@@ -100,11 +105,7 @@ async function harness({ user = alice, csrf = "csrf-alice", values = new Map(), 
       case "/api/session":
         return response({ configured: true, user: server.user, csrf: server.csrf });
       case "/api/explorer/connections":
-        return response({ connections: [
-          { id: "batch", name: "Batch", tab: "mart", engine: "postgresql", queryAvailable: true },
-          { id: "realtime", name: "Realtime", tab: "mart", engine: "clickhouse" },
-          { id: "source", name: "Source", tab: "operational", engine: "postgresql" },
-        ] });
+        return response(server.connections());
       case "/api/explorer/connect":
         return server.connect(JSON.parse(options.body));
       case "/api/explorer/query":
@@ -148,6 +149,27 @@ async function harness({ user = alice, csrf = "csrf-alice", values = new Map(), 
   const queryRequests = () => requests.filter(({ path }) => path === "/api/explorer/query");
   return { server, requests, queryRequests, values, useTab, select, connect, editor, queryPane, run, root, byId };
 }
+
+test("explains the empty operating scope, preserves the mart choice, and reloads after activation", async () => {
+  const mart = { id: "batch", name: "Batch", tab: "mart", engine: "postgresql" };
+  const source = { id: "source", name: "Source", tab: "operational", engine: "postgresql" };
+  const app = await harness({ connections: () => ({ connections: [mart], operationalStatus: "no_active_source" }) });
+  const panel = app.byId("explorer-operational-panel");
+  const picker = app.byId("explorer-operational-connection");
+  const notice = () => panel.find((node) => node.textContent.includes("첫 적재가 완료됐는지"));
+  const reload = panel.find((node) => node.textContent === "연결 목록 다시 불러오기");
+  assert.ok(notice());
+  assert.equal(reload.hidden, false);
+  assert.deepEqual(picker.children.map((option) => option.attributes.value), [""]);
+  assert.ok(app.byId("explorer-mart-connection").children.some((option) => option.attributes.value === "batch"));
+  assert.equal(app.byId("explorer-mart-panel").find((node) => node.textContent.includes("첫 적재가 완료됐는지")), undefined);
+  app.server.connections = () => ({ connections: [mart, source] });
+  reload.dispatch("click");
+  await flush();
+  assert.equal(notice(), undefined);
+  assert.equal(reload.hidden, true);
+  assert.ok(picker.children.some((option) => option.attributes.value === "source"));
+});
 
 test("loads the standalone query assets before the explorer uses them", () => {
   assert.ok(scripts.indexOf("query_history.js") >= 0);

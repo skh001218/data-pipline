@@ -57,6 +57,11 @@ def verify(fixture, cert):
             return [row['id'] for row in result['connections'] if row['tab'] == 'operational']
 
         assert source_targets() == []
+        operating_panel = reader.locator('#explorer-operational-panel')
+        activation_notice = operating_panel.get_by_text('설치 관리자에게 소스 연결과 첫 적재가 완료됐는지', exact=False)
+        reload_connections = operating_panel.get_by_role('button', name='연결 목록 다시 불러오기')
+        expect(activation_notice).to_be_visible()
+        expect(reload_connections).to_be_enabled()
         assert api(reader, root + 'connect', login)[0] == 404
         assert api(reader, root + 'connect', dict(login, host='pg', port=5432))[0] == 400
         page = open_as(fixture['admin'])
@@ -120,6 +125,9 @@ def verify(fixture, cert):
         expect(panel.locator('time')).to_have_attribute('datetime', iso_for_browser)
         expect(panel.get_by_text('지속 수집 지연: 확인 불가 (검증된 수집 기준점 없음)', exact=True)).to_be_visible()
         assert source_targets() == ['source']
+        reload_connections.click()
+        expect(activation_notice).to_be_hidden()
+        expect(operating_panel.locator('option[value="source"]')).to_have_count(1)
         assert api(reader, root + 'connect', dict(login, username='fixture_collector'))[0] == 403
         assert api(reader, root + 'connect', login)[0] == 200
         status, catalog = api(reader, root + 'read', tree)

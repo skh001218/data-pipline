@@ -217,12 +217,27 @@ def test_relationships_do_not_disclose_unselected_endpoints(catalog, monkeypatch
     assert catalog.run('relationships', 'table:1') == {'incoming': [], 'outgoing': [], 'references': []}
 
 
+@pytest.mark.parametrize('empty_scope', [{}, None])
+def test_no_active_scope_warns_without_disclosing_operating_target(registry, empty_scope):
+    scope = Mock(return_value=empty_scope)
+    admission = Admission(None, registry, Mock(), current_scope=scope)
+    assert admission.dispatch('GET', ROOT + 'connections', SESSION, b'session', None) == (
+        200, {'connections': [{'id': 'mart', 'name': 'Source', 'engine': 'postgresql', 'tab': 'mart'}],
+              'operationalStatus': 'no_active_source'}, [],
+    )
+    assert admission.dispatch('POST', ROOT + 'connect', SESSION, b'session', _credentials()) == (
+        404, {'error': 'unknown_target'}, [],
+    )
+    admission.connector.assert_not_called()
+
+
 def test_failed_scope_lookup_fails_closed(registry):
     scope = Mock(side_effect=RuntimeError('internal diagnostics'))
     read = build_reader(registry, [], current_scope=scope)
     admission = Admission(None, registry, Mock(), read, current_scope=scope)
     assert admission.dispatch('GET', ROOT + 'connections', SESSION, b'session', None) == (
-        200, {'connections': [{'id': 'mart', 'name': 'Source', 'engine': 'postgresql', 'tab': 'mart'}]}, [],
+        200, {'connections': [{'id': 'mart', 'name': 'Source', 'engine': 'postgresql', 'tab': 'mart'}],
+              'operationalStatus': 'no_active_source'}, [],
     )
     assert admission.dispatch('POST', ROOT + 'connect', SESSION, b'session', _credentials()) == (
         404, {'error': 'unknown_target'}, [],

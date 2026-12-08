@@ -98,6 +98,7 @@
     return { id, button, panel, form, fields, picker, username, password, submit, loadStatus,
       loadError, reload, connectError, connectionStatus, warning, tree, details, panes, queryStatus, queryRoot,
       entries: new Map(), connection: null, state: null, paneController: null, unknownTarget: false,
+      activationPending: false,
       queryAvailable: false, queryController: null, queryRelations: [] };
   }
 
@@ -140,7 +141,7 @@
   function paintConnection(view, tab) {
     tab.fields.disabled = view.loading || !tab.entries.size || tab === view.connecting;
     tab.submit.disabled = Boolean(view.connecting) || !tab.entries.has(tab.picker.value);
-    if (!view.loading) tab.reload.hidden = !tab.loadError.textContent && !tab.unknownTarget;
+    if (!view.loading) tab.reload.hidden = !tab.loadError.textContent && !tab.unknownTarget && !tab.activationPending;
     tab.reload.disabled = view.loading || Boolean(view.connecting);
     tab.submit.textContent = tab.connectError.textContent ? "다시 시도" : "연결";
     const current = tab.connection;
@@ -161,7 +162,7 @@
       paintConnection(view, tab);
     }
     try {
-      const { connections } = await request("/api/explorer/connections", signal);
+      const { connections, operationalStatus } = await request("/api/explorer/connections", signal);
       if (signal.aborted) return;
       if (!Array.isArray(connections)) throw new RequestError();
       for (const tab of view.tabs.values()) {
@@ -178,7 +179,10 @@
         tab.picker.value = tab.entries.has(previous) ? previous : "";
         if (tab.picker.value !== previous) resetQuery(tab);
         tab.hasRealtime = connections.some((entry) => entry?.tab === "mart" && entry.engine === "clickhouse");
-        tab.loadStatus.textContent = tab.entries.size ? "" : "이 탭에 등록된 연결이 없습니다.";
+        tab.activationPending = tab.id === "operational" && !tab.entries.size && operationalStatus === "no_active_source";
+        tab.loadStatus.textContent = tab.entries.size ? "" : tab.activationPending
+          ? "아직 이용할 수 있는 운영 DB 연결이 없습니다. 설치 관리자에게 소스 연결과 첫 적재가 완료됐는지 확인해 달라고 요청해 주세요."
+          : "이 탭에 등록된 연결이 없습니다.";
         if (tab.id === "mart" && !tab.entries.size && !tab.hasRealtime) {
           tab.loadStatus.textContent += " 실시간 묶음 미설치";
         }
@@ -187,6 +191,7 @@
     } catch (error) {
       if (signal.aborted) return;
       for (const tab of view.tabs.values()) {
+        tab.activationPending = false;
         tab.loadStatus.textContent = "";
         tab.loadError.textContent = error instanceof RequestError && error.message
           ? error.message : "등록된 연결을 불러올 수 없습니다.";

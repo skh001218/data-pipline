@@ -66,11 +66,20 @@ class Admission:
             return 403, {'error': 'forbidden'}, []
         if method == 'GET' and route == _GET:
             connections = self.registry.public_connections()
+            empty_operational = False
             if self.current_scope is not None:
                 scope = current_source_scope(self.current_scope)
+                has_installed_operational = any(row['tab'] == 'operational' for row in connections)
                 # Published marts have independent installation bindings and read policies.
                 connections = [row for row in connections if row['tab'] != 'operational' or row['id'] in scope]
-            return 200, {'connections': connections}, []
+                empty_operational = has_installed_operational and not any(
+                    row['tab'] == 'operational' for row in connections)
+            body = {'connections': connections}
+            if empty_operational:
+                # Convey the applicable setup gate without exposing any inactive target IDs or names.
+                # A scoped lookup failure also exposes no active source, so do not claim why it failed.
+                body['operationalStatus'] = 'no_active_source'
+            return 200, body, []
         if method == 'POST' and route == _READ:
             return self._read(session, token, payload)
         if method == 'POST' and route == _QUERY:
