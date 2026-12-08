@@ -1,4 +1,4 @@
-// F-43/F-46/F-47 (§5.8). Load this script and source_wizard.css in the admin shell.
+// Connection wizard controls shared by the legacy admin and viewer-owned flows.
 // DBExplorerSourceWizard.mount(container, { administrator: true, request })
 // request(path, init) is the shell's same-origin CSRF wrapper, returning a Fetch
 // Response. The mount returns { ready, destroy }; call destroy on shell unmount.
@@ -86,6 +86,59 @@
     return encodeURIComponent(id);
   }
 
+  function controls(doc, defaultParent, canSubmit) {
+    function node(tag, value, parent = defaultParent()) {
+      const element = doc.createElement(tag);
+      if (value !== undefined) element.textContent = value;
+      parent.append(element);
+      return element;
+    }
+
+    function button(label, action, parent = defaultParent(), primary = false, disabled = false) {
+      const element = node('button', label, parent);
+      element.type = 'button';
+      element.disabled = disabled;
+      if (primary) element.className = 'source-wizard__primary';
+      element.addEventListener('click', action);
+      return element;
+    }
+
+    function field(parent, label, { options, type = 'text', value = '', required = false, update } = {}) {
+      const wrapper = node('label', label, parent);
+      const element = node(options ? 'select' : 'input', undefined, wrapper);
+      // Keep the accessible label independent of the option text inside the control.
+      element.setAttribute('aria-label', label);
+      if (options) {
+        for (const [key, title] of options) node('option', title, element).value = key;
+      } else {
+        element.type = type;
+      }
+      element.required = required;
+      element.value = value;
+      if (update) element.addEventListener(options ? 'change' : 'input', () => update(element.value));
+      return element;
+    }
+
+    function actions(parent = defaultParent()) {
+      const row = node('div', undefined, parent);
+      row.className = 'source-wizard__actions';
+      return row;
+    }
+
+    function formAction(form, label, submit, parent = form) {
+      const element = node('button', label, actions(parent));
+      element.type = 'submit';
+      element.className = 'source-wizard__primary';
+      form.addEventListener('submit', event => {
+        event.preventDefault();
+        if (canSubmit(form)) submit();
+      });
+      return element;
+    }
+
+    return { node, button, field, actions, formAction };
+  }
+
   function mount(container, { administrator, request, pollIntervalMs = 1000 } = {}) {
     if (administrator !== true) return null;
     if (typeof request !== 'function') throw new TypeError('관리자 셸의 요청 함수가 필요합니다.');
@@ -115,54 +168,7 @@
     view.setAttribute('aria-labelledby', prefix + '-heading');
     container.append(view);
 
-    function node(tag, value, parent = body) {
-      const element = doc.createElement(tag);
-      if (value !== undefined) element.textContent = value;
-      parent.append(element);
-      return element;
-    }
-
-    function button(label, action, parent = body, primary = false, disabled = false) {
-      const element = node('button', label, parent);
-      element.type = 'button';
-      element.disabled = disabled;
-      if (primary) element.className = 'source-wizard__primary';
-      element.addEventListener('click', action);
-      return element;
-    }
-
-    function field(parent, label, { options, type = 'text', value = '', required = false, update } = {}) {
-      const wrapper = node('label', label, parent);
-      const element = node(options ? 'select' : 'input', undefined, wrapper);
-      // Keep the accessible label independent of the option text inside the control.
-      element.setAttribute('aria-label', label);
-      if (options) {
-        for (const [key, title] of options) node('option', title, element).value = key;
-      } else {
-        element.type = type;
-      }
-      element.required = required;
-      element.value = value;
-      if (update) element.addEventListener(options ? 'change' : 'input', () => update(element.value));
-      return element;
-    }
-
-    function actions(parent = body) {
-      const row = node('div', undefined, parent);
-      row.className = 'source-wizard__actions';
-      return row;
-    }
-
-    function formAction(form, label, submit) {
-      const element = node('button', label, actions(form));
-      element.type = 'submit';
-      element.className = 'source-wizard__primary';
-      form.addEventListener('submit', event => {
-        event.preventDefault();
-        if (!busy && !disposed) submit();
-      });
-      return element;
-    }
+    const { node, button, field, actions, formAction } = controls(doc, () => body, () => !busy && !disposed);
 
     function report(issue = '') {
       error = issue;
@@ -831,7 +837,257 @@
     };
   }
 
-  const exported = { mount };
+  const maxCaBytes = 16 * 1024;
+  const tlsOptions = [
+    ['verify-full', '인증서와 호스트 이름 검증 (verify-full)'],
+    ['disable', 'TLS 없음 (허용된 내부 연결 전용)'],
+  ];
+
+  function numericAddress(address) {
+    if (typeof address !== 'string') return false;
+    if (/^(?:\d{1,3}\.){3}\d{1,3}$/.test(address)) {
+      return address.split('.').every(part => Number(part) <= 255 && String(Number(part)) === part);
+    }
+    if (!address.includes(':') || !/^[\da-f:.]+$/i.test(address)) return false;
+    try {
+      return Boolean(new URL('http://[' + address + ']').hostname);
+    } catch {
+      return false;
+    }
+  }
+
+  function mountOwned(container, { tab, destinations, request, onCancel, onConnected }) {
+    const allowed = destinations.filter(entry => entry.tab === tab);
+    const controller = new AbortController();
+    const { signal } = controller;
+    const doc = container.ownerDocument;
+    const view = doc.createElement('section');
+    const headingId = 'source-wizard-' + ++instanceCount + '-heading';
+    view.className = 'source-wizard source-wizard--owned';
+    view.setAttribute('aria-labelledby', headingId);
+    container.append(view);
+    let busy = false;
+    let clearCredentials = () => {};
+    let draft = { name: '', host: '', port: 5432, database: '', tls: 'verify-full' };
+    let resolution;
+    let message;
+    let feedback;
+    const { node, button, field, actions, formAction } = controls(doc, () => view,
+      form => !busy && !signal.aborted && view.contains(form));
+
+    function destroy() {
+      clearCredentials();
+      controller.abort();
+      resolution = null;
+      view.remove();
+    }
+
+    function render(title, issue = '') {
+      clearCredentials();
+      clearCredentials = () => {};
+      view.replaceChildren();
+      const heading = node('h3', title);
+      heading.id = headingId;
+      heading.tabIndex = -1;
+      heading.focus();
+      message = node('p');
+      message.className = 'source-wizard__status';
+      message.setAttribute('role', 'status');
+      feedback = node('p', issue);
+      feedback.className = 'source-wizard__error';
+      feedback.setAttribute('role', 'alert');
+    }
+
+    function cancel(row) {
+      button('취소', onCancel, row);
+    }
+
+    function setBusy(value, fields, status = '') {
+      busy = fields.disabled = value;
+      view.setAttribute('aria-busy', String(value));
+      message.textContent = status;
+    }
+
+    function renderDestination(issue) {
+      resolution = null;
+      render('PostgreSQL 연결 추가', issue);
+      const form = node('form');
+      form.method = 'post';
+      const fields = node('fieldset', undefined, form);
+      const picker = field(fields, '허용된 접속 대상', {
+        options: [['', '직접 입력'], ...allowed.map(({ name, host, port, database }, index) =>
+          [String(index), `${name} · ${host}:${port}/${database}`])],
+        update(value) {
+          const destination = allowed[value];
+          if (!destination) return;
+          for (const [key, input] of Object.entries(inputs)) input.value = String(destination[key]);
+        },
+      });
+      const inputs = {};
+      for (const [key, label] of [['name', '연결 이름'], ['host', '호스트'], ['port', '포트'], ['database', '데이터베이스']]) {
+        inputs[key] = field(fields, label, {
+          value: String(draft[key]), type: key === 'port' ? 'number' : 'text', required: true,
+          update: () => { picker.value = ''; },
+        });
+      }
+      inputs.port.min = '1';
+      inputs.port.max = '65535';
+      inputs.port.step = '1';
+      const tabField = field(fields, '탭', {
+        options: [[tab, tab === 'mart' ? '데이터 마트 DB' : '운영 DB']], value: tab,
+      });
+      tabField.disabled = true;
+      inputs.tls = field(fields, 'TLS', {
+        options: tlsOptions.filter(([mode]) => mode === 'verify-full' || allowed.some(entry => entry.tls === mode)),
+        value: draft.tls, update: () => { picker.value = ''; },
+      });
+      formAction(form, '접속 주소 확인', async () => {
+        draft = {
+          name: inputs.name.value.trim(), host: inputs.host.value,
+          port: Number(inputs.port.value), database: inputs.database.value, tls: inputs.tls.value,
+        };
+        const destination = allowed.find(entry => ['host', 'port', 'database', 'tls']
+          .every(key => entry[key] === draft[key]));
+        if (!draft.name || !Number.isInteger(draft.port) || !destination) {
+          feedback.textContent = '연결 이름을 입력하고 허용된 호스트, 포트, 데이터베이스 및 TLS 설정을 확인해 주세요.';
+          return;
+        }
+        feedback.textContent = '';
+        setBusy(true, fields, '접속 주소를 확인하는 중입니다.');
+        try {
+          const engine = destination.engine === 'postgresql' ? 'postgresql' : 'postgres';
+          const reply = await request('/api/explorer/resolve', signal, { ...draft, engine, tab });
+          if (signal.aborted) return;
+          if (typeof reply?.resolutionId !== 'string' || !reply.resolutionId || !numericAddress(reply.address)) {
+            throw new Error();
+          }
+          resolution = { resolutionId: reply.resolutionId, address: reply.address };
+          renderPin();
+        } catch (error) {
+          if (!signal.aborted) feedback.textContent = ownedError(error, '접속 주소를 확인할 수 없습니다.');
+        } finally {
+          if (!signal.aborted) setBusy(false, fields);
+        }
+      }, fields);
+      cancel(actions(form));
+    }
+
+    function renderPin() {
+      render('접속 주소 확인');
+      node('p', `${draft.host}:${draft.port} / ${draft.database}`);
+      const pin = node('p', `확정할 IP 주소 ${resolution.address}`);
+      pin.className = 'source-wizard__pin';
+      if (draft.tls === 'disable') node('p', 'TLS가 꺼져 있어 계정 정보와 데이터가 암호화되지 않습니다.');
+      const row = actions();
+      button('이 주소로 계속', () => {
+        if (!signal.aborted && resolution && view.contains(pin)) renderCredentials();
+      }, row, true);
+      button('이전', () => renderDestination(), row);
+      cancel(row);
+    }
+
+    function renderCredentials() {
+      render('읽기 전용 계정 입력');
+      node('p', `${draft.host} · ${resolution.address}`);
+      const form = node('form');
+      form.method = 'post';
+      form.noValidate = true;
+      const fields = node('fieldset', undefined, form);
+      const username = field(fields, '사용자 이름', { required: true });
+      username.autocomplete = 'off';
+      username.maxLength = 256;
+      const password = field(fields, '비밀번호', { type: 'password', required: true });
+      password.autocomplete = 'off';
+      password.maxLength = 1024;
+      let caFile;
+      const caMode = draft.tls === 'verify-full' ? field(fields, '인증 기관', {
+        options: [['public', '공개 CA'], ['private', '사설 CA (PEM 파일)']], value: 'public',
+        update(value) {
+          const useFile = value === 'private';
+          caFile.value = '';
+          caFile.parentNode.hidden = caFile.disabled = !useFile;
+          caFile.required = useFile;
+        },
+      }) : null;
+      if (caMode) {
+        caFile = field(fields, 'CA 인증서 (PEM, 최대 16 KiB)', { type: 'file' });
+        caFile.accept = '.pem,.crt';
+        caFile.parentNode.hidden = caFile.disabled = true;
+      }
+      clearCredentials = () => {
+        username.value = password.value = '';
+        if (caFile) caFile.value = '';
+      };
+      formAction(form, '연결 등록', async () => {
+        if (!resolution || !username.value.trim() || username.value.length > username.maxLength
+            || !password.value || password.value.length > password.maxLength) {
+          clearCredentials();
+          feedback.textContent = '읽기 전용 사용자 이름과 비밀번호를 입력해 주세요.';
+          return;
+        }
+        const file = caMode?.value === 'private' ? caFile.files?.[0] : null;
+        let payload = { resolutionId: resolution.resolutionId, username: username.value, password: password.value, caPem: null };
+        const discard = () => { payload = null; };
+        signal.addEventListener('abort', discard, { once: true });
+        clearCredentials();
+        feedback.textContent = '';
+        setBusy(true, fields, 'DB에 연결하는 중입니다.');
+        try {
+          if (caMode?.value === 'private') {
+            if (!file || file.size < 1 || file.size > maxCaBytes) {
+              feedback.textContent = '16 KiB 이하의 PEM CA 인증서 파일을 선택해 주세요.';
+              return;
+            }
+            const pem = (await file.text()).trim();
+            if (signal.aborted) return;
+            if (pem.length > maxCaBytes || !pem.trim()
+                || pem.replace(/-----BEGIN CERTIFICATE-----[\s\dA-Za-z+/=]+-----END CERTIFICATE-----/g, '').trim()) {
+              feedback.textContent = 'PEM 형식의 CA 인증서 파일을 선택해 주세요.';
+              return;
+            }
+            payload.caPem = pem;
+          }
+          let pending;
+          try {
+            pending = request('/api/explorer/register', signal, payload);
+          } finally {
+            payload = null;
+          }
+          const reply = await pending;
+          if (signal.aborted) return;
+          if (reply?.status !== 'connected' || typeof reply.id !== 'string' || !reply.id) throw new Error();
+          onConnected(reply);
+        } catch (error) {
+          if (!signal.aborted) renderDestination(ownedError(error, '연결을 등록할 수 없습니다. 접속 주소를 다시 확인해 주세요.'));
+        } finally {
+          payload = null;
+          signal.removeEventListener('abort', discard);
+          if (!signal.aborted) setBusy(false, fields);
+        }
+      }, fields);
+      const row = actions(form);
+      button('이전', () => { if (!busy) renderPin(); }, row);
+      cancel(row);
+    }
+
+    renderDestination();
+    return { destroy };
+  }
+
+  function ownedError(error, fallback) {
+    return labelFor({
+      ...diagnostics,
+      invalid_request: '입력한 연결 설정을 확인해 주세요.',
+      destination_denied: '허용된 접속 대상과 설정을 확인해 주세요.',
+      dns_failed: '호스트의 IP 주소를 확인할 수 없습니다.',
+      connection_busy: '다른 연결 요청이 처리 중입니다. 잠시 후 다시 시도해 주세요.',
+      connection_limit: '저장할 수 있는 연결 수를 초과했습니다.',
+      resolution_expired: '주소 확인이 만료되었습니다. 접속 주소를 다시 확인해 주세요.',
+      invalid_ca: 'PEM CA 인증서를 확인해 주세요.',
+    }, error?.code, fallback);
+  }
+
+  const exported = { mount, mountOwned };
   if (typeof module === 'object' && module.exports) module.exports = exported;
   else root.DBExplorerSourceWizard = exported;
 })(typeof globalThis === 'object' ? globalThis : this);

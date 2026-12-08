@@ -6,7 +6,7 @@ x-runtime: &runtime
   init: true
   read_only: true
   cap_drop: [ALL]
-  security_opt: [no-new-privileges:true]
+  security_opt: ["no-new-privileges:true"]
   ulimits:
     core: 0
 
@@ -27,6 +27,7 @@ services:
       DB_EXPLORER_CERT: /tls/tls.crt
       DB_EXPLORER_KEY: /tls/tls.key
       DB_EXPLORER_CONFIG: /config/install.json
+      DB_EXPLORER_PINS: /config/pins.json
       DB_EXPLORER_STATE_DIR: /var/lib/db-explorer
       DB_EXPLORER_WEB_ROOT: /app/db_explorer/web
     depends_on:
@@ -48,6 +49,13 @@ services:
         type: bind
         source: ${DB_EXPLORER_CONFIG_FILE:?set DB_EXPLORER_CONFIG_FILE to an install JSON file}
         target: /config/install.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - &pins
+        type: bind
+        source: ${DB_EXPLORER_PINS_FILE:?set DB_EXPLORER_PINS_FILE to an IP pins JSON file}
+        target: /config/pins.json
         read_only: true
         bind:
           create_host_path: false
@@ -97,12 +105,7 @@ services:
     networks: [upstreams, databases]
     volumes:
       - *install
-      - type: bind
-        source: ${DB_EXPLORER_PINS_FILE:?set DB_EXPLORER_PINS_FILE to an IP pins JSON file}
-        target: /config/pins.json
-        read_only: true
-        bind:
-          create_host_path: false
+      - *pins
       - <<: *egress-sockets
         read_only: false
 

@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from hashlib import sha256
 import http.cookiejar
+from ipaddress import ip_address, ip_network
 import json
 import os
 from pathlib import Path
@@ -23,6 +24,7 @@ from uuid import uuid4
 ROOT = Path(__file__).resolve().parent.parent
 ADMIN = 'admin@fixture.test'
 READER = 'reader@fixture.test'
+OTHER_READER = 'other-reader@fixture.test'
 APPROVED_SQL = 'SELECT count(*) AS items FROM public.items;\n'
 ORIGINAL_DDL = 'CREATE TABLE public.items (id integer PRIMARY KEY, private_note text);\r\n'
 CHANGED_DDL = (
@@ -112,7 +114,7 @@ class SMTP(socketserver.StreamRequestHandler):
                 if match is None:
                     reply(b'554 no fixture code')
                     return
-                for address in (ADMIN, READER):
+                for address in (ADMIN, READER, OTHER_READER):
                     if ('To: ' + address).encode() in body:
                         Path('/capture', address).write_bytes(match[0])
                 reply(b'250 captured locally')
@@ -142,13 +144,18 @@ def retry(action):
     raise RuntimeError('fixture readiness timed out')
 
 
-def tls_fixture(stage, *hosts):
-    names = ','.join(['DNS:localhost', 'IP:127.0.0.1', 'DNS:sink', *(f'DNS:{host}' for host in hosts)])
+def fixture_certificate(stage, *names):
     cert, key = stage / 'cert.pem', stage / 'key.pem'
     subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
-                    '-subj', '/CN=localhost', '-addext', 'subjectAltName=' + names,
+                    '-subj', '/CN=' + names[0].split(':', 1)[1], '-addext', 'subjectAltName=' + ','.join(names),
                     '-keyout', str(key), '-out', str(cert)], check=True, capture_output=True)
     key.chmod(0o444)  # Only the fixture-specific read-only mounts can traverse this private directory.
+    return cert, key
+
+
+def tls_fixture(stage, *hosts):
+    cert, key = fixture_certificate(stage, 'DNS:localhost', 'IP:127.0.0.1', 'DNS:sink',
+                                    *(f'DNS:{host}' for host in hosts))
     stage.joinpath('mail').mkdir(mode=0o755)
     stage.joinpath('capture').mkdir(mode=0o700)
     return cert, key
@@ -184,6 +191,86 @@ def login_fixture_user(stage, request, email):
     return value['csrf']
 
 
+def check_owned_subnet(subnet):
+    network_ids = subprocess.check_output(['docker', 'network', 'ls', '-q'], text=True).split()
+    networks = json.loads(subprocess.check_output(['docker', 'network', 'inspect', *network_ids], text=True))
+    candidate = ip_network(subnet)
+    for network in networks:
+        for config in network['IPAM']['Config'] or ():
+            if config.get('Subnet') and candidate.overlaps(ip_network(config['Subnet'])):
+                raise RuntimeError(f'Fixture subnet {subnet} overlaps Docker network {network["Name"]}; no fixture started')
+    print(f'PASS Docker subnet preflight {subnet}: no overlap with existing networks', flush=True)
+
+
+def postgres_fixture(directory, address, *, logical=False):
+    return {'image': 'postgres:18.7', 'pull_policy': 'never',
+            'environment': {'POSTGRES_PASSWORD': token_hex(24)},
+            'networks': {'databases': {'ipv4_address': address}}, 'volumes': [f'{directory}:/fixture:ro'],
+            'command': ['sh', '-ec', 'install -o postgres -m 600 /fixture/key.pem /tmp/key.pem; '
+                        'install -o postgres -m 644 /fixture/cert.pem /tmp/cert.pem; '
+                        'exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/tmp/cert.pem -c ssl_key_file=/tmp/key.pem'
+                        + (' -c wal_level=logical' if logical else '')]}
+
+
+def verify_owned_deployment(compose, browser, stage, cert, url, secret, note, dynamic_host, dynamic_ip,
+                            dynamic_cert, country_sql):
+    def pg(service, sql):
+        return compose('exec', '-T', service, 'psql', '-U', 'postgres', '-At', '-v', 'ON_ERROR_STOP=1',
+                       payload=sql).stdout.strip()
+
+    retry(lambda: compose('exec', '-T', dynamic_host, 'pg_isready', '-h', '127.0.0.1'))
+    pg(dynamic_host, f"""
+        CREATE ROLE fixture_reader LOGIN PASSWORD '{secret}';
+        CREATE TABLE public.dynamic_items (id integer PRIMARY KEY);
+        INSERT INTO public.dynamic_items VALUES (42);
+        GRANT SELECT ON public.dynamic_items TO fixture_reader;
+    """)
+    version, count = map(int, pg('pg', """
+        SELECT version, (SELECT count(*) FROM gold_retail_slack.country_daily_sales)
+          FROM gold_retail_slack.country_daily_head WHERE singleton;
+    """).split('|'))
+    assert (version, count) == (1, 3)
+    grants = pg('pg', """
+        SELECT has_table_privilege('fixture_writer','public.items','INSERT'),
+               has_table_privilege('fixture_reader','public.items','INSERT'),
+               has_database_privilege('fixture_reader','postgres','TEMP');
+    """)
+    assert grants == 't|f|t'
+    assert https_fixture_client(url, cert)()[0]('/healthz') == (200, {'status': 'ok'})
+    print(f'PASS trusted loopback Compose HTTPS {url}', flush=True)
+    subprocess.run([browser, '-B', str(ROOT / 'db_explorer/verify_user_connections_browser.py'), str(cert)],
+                   input=json.dumps({'url': url, 'password': secret, 'masked_value': note,
+                                     'admin': ADMIN, 'viewer': READER, 'other_viewer': OTHER_READER,
+                                     'capture': str(stage / 'capture'), 'country_sql': country_sql,
+                                     'country_version': version, 'country_count': count,
+                                     'dynamic_host': dynamic_host, 'dynamic_ip': dynamic_ip,
+                                     'dynamic_ca': dynamic_cert.read_text()}),
+                   text=True, check=True, timeout=120)
+
+    for service in ('pg', dynamic_host):
+        assert pg(service, 'SELECT (SELECT count(*) FROM pg_catalog.pg_publication), '
+                           '(SELECT count(*) FROM pg_catalog.pg_replication_slots);') == '0|0'
+    scan = """from pathlib import Path
+import os, sys
+state = Path(os.environ['DB_EXPLORER_STATE_DIR'])
+secret = sys.stdin.buffer.read()
+assert (state / 'user-connections.sqlite3').is_file()
+assert not any(state.glob('source-loads*')) and not any(state.glob('sources.*'))
+assert all(secret not in path.read_bytes() for path in state.rglob('*') if path.is_file())
+"""
+    compose('exec', '-T', 'db-explorer', 'python', '-c', scan, payload=secret)
+    assert secret not in compose('logs', '--no-color').stdout
+    for service in ('db-explorer', 'egress', 'pg', 'sink', dynamic_host):
+        container = compose('ps', '-q', service).stdout.strip()
+        ports = subprocess.check_output(['docker', 'inspect', '-f', '{{json .HostConfig.PortBindings}}', container], text=True)
+        assert not json.loads(ports)
+    assert compose('exec', '-T', 'db-explorer', 'python', '-c',
+                   'import os; assert os.listdir("/sys/class/net") == ["lo"]').returncode == 0
+    print('PASS source no-load: no load state, source registry, PostgreSQL publications or replication slots', flush=True)
+    print('PASS isolation: loopback-only Explorer, no database/SMTP/egress host ports or plaintext fixture password in state/logs',
+          flush=True)
+
+
 def verify(stage, *, realtime):
     sys.path.insert(0, str(ROOT / 'src'))
     # Direct-script execution resolves this sibling fixture from sys.path[0].
@@ -194,7 +281,15 @@ def verify(stage, *, realtime):
     verify_ddl = os.environ.get('DBX_VERIFY_TABLE_DDL') == '1'
     verify_query = os.environ.get('DBX_VERIFY_BATCH_QUERY') == '1'
     verify_rt_query = realtime and os.environ.get('DBX_VERIFY_REALTIME_QUERY') == '1'
-    verify_country = os.environ.get('DBX_VERIFY_COUNTRY') == '1'
+    verify_owned = os.environ.get('DBX_VERIFY_USER_CONNECTIONS') == '1'
+    verify_country = verify_owned or os.environ.get('DBX_VERIFY_COUNTRY') == '1'
+    if verify_owned:
+        if (realtime or verify_source or verify_ddl or verify_query
+                or os.environ.get('DBX_VERIFY_REALTIME_QUERY') == '1'):
+            raise SystemExit('DBX_VERIFY_USER_CONNECTIONS=1 requires basic mode with no legacy add-ons except Country')
+        browser = os.environ.get('DBX_VERIFY_BROWSER_PYTHON')
+        if not browser or not os.access(browser, os.X_OK):
+            raise SystemExit('DBX_VERIFY_USER_CONNECTIONS=1 requires an executable DBX_VERIFY_BROWSER_PYTHON with Chromium')
     cert, key = tls_fixture(stage, 'pg')
     artifacts = stage / 'artifacts'
     artifacts.mkdir(mode=0o755)
@@ -238,7 +333,8 @@ marts:
                              ]})
     for path in artifacts.iterdir():
         path.chmod(0o444)
-    network = '10.83.248' if realtime else '10.83.247'
+    network = '10.83.246' if verify_owned else '10.83.248' if realtime else '10.83.247'
+    subnet = network + '.0/24'
     connections = [{'id': 'source', 'name': 'Fixture', 'engine': 'postgresql', 'tab': 'operational', 'host': 'pg',
                     'port': 5432, 'database': 'postgres', 'tls': 'verify-full'},
                    {'id': 'batch', 'name': 'Batch fixture', 'engine': 'postgresql', 'tab': 'mart', 'host': 'pg',
@@ -277,7 +373,7 @@ marts:
         connections.append({'id': 'realtime', 'name': 'Realtime fixture', 'engine': 'clickhouse', 'tab': 'mart',
                             'host': 'clickhouse-fixture', 'port': 8123, 'database': 'rt', 'tls': 'disable'})
         pins['db-realtime'] = network + '.10'
-    stage.joinpath('install.json').write_text(json.dumps({'admin_email': ADMIN, 'source_wizard': verify_source, 'mail': {
+    install = {'admin_email': ADMIN, 'source_wizard': verify_source, 'mail': {
         'provider': 'smtp', 'from_email': 'sender@fixture.test', 'smtp_host': 'sink',
         'smtp_security': 'tls', 'smtp_port': 4465}, 'connections': connections,
         'masks': [{'connection': 'source', 'schema': 'public', 'table': 'items', 'columns': ['private_note']},
@@ -289,7 +385,16 @@ marts:
         'mart_artifacts': [{'connection': 'batch', 'binding_id': 'fixture-binding', 'mart_id': 'fixture-mart',
                             'source_config': 'source.yaml', 'approved_sql': 'approved.sql'},
                            {'connection': 'batch', 'binding_id': 'published-binding', 'mart_id': 'published-custom',
-                            'source_config': 'source.yaml', 'approved_sql': 'published-custom.sql'}]}))
+                            'source_config': 'source.yaml', 'approved_sql': 'published-custom.sql'}]}
+    if verify_owned:
+        installed = ['source', 'country']
+        install.update(user_connections={'installed_destinations': installed},
+                       user_egress={'enabled': True, 'allow_private': True, 'private_cidrs': [subnet]},
+                       connections=[row for row in connections if row['id'] in installed],
+                       masks=[row for row in install['masks'] if row['connection'] in installed],
+                       country_mart_connections=country_bindings[:1], mart_artifacts=[])
+        pins = {key: value for key, value in pins.items() if key in {'mail', 'db-source', 'db-country'}}
+    stage.joinpath('install.json').write_text(json.dumps(install))
     stage.joinpath('pins.json').write_text(json.dumps(pins))
     for filename in ('install.json', 'pins.json', 'cert.pem'):
         stage.joinpath(filename).chmod(0o444)
@@ -298,26 +403,28 @@ marts:
                        DB_EXPLORER_CONFIG_FILE=str(stage / 'install.json'), DB_EXPLORER_PINS_FILE=str(stage / 'pins.json'),
                        DB_EXPLORER_MAIL_SECRET_DIR=str(stage / 'mail'), DB_EXPLORER_HOST_PORT='0',
                        DB_EXPLORER_ARTIFACT_DIR=str(artifacts),
-                       DB_EXPLORER_DATABASE_SUBNET=network + '.0/24', DB_EXPLORER_CLICKHOUSE_IP=network + '.10')
+                       DB_EXPLORER_DATABASE_SUBNET=subnet, DB_EXPLORER_CLICKHOUSE_IP=network + '.10')
     fixture_mount = f'{stage}:/fixture:ro'
     ch_admin = token_hex(24)
     overlay = {'services': {
         'db-explorer': {'environment': {'PGSSLROOTCERT': '/tls/tls.crt', 'SSL_CERT_FILE': '/tls/tls.crt'}},
         'clickhouse-fixture': {'pull_policy': 'never', 'environment': {'CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT': '1',
                                 'CLICKHOUSE_PASSWORD': ch_admin}},
-        'pg': {'image': 'postgres:18.7', 'pull_policy': 'never', 'environment': {'POSTGRES_PASSWORD': token_hex(24)},
-               'networks': {'databases': {'ipv4_address': pins['db-source']}}, 'volumes': [fixture_mount],
-               'command': ['sh', '-ec', 'install -o postgres -m 600 /fixture/key.pem /tmp/key.pem; '
-                           'install -o postgres -m 644 /fixture/cert.pem /tmp/cert.pem; '
-                           'exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/tmp/cert.pem -c ssl_key_file=/tmp/key.pem'
-                           + (' -c wal_level=logical' if verify_source else '')]},
+        'pg': postgres_fixture(stage, pins['db-source'], logical=verify_source),
         'sink': {'image': 'python:3.13.13-slim', 'pull_policy': 'never',
                  'networks': {'databases': {'ipv4_address': pins['mail']}},
                  'volumes': [fixture_mount, f'{stage / "capture"}:/capture', f'{__file__}:/fixture_sink.py:ro'],
                  'command': ['python', '-B', '/fixture_sink.py', 'sink']}}}
+    if verify_owned:
+        dynamic_host, dynamic_ip = 'pg-owned-dynamic', network + '.53'
+        assert ip_address(dynamic_ip) not in {ip_address(value) for value in pins.values()}
+        dynamic_tls = stage / 'dynamic-tls'
+        dynamic_tls.mkdir()
+        dynamic_cert, _ = fixture_certificate(dynamic_tls, 'DNS:' + dynamic_host)
+        overlay['services'][dynamic_host] = postgres_fixture(dynamic_tls, dynamic_ip)
     override = stage / 'fixture.json'
     override.write_text(json.dumps(overlay))
-    project = 'dbx-deployed-' + uuid4().hex[:12]
+    project = ('dbx-owned-' if verify_owned else 'dbx-deployed-') + uuid4().hex[:12]
     print('Owned fixture:', project, flush=True)
     profile = ['--profile', 'realtime'] if realtime else []
     prefix = ['docker', 'compose', '--env-file', '/dev/null', '-p', project, *profile,
@@ -334,13 +441,15 @@ marts:
     secret = token_hex(24)
     note = token_hex(16)
     b5_rows, b5_head, b5_statement = b5_fixture_rows()
+    if verify_owned:
+        check_owned_subnet(subnet)
     try:
         build = compose('up', '-d', '--build', timeout=100, checked=False)
         if build.returncode:
             raise RuntimeError('fixture startup failed: ' + build.stderr[-3500:])
         retry(lambda: compose('exec', '-T', 'pg', 'pg_isready', '-h', '127.0.0.1'))
         compose('exec', '-T', 'pg', 'psql', '-U', 'postgres', '-v', 'ON_ERROR_STOP=1', payload=f"""
-            REVOKE TEMP ON DATABASE postgres FROM PUBLIC;
+            {'GRANT' if verify_owned else 'REVOKE'} TEMP ON DATABASE postgres {'TO' if verify_owned else 'FROM'} PUBLIC;
             {ORIGINAL_DDL}
             {''.join(CHANGED_DDL) if verify_ddl else ''}
             CREATE TABLE public.no_ddl_history (id integer);
@@ -434,6 +543,10 @@ marts:
             GRANT INSERT ON rt.sample TO fixture_writer;
         """)
         url = 'https://' + compose('port', 'ingress', '8443').stdout.strip()
+        if verify_owned:
+            verify_owned_deployment(compose, browser, stage, cert, url, secret, note, dynamic_host, dynamic_ip,
+                                    dynamic_cert, country_sql)
+            return
         client = https_fixture_client(url, cert)
         admin, admin_cookies = client()
         reader, reader_cookies = client()

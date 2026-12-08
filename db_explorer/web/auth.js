@@ -39,7 +39,7 @@
   }
 
   sourcePanel?.addEventListener("toggle", () => {
-    if (!sourcePanel.open || !isAdmin()) {
+    if (!sourcePanel.open || !legacyAdmin()) {
       clearSourceWizard();
       return;
     }
@@ -49,7 +49,7 @@
       administrator: true,
       request(path, init = {}) {
         // The server verifies the current administrator independently.
-        if (!isAdmin() || session.user.email !== actor) throw new Error("세션이 만료되었습니다.");
+        if (!legacyAdmin() || session.user.email !== actor) throw new Error("세션이 만료되었습니다.");
         const headers = new Headers(init.headers);
         if (init.method === "POST") headers.set("X-CSRF-Token", session.csrf);
         return fetch(path, { ...init, headers, credentials: "same-origin", cache: "no-store", redirect: "error" });
@@ -59,6 +59,14 @@
 
   function isAdmin() {
     return session.user?.role === "admin";
+  }
+
+  function userConnections() {
+    return session.userConnections === true || session.features?.userConnections === true;
+  }
+
+  function legacyAdmin() {
+    return isAdmin() && !userConnections();
   }
 
   async function api(path, body) {
@@ -137,18 +145,29 @@
 
   function showSession(nextSession) {
     const previousUser = session.user?.email;
+    const previousMode = userConnections();
     session = nextSession;
-    if (!isAdmin() || previousUser !== session.user?.email) {
+    const legacy = legacyAdmin();
+    if (!legacy || previousUser !== session.user?.email) {
       clearSourceWizard();
       if (sourcePanel) sourcePanel.open = false;
+    }
+    if (sourcePanel) sourcePanel.hidden = !legacy;
+    byId("admin-connections-panel").hidden = !legacy;
+    byId("admin-connections").replaceChildren();
+    for (const action of ["suspend", "enable"]) {
+      const option = byId(`admin-action-${action}`);
+      option.hidden = option.disabled = !legacy;
     }
     loginView.hidden = Boolean(session.user);
     sessionView.hidden = !session.user;
     adminView.hidden = !isAdmin();
     explorerRoot.hidden = session.user?.role !== "user";
     // The workspace holds live connection state only for the current reader.
-    if (explorerRoot.hidden || previousUser !== session.user?.email) window.DBExplorer.unmount();
-    if (!explorerRoot.hidden) window.DBExplorer.mount(explorerRoot);
+    if (explorerRoot.hidden || previousUser !== session.user?.email || previousMode !== userConnections()) {
+      window.DBExplorer.unmount();
+    }
+    if (!explorerRoot.hidden) window.DBExplorer.mount(explorerRoot, { userConnections: userConnections() });
     byId("session-email").textContent = session.user?.email ?? "";
     byId("session-heading").textContent = isAdmin() ? "관리자" : "연결된 세션";
     document.title = session.user ? "DB 탐색기" : "로그인 | DB 탐색기";
@@ -223,7 +242,8 @@
     }
     clearAdmin();
     sessionStatus.textContent = "관리 정보를 불러오는 중입니다.";
-    const responses = await Promise.all(adminTables.map(({ name }) => api(`/api/admin/${name}`)));
+    const tables = legacyAdmin() ? adminTables : adminTables.filter(({ name }) => name !== "connections");
+    const responses = await Promise.all(tables.map(({ name }) => api(`/api/admin/${name}`)));
     if (responses.some(({ status }) => status === 401 || status === 403)) {
       return recoverAdminSession();
     }
@@ -231,7 +251,7 @@
       throw new Error("Admin information unavailable");
     }
     const payloads = await Promise.all(responses.map((response) => response.json()));
-    adminTables.forEach((table, index) => renderTable(table, payloads[index][table.name]));
+    tables.forEach((table, index) => renderTable(table, payloads[index][table.name]));
     sessionStatus.textContent = successMessage;
   }
 
@@ -309,8 +329,7 @@
       if (!response.ok) {
         throw new Error("Verification failed");
       }
-      const { user, csrf } = await response.json();
-      showSession({ configured: session.configured, user, csrf });
+      showSession(await readSession());
       return (await loadAdmin("관리 정보를 불러왔습니다.")) || byId("session-heading");
     });
   });
@@ -340,10 +359,12 @@
     if (!isAdmin()) {
       return;
     }
+    const action = adminActionInput.value;
+    if (!legacyAdmin() && action !== "add" && action !== "delete") return;
     run(async () => {
       const response = await api("/api/admin/users", {
         email: adminEmailInput.value.trim(),
-        action: adminActionInput.value
+        action
       });
       if (response.status === 401 || response.status === 403) {
         return recoverAdminSession();

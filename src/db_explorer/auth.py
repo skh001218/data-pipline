@@ -35,6 +35,16 @@ CREATE TABLE IF NOT EXISTS accounts (
     last_login REAL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS only_admin ON accounts(role) WHERE role = 'admin';
+-- A deleted and re-enrolled mailbox must not inherit the old enrollment's DB secrets.
+CREATE TABLE IF NOT EXISTS connection_owners (
+    email TEXT PRIMARY KEY REFERENCES accounts(email) ON DELETE CASCADE,
+    subject TEXT NOT NULL UNIQUE
+);
+INSERT OR IGNORE INTO connection_owners SELECT email, lower(hex(randomblob(32))) FROM accounts WHERE role = 'user';
+CREATE TRIGGER IF NOT EXISTS assign_connection_owner AFTER INSERT ON accounts WHEN new.role = 'user'
+BEGIN
+    INSERT INTO connection_owners (email, subject) VALUES (new.email, lower(hex(randomblob(32))));
+END;
 CREATE TABLE IF NOT EXISTS codes (
     email TEXT PRIMARY KEY,
     salt BLOB NOT NULL,
@@ -328,6 +338,15 @@ class AuthStore:
         with self._transaction() as db:
             session = self._session_by_digest(db, digest, self._clock(), touch=False)
             return session is not None and session['role'] == 'user'
+
+    def connection_owner(self, token: str) -> str | None:
+        """Resolve the active enrollment subject, not an untrusted email or request-supplied owner."""
+        with self._transaction() as db:
+            session = self._session_by_digest(db, self.session_key(token), self._clock(), touch=False)
+            if session is None or session['role'] != 'user':
+                return None
+            row = db.execute('SELECT subject FROM connection_owners WHERE email = ?', (session['email'],)).fetchone()
+            return row['subject'] if row is not None else None
 
     def logout(self, token: str) -> None:
         digest = self._token_digest(token)

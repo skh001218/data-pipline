@@ -1,6 +1,7 @@
 """Session-bound DB admission; connectors are chosen only by the installation."""
 
 from collections.abc import Mapping
+from dataclasses import replace
 from threading import Lock
 
 from db_explorer.connections import Connections
@@ -48,7 +49,7 @@ def current_source_scope(callback):
 
 class Admission:
     def __init__(self, store, registry, connector, reader=None, *, query_runner=None, query_targets=None,
-                 query_relations=None, current_scope=None):
+                 query_relations=None, current_scope=None, user_connections=None):
         self.store = store
         self.registry = registry
         self.connector = connector
@@ -57,6 +58,7 @@ class Admission:
         self.query_targets = query_targets
         self.query_relations = query_relations
         self.current_scope = current_scope
+        self.user_connections = user_connections
         self.leases = Connections()
         self._lock = Lock()
         self._connecting = set()
@@ -64,6 +66,20 @@ class Admission:
     def dispatch(self, method, route, session, token, payload):
         if not session or session['role'] != 'user':
             return 403, {'error': 'forbidden'}, []
+        if self.user_connections is not None:
+            from db_explorer.user_connections import REGISTER, RESOLVE
+
+            subject = self.store.connection_owner(token)
+            if subject is None:
+                return 403, {'error': 'forbidden'}, []
+            # The existing locking and lease helpers use the email slot as a principal key.
+            # Keep the stable enrollment subject internal and do not expose it in API responses.
+            session = {**session, 'email': subject}
+            if method == 'GET' and route == _GET:
+                result = self.user_connections.list(subject)
+                return (200, result, []) if self.store.connection_owner(token) == subject else (403, {'error': 'forbidden'}, [])
+            if method == 'POST' and route in {_CONNECT, REGISTER, RESOLVE}:
+                return self._owned_connection(route, subject, token, payload)
         if method == 'GET' and route == _GET:
             connections = self.registry.public_connections()
             if self.current_scope is not None:
@@ -128,7 +144,59 @@ class Admission:
             with self._lock:
                 self._connecting.discard(subject)
 
-    def _resolve(self, target_id):
+    def _owned_connection(self, route, subject, token, payload):
+        from db_explorer.user_connections import REGISTER, RESOLVE, warnings_from
+
+        owned = self.user_connections
+        assert owned is not None
+        key = self.store.session_key(token)
+
+        def active():
+            return key is not None and self.store.user_session_active(key)
+
+        if not active():
+            return 403, {'error': 'forbidden'}, []
+        with self._lock:
+            if subject in self._connecting:
+                return 409, {'error': 'connection_busy'}, []
+            self._connecting.add(subject)
+        try:
+            if route == RESOLVE:
+                value = owned.resolve(subject, key, payload)
+                return (200, value, []) if active() else (403, {'error': 'forbidden'}, [])
+            if route == REGISTER:
+                target, handle = owned.register(subject, key, payload, active=active)
+            else:
+                if type(payload) is not dict or payload.keys() != {'id'}:
+                    raise Rejected('invalid_request')
+                target = owned.target(subject, payload['id'])
+                handle = owned.connect(subject, target)
+            warnings = warnings_from(handle)
+            self.leases.replace(key, subject, target.id, handle)
+            if not active():
+                self.leases.revoke_session(key)
+                return 403, {'error': 'forbidden'}, []
+            return 200, {'status': 'connected', 'id': target.id, 'tls': target.tls, 'warnings': warnings}, []
+        except UnknownTargetError:
+            return 404, {'error': 'unknown_target'}, []
+        except Rejected as exc:
+            reasons = {**_REASONS, 'invalid_request': 400, 'invalid_ca': 400, 'forbidden': 403,
+                       'destination_denied': 403, 'dns_failed': 422, 'resolution_expired': 409,
+                       'connection_busy': 409, 'connection_limit': 422}
+            reason = str(exc)
+            if reason not in reasons:
+                reason = 'connection_failed'
+            return reasons[reason], {'error': reason}, []
+        except Exception:
+            # Never emit a driver error, credentials, uploaded certificate, or host in an error response.
+            return 503, {'error': 'connection_failed'}, []
+        finally:
+            with self._lock:
+                self._connecting.discard(subject)
+
+    def _resolve(self, target_id, owner=None):
+        if self.user_connections is not None:
+            return self.user_connections.target(owner, target_id), None
         target = self.registry.resolve(target_id)
         tables = None
         if self.current_scope is not None and target.tab == 'operational':
@@ -137,26 +205,40 @@ class Admission:
                 raise UnknownTargetError('unknown connection id')
         return target, tables
 
-    def _scope_matches(self, target, tables):
+    def _scope_matches(self, target, tables, owner=None):
+        if self.user_connections is not None:
+            try:
+                return self.user_connections.target(owner, target.id) == target
+            except UnknownTargetError:
+                return False
         return (self.current_scope is None or target.tab != 'operational'
                 or current_source_scope(self.current_scope).get(target.id) == tables)
 
     def _read(self, session, token, payload):
-        if self.reader is None:
+        reader = self.reader
+        if reader is None:
             return 503, {'error': 'not_configured'}, []
         if (type(payload) is not dict or payload.keys() != {'id', 'op', 'args'} or
                 type(payload['op']) is not str or not 1 <= len(payload['op']) <= 40 or
                 type(payload['args']) is not dict):
             return 400, {'error': 'invalid_request'}, []
         try:
-            target, tables = self._resolve(payload['id'])
+            target, tables = self._resolve(payload['id'], session['email'])
+            read_target = target
+            if self.user_connections is not None:
+                installed = self.user_connections.catalog_target(session['email'], target)
+                # Only an exact installed route may borrow publication and masking policy.
+                # Other PostgreSQL marts use the fixed table catalog, not fabricated publication evidence.
+                read_target = installed or replace(target, tab='operational')
         except UnknownTargetError:
             return 404, {'error': 'unknown_target'}, []
         return self._run_on_lease(session, token, target, tables,
-                                  lambda handle: self.reader(target, handle, payload['op'], payload['args']),
+                                  lambda handle: reader(read_target, handle, payload['op'], payload['args']),
                                   _READ_REASONS)
 
     def _query_allowed(self, target):
+        if self.user_connections is not None:
+            return False  # User-defined destinations admit fixed catalog operations only.
         # Existing runners enforce fixed mart policies. They cannot enforce a live source table scope.
         if ((self.current_scope is not None and target.tab == 'operational')
                 or self.query_runner is None or self.query_targets is None):
@@ -175,7 +257,7 @@ class Admission:
         if type(sql) is not str or not 1 <= len(sql) <= MAX_QUERY_LENGTH or not sql.strip():
             return 400, {'error': 'invalid_request'}, []
         try:
-            target, tables = self._resolve(payload['id'])
+            target, tables = self._resolve(payload['id'], session['email'])
         except UnknownTargetError:
             return 404, {'error': 'unknown_target'}, []
         if not self._query_allowed(target):
@@ -195,7 +277,7 @@ class Admission:
             self._connecting.add(subject)
         try:
             with self.leases.borrow(key, target.id) as handle:
-                if not self._scope_matches(target, tables):
+                if not self._scope_matches(target, tables, subject):
                     return 404, {'error': 'unknown_target'}, []
                 if handle is None:
                     return 409, {'error': 'connection_required'}, []
@@ -210,7 +292,7 @@ class Admission:
                     return 503, {'error': 'connection_failed'}, []
             if not self.store.user_session_active(key):
                 return 403, {'error': 'forbidden'}, []
-            if not self._scope_matches(target, tables):
+            if not self._scope_matches(target, tables, subject):
                 return 404, {'error': 'unknown_target'}, []
             return 200, {'data': result}, []
         finally:

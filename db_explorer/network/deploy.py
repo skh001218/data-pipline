@@ -14,7 +14,7 @@ import stat
 import sys
 from threading import Event
 
-from .policy import PolicyError, relay_sockets
+from .policy import PolicyError, relay_sockets, start_user_egress
 
 
 INGRESS_SOCKET = Path("/ingress/explorer.sock")
@@ -148,7 +148,11 @@ def serve_egress():
     pins = _read_object(PINS_FILE)
     with _socket_lock(EGRESS_DIRECTORY.parent):
         _clear_egress_directory()
-        with relay_sockets(EGRESS_DIRECTORY, install, pins, timeout=IDLE_TIMEOUT):
+        with (
+            relay_sockets(EGRESS_DIRECTORY, install, pins, timeout=IDLE_TIMEOUT),
+            start_user_egress(EGRESS_DIRECTORY, install.get("user_egress"),
+                              protected_addresses=pins.values()),
+        ):
             stopped.wait()
 
 

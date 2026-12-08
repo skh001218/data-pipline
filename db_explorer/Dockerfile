@@ -7,7 +7,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 RUN install -d -m 0700 -o 10001 -g 10001 /ingress /egress /var/lib/db-explorer \
     && mkdir -p /tls /config /mail-secrets \
     && touch /tls/tls.crt /tls/tls.key /config/install.json /config/pins.json
-COPY db_explorer/network/deploy.py db_explorer/network/policy.py /app/network/
+COPY db_explorer/network/deploy.py db_explorer/network/policy.py db_explorer/network/user_egress.py /app/network/
 
 FROM runtime AS gateway
 USER 10001:10001

@@ -52,11 +52,36 @@ def test_connect_uses_registered_tls_identity_and_validates_before_return(target
     assert kwargs["gssencmode"] == "disable"
     assert kwargs["sslsni"] == "1"
     assert kwargs["connect_timeout"] == 10
+    assert "sslrootcert" not in kwargs
     assert connection.read_only is True
     cursor = connection.cursor.return_value.__enter__.return_value
     assert cursor.execute.call_args.args[1] == ("quoted user",)
     connection.rollback.assert_called_once_with()
     connection.close.assert_not_called()
+
+
+def test_explicit_root_and_public_grants_are_opt_in(target, driver):
+    cursor = driver.return_value.cursor.return_value.__enter__.return_value
+    cursor.fetchone.side_effect = [(True, False), (True, True)]
+    warnings = []
+    connect(target, "reader", "fixture password", relay_address=("127.0.0.1", 5432),
+            sslrootcert="system", on_public_warnings=warnings.extend)
+    assert driver.call_args.kwargs["sslrootcert"] == "system"
+    assert driver.call_args.kwargs["sslcertmode"] == "disable"
+    assert driver.call_args.kwargs["sslnegotiation"] == "postgres"
+    assert warnings == ["public_temp_inherited", "public_large_object_inherited"]
+    assert cursor.execute.call_count == 2
+
+
+def test_invalid_public_grants_result_closes_the_connection(target, driver):
+    connection = driver.return_value
+    cursor = connection.cursor.return_value.__enter__.return_value
+    cursor.fetchone.side_effect = [(True, False), (True, None)]
+    warnings = []
+    with pytest.raises(PostgresConnectionError, match="^connection_failed$"):
+        connect(target, "reader", "fixture password", on_public_warnings=warnings.extend)
+    assert not warnings
+    connection.close.assert_called_once_with()
 
 
 def test_invalid_target_relay_and_credentials_fail_before_dialing(target, driver):
@@ -324,3 +349,22 @@ def test_real_tls_and_authentication_errors_are_redacted(target, cluster, roles,
         connect(target, "reader", roles + "wrong", relay_address=relay)
     assert roles not in caplog.text
     assert "authentication failed" not in caplog.text
+
+
+def test_real_memfd_root_over_pinned_tcp_preserves_tls_identity(target, cluster, roles, monkeypatch):
+    from db_explorer.user_transport import _root_certificate
+
+    _, port, certificate = cluster
+    relay = ("127.0.0.1", port)
+    monkeypatch.setenv("PGSSLROOTCERT", "/does-not-exist")
+    warnings = []
+    with _root_certificate("verify-full", certificate.read_text()) as root:
+        with closing(connect(replace(target, host="PG-FIXTURE.INVALID"), "reader", roles,
+                             relay_address=relay, sslrootcert=root,
+                             on_public_warnings=warnings.extend)) as connection:
+            assert connection.pgconn.ssl_in_use
+        with pytest.raises(PostgresConnectionError, match="^connection_failed$"):
+            connect(replace(target, host="wrong.invalid"), "reader", roles,
+                    relay_address=relay, sslrootcert=root)
+    assert not Path(root).exists()
+    assert warnings == ["public_large_object_inherited"]

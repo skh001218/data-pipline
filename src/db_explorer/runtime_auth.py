@@ -168,7 +168,8 @@ def _query_options(registry, configured, configured_masks):
 
 @contextmanager
 def configured_auth(config_path, state_path, *, connector=None, mail_relay=None, require_mail_relay=False,
-                    artifact_root=None, ddl_root=None, slack_directory=None, collection_connector=None):
+                    artifact_root=None, ddl_root=None, slack_directory=None, collection_connector=None,
+                    owned_transport=None, pins_path=None):
     if config_path is None:
         yield AuthAPI()
         return
@@ -177,6 +178,9 @@ def configured_auth(config_path, state_path, *, connector=None, mail_relay=None,
     if len(content) > 65_536:
         raise ValueError('installation configuration too large')
     config = json.loads(content, object_pairs_hook=_unique_fields)
+    owned_config = config.get('user_connections')
+    if 'user_connections' in config and type(owned_config) is not dict:
+        raise ValueError('user_connections must be an object')
     registry = TargetRegistry(config.get('connections', []))
     bindings = config.get('mart_artifacts', [])
     if bindings != [] and artifact_root is None:
@@ -223,7 +227,30 @@ def configured_auth(config_path, state_path, *, connector=None, mail_relay=None,
     mailer = build_mailer(mail, relay_socket=mail_relay, require_relay=require_mail_relay)
     with mail_queue(store, mailer) as enqueue:
         source_admin = None
-        wizard_enabled = config.get('source_wizard') is True
+        user_connections = None
+        wizard_enabled = owned_config is None and config.get('source_wizard') is True
+        if owned_config is not None:
+            from db_explorer.user_connection_store import UserConnectionStore
+            from db_explorer.user_connections import UserConnections
+
+            if connector is None or collection_connector is None or owned_transport is None:
+                raise ValueError('user connection mode requires the isolated database relays')
+            installed_ids = owned_config.get('installed_destinations', [])
+            if (type(installed_ids) is not list or any(type(value) is not str for value in installed_ids)
+                    or len(set(installed_ids)) != len(installed_ids)):
+                raise ValueError('invalid user connection destination list')
+            fixed = {}
+            if installed_ids:
+                if not pins_path:
+                    raise ValueError('installed user destinations require the egress pin manifest')
+                with Path(pins_path).open('rb') as handle:
+                    raw_pins = handle.read(65_537)
+                if len(raw_pins) > 65_536:
+                    raise ValueError('egress pin manifest is too large')
+                pins = json.loads(raw_pins, object_pairs_hook=_unique_fields)
+                fixed = {identifier: pins[f'db-{identifier}'] for identifier in installed_ids}
+            owned_store = UserConnectionStore(state / 'user-connections.sqlite3', state / 'user-connections.key')
+            user_connections = UserConnections(owned_store, registry, fixed, collection_connector, owned_transport)
         # Wizard-enabled installations must not silently fall back to the
         # unscoped legacy registry when collection is not configured.
         current_scope = (lambda: {}) if wizard_enabled else None
@@ -240,10 +267,12 @@ def configured_auth(config_path, state_path, *, connector=None, mail_relay=None,
             current_scope = version_store.operational_scope
         reader = build_reader(registry, mask_rules, provider, ddl_history=history, current_scope=current_scope,
                               retail_targets=retail_targets, country_bindings=country_bindings)
-        admission = (Admission(store, registry, connector, reader, current_scope=current_scope, **query_options)
+        admission = (Admission(store, registry, connector, reader, current_scope=current_scope,
+                               user_connections=user_connections, **query_options)
                      if connector is not None else None)
-        api = AuthAPI(store, enqueue, registry.admin_connections(), admission, slack_users=slack_users,
-                      source_admin=source_admin)
+        admin_connections = registry.admin_connections() if user_connections is None else ()
+        api = AuthAPI(store, enqueue, admin_connections, admission, slack_users=slack_users,
+                      source_admin=source_admin, user_connections_enabled=user_connections is not None)
         if admission is None:
             # Until deployment provides a verified egress transport, do not dial databases.
             yield api
