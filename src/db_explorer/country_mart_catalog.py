@@ -7,16 +7,24 @@ import json
 import re
 
 import psycopg
+from psycopg import sql
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from .mart_build_sql import _artifact_text
-from .mart_catalog import _pg_unavailable
+from .mart_catalog import _pg_unavailable, _preview_options, _preview_page
+from .pg_catalog import DEFAULT_ROWS, MAX_ROWS
 from .retail_mart_catalog import _browser_integer
 
 
 COUNTRY_MART_ID = "country_daily_sales"
 COUNTRY_SERVING_RELATION = ("gold_retail_slack", COUNTRY_MART_ID)
+_SERVING_TYPES = {
+    "business_date": "date", "country": "text", "lines": "bigint", "cancel_lines": "bigint",
+    "net_amount": "numeric", "cancel_amount": "numeric", "normal_orders": "bigint",
+    "sales_excluding_cancellations": "numeric",
+}
+_PREVIEW_KEY = ("business_date", "country")
 _GOLD = ".".join(COUNTRY_SERVING_RELATION)
 _RAW = "retail.order_items"
 _BRONZE = "bronze.online_retail_ii_snapshot"
@@ -35,6 +43,14 @@ LEFT JOIN gold_retail_slack.country_daily_publication AS p ON p.version = h.vers
 WHERE h.singleton
 """
 _COUNT = "SELECT pg_catalog.count(*) AS row_count FROM gold_retail_slack.country_daily_sales"
+_SERVING_COLUMNS = """
+SELECT a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod) AS data_type
+FROM pg_catalog.pg_class AS c
+JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+JOIN pg_catalog.pg_attribute AS a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+WHERE n.nspname = %s AND c.relname = %s AND c.relkind = 'v'
+ORDER BY a.attnum
+"""
 _PIN_MATCH = """
 SELECT pg_catalog.jsonb_typeof(source_binding) AS binding_type,
        NULLIF(source_binding -> 'silver_pin', 'null'::pg_catalog.jsonb) = %s AS matches
@@ -123,8 +139,46 @@ def _lineage_projection(comparison):
     }
 
 
+def _preview_query(masked, sort_by, descending, filters, search):
+    columns = {name: sql.Identifier(name) for name in _SERVING_TYPES}
+    visible = {name: column for name, column in columns.items() if name not in masked}
+    projections = [
+        sql.SQL("NULL::pg_catalog.text AS {}").format(column) if name in masked else column
+        for name, column in columns.items()
+    ]
+    query = sql.SQL("SELECT {} FROM {}").format(
+        sql.SQL(", ").join(projections), sql.Identifier(*COUNTRY_SERVING_RELATION))
+    predicates = [
+        sql.SQL('({}::pg_catalog.text COLLATE pg_catalog."C") = %s').format(visible[name])
+        for name in filters
+    ]
+    values = list(filters.values())
+    if search:
+        matches = [
+            sql.SQL('pg_catalog.strpos(pg_catalog.lower({}::pg_catalog.text COLLATE pg_catalog."C"), '
+                    'pg_catalog.lower(%s COLLATE pg_catalog."C")) > 0').format(column)
+            for column in visible.values()
+        ]
+        predicates.append(sql.SQL("({})").format(sql.SQL(" OR ").join(matches)) if matches else sql.SQL("FALSE"))
+        values.extend([search] * len(matches))
+    if predicates:
+        query += sql.SQL(" WHERE ") + sql.SQL(" AND ").join(predicates)
+
+    if "country" in visible:
+        visible["country"] = sql.SQL('{} COLLATE pg_catalog."C"').format(visible["country"])
+    order = []
+    if sort_by is not None:
+        order.append(sql.SQL("{} {}").format(visible[sort_by], sql.SQL("DESC" if descending else "ASC")))
+    # With either key column masked, rank only by visible values. Tied rows then look identical.
+    tie_breakers = visible if masked.intersection(_PREVIEW_KEY) else _PREVIEW_KEY
+    order.extend(visible[name] for name in tie_breakers if name != sort_by)
+    if order:
+        query += sql.SQL(" ORDER BY ") + sql.SQL(", ").join(order)
+    return query + sql.SQL(" LIMIT %s OFFSET %s"), values
+
+
 class CountryMartCatalog:
-    """Expose list, count, lineage and inert SQL for one installed publication."""
+    """Expose list, count, preview, lineage and inert SQL for one installed publication."""
 
     def __init__(self, connection, *, receipt: CountryInstallationReceipt | None, sql_bytes: bytes | None = None):
         self._connection = connection
@@ -148,6 +202,41 @@ class CountryMartCatalog:
 
     def build_sql(self, binding_id, mart_id):
         return self._detail(binding_id, mart_id, self._build_sql)
+
+    def preview(self, binding_id, mart_id, *, masked_columns, limit=DEFAULT_ROWS, sort_by=None,
+                descending=False, filters=None, offset=0, search=""):
+        """Read published rows. Filters match exact PostgreSQL text values."""
+        return self._preview(binding_id, mart_id, masked_columns, limit, sort_by, descending,
+                             filters, offset, search, simple=False)
+
+    def simple_preview(self, binding_id, mart_id, *, masked_columns, offset, search,
+                       sort_by=None, descending=False):
+        return self._preview(binding_id, mart_id, masked_columns, DEFAULT_ROWS, sort_by, descending,
+                             None, offset, search, simple=True)
+
+    def _preview(self, binding_id, mart_id, masked_columns, limit, sort_by, descending,
+                 filters, offset, search, *, simple):
+        masked, filters = _preview_options(
+            _SERVING_TYPES, masked_columns, limit, sort_by, descending, filters, offset, search,
+        )
+        query, values = _preview_query(masked, sort_by, descending, filters, search)
+        cap = min(limit, MAX_ROWS)
+
+        def read(cursor, mart):
+            columns = cursor.execute(_SERVING_COLUMNS, COUNTRY_SERVING_RELATION).fetchall()
+            if [(column["attname"], column["data_type"]) for column in columns] != list(_SERVING_TYPES.items()):
+                return {"status": "unavailable", "reason": "serving_structure_mismatch"}
+            # The admitted lease sets statement_timeout for both validation and the row query.
+            rows = cursor.execute(query, (*values, cap + 1, offset)).fetchall()
+            page = _preview_page(_SERVING_TYPES, masked, rows, limit, cap)
+            if simple:
+                page.update(offset=offset, estimated_rows=None, publication={
+                    "generation": mart["published_generation"], "published_at": mart["published_at"],
+                    "quality_passed": mart["published_quality_passed"], "quality_ref": mart["published_quality_ref"],
+                })
+            return page
+
+        return self._detail(binding_id, mart_id, read)
 
     def _detail(self, binding_id, mart_id, read):
         if type(mart_id) is not str or mart_id != COUNTRY_MART_ID or type(binding_id) is not str:

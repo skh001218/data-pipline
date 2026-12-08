@@ -31,6 +31,14 @@ CHANGED_DDL = (
     'ALTER TABLE public.items ADD COLUMN label text;\n',
     'ALTER TABLE public.items ADD CONSTRAINT fixture_id_positive CHECK (id > 0);\n',
 )
+COUNTRY_VIEW = 'gold_retail_slack.country_daily_sales'
+COUNTRY_TYPES = {
+    'business_date': 'date', 'country': 'text', 'lines': 'bigint', 'cancel_lines': 'bigint',
+    'net_amount': 'numeric', 'cancel_amount': 'numeric', 'normal_orders': 'bigint',
+    'sales_excluding_cancellations': 'numeric',
+}
+COUNTRY_FILTER = "Fixture O'Brien %_"
+COUNTRY_MASKED_VALUE = '987654321.25'
 
 
 def ctl_schema():
@@ -212,8 +220,50 @@ def postgres_fixture(directory, address, *, logical=False):
                         + (' -c wal_level=logical' if logical else '')]}
 
 
+def country_oracle(compose):
+    def query(sql):
+        return compose('exec', '-T', 'pg', 'psql', '-U', 'postgres', '-At', '-v', 'ON_ERROR_STOP=1',
+                       payload=sql).stdout.strip()
+
+    version, count = map(int, query(f'''
+        SELECT version, (SELECT count(*) FROM {COUNTRY_VIEW})
+          FROM gold_retail_slack.country_daily_head WHERE singleton;
+    ''').split('|'))
+    assert (version, count) == (1, 3237)
+    assert query(f'SELECT count(*) FROM {COUNTRY_VIEW} WHERE cancel_amount = {COUNTRY_MASKED_VALUE}') == str(count)
+    columns = dict(line.split('|') for line in query('''
+        SELECT column_name, data_type FROM information_schema.columns
+         WHERE table_schema = 'gold_retail_slack' AND table_name = 'country_daily_sales'
+         ORDER BY ordinal_position;
+    ''').splitlines())
+    assert list(columns.items()) == list(COUNTRY_TYPES.items())
+
+    def rows(*, where='', order='business_date, country COLLATE "C"', limit=20):
+        # Query the serving view directly. The casts mirror the HTTPS JSON types for dates and numerics.
+        result = query(f'''
+            SELECT coalesce(json_agg(page), '[]') FROM (
+                SELECT business_date, country, lines, cancel_lines, net_amount::text,
+                       NULL AS cancel_amount, normal_orders, sales_excluding_cancellations::text
+                  FROM {COUNTRY_VIEW} AS serving {where} ORDER BY {order} LIMIT {limit}
+            ) AS page;
+        ''')
+        return json.loads(result)
+
+    first = rows(limit=200)
+    descending = rows(order='serving.net_amount DESC, business_date, country COLLATE "C"')
+    filtered = rows(where=f'WHERE country = $country${COUNTRY_FILTER}$country$')
+    assert len(first) == 200 and len(descending) == 20 and len(filtered) == 3
+    assert descending[0]['net_amount'] == '3236.25'
+    assert first[0] == {'business_date': '2020-01-01', 'country': 'Fixture A', 'lines': 10,
+                        'cancel_lines': 1, 'net_amount': '0.25', 'cancel_amount': None,
+                        'normal_orders': 9, 'sales_excluding_cancellations': '0.75'}
+    return {'version': version, 'count': count, 'columns': list(columns), 'first': first,
+            'descending': descending, 'filtered': filtered, 'filter': COUNTRY_FILTER,
+            'masked_value': COUNTRY_MASKED_VALUE}
+
+
 def verify_owned_deployment(compose, browser, stage, cert, url, secret, note, dynamic_host, dynamic_ip,
-                            dynamic_cert, country_sql):
+                            dynamic_cert, country_sql, country):
     def pg(service, sql):
         return compose('exec', '-T', service, 'psql', '-U', 'postgres', '-At', '-v', 'ON_ERROR_STOP=1',
                        payload=sql).stdout.strip()
@@ -225,11 +275,6 @@ def verify_owned_deployment(compose, browser, stage, cert, url, secret, note, dy
         INSERT INTO public.dynamic_items VALUES (42);
         GRANT SELECT ON public.dynamic_items TO fixture_reader;
     """)
-    version, count = map(int, pg('pg', """
-        SELECT version, (SELECT count(*) FROM gold_retail_slack.country_daily_sales)
-          FROM gold_retail_slack.country_daily_head WHERE singleton;
-    """).split('|'))
-    assert (version, count) == (1, 3)
     grants = pg('pg', """
         SELECT has_table_privilege('fixture_writer','public.items','INSERT'),
                has_table_privilege('fixture_reader','public.items','INSERT'),
@@ -241,8 +286,7 @@ def verify_owned_deployment(compose, browser, stage, cert, url, secret, note, dy
     subprocess.run([browser, '-B', str(ROOT / 'db_explorer/verify_user_connections_browser.py'), str(cert)],
                    input=json.dumps({'url': url, 'password': secret, 'masked_value': note,
                                      'admin': ADMIN, 'viewer': READER, 'other_viewer': OTHER_READER,
-                                     'capture': str(stage / 'capture'), 'country_sql': country_sql,
-                                     'country_version': version, 'country_count': count,
+                                     'capture': str(stage / 'capture'), 'country_sql': country_sql, 'country': country,
                                      'dynamic_host': dynamic_host, 'dynamic_ip': dynamic_ip,
                                      'dynamic_ca': dynamic_cert.read_text()}),
                    text=True, check=True, timeout=120)
@@ -378,6 +422,9 @@ marts:
         'smtp_security': 'tls', 'smtp_port': 4465}, 'connections': connections,
         'masks': [{'connection': 'source', 'schema': 'public', 'table': 'items', 'columns': ['private_note']},
                   {'connection': 'batch', 'schema': 'b5_fixture', 'table': 'gold', 'columns': ['amount_minor_sum']}]
+                 + ([{'connection': identifier, 'schema': 'gold_retail_slack', 'table': 'country_daily_sales',
+                      'columns': ['cancel_amount']} for identifier in ('country', 'country-no-sql')]
+                    if verify_country else [])
                  + ([{'connection': 'realtime', 'schema': 'rt', 'table': 'events_1m', 'columns': ['result']}]
                     if verify_rt_query else []),
         'table_ddl_history': ddl_bindings, 'country_mart_connections': country_bindings,
@@ -496,6 +543,7 @@ marts:
             GRANT SELECT ON ALL TABLES IN SCHEMA ctl TO fixture_reader;
             {b5_rows}
         """)
+        country = None
         if verify_country:
             binding_json = json.dumps({'silver_pin': country_pin,
                                        'execution_sql_sha256': sha256(country_sql.encode()).hexdigest()})
@@ -506,10 +554,29 @@ marts:
                 INSERT INTO gold_retail_slack.country_daily_head VALUES (true, 1);
                 INSERT INTO gold_retail_slack.country_daily_publication VALUES
                     (1, '{country_ref}', '{country_checksum}', $binding${binding_json}$binding$::jsonb);
-                CREATE VIEW gold_retail_slack.country_daily_sales AS SELECT generate_series(1, 3) AS fixture_value;
+                CREATE TABLE gold_retail_slack.country_daily_rows AS
+                    SELECT 1::bigint AS version,
+                           date '2020-01-01' + i / 3 AS business_date,
+                           CASE WHEN i % 3 = 2 AND i >= 3228 THEN $country${COUNTRY_FILTER}$country$
+                                WHEN i % 3 = 2 AND i >= 3219 THEN 'Fixture O''Brien XX'
+                                ELSE 'Fixture ' || chr(65 + i % 3) END AS country,
+                           (i + 10)::bigint AS lines,
+                           (1 + i % 4)::bigint AS cancel_lines,
+                           i + 0.25 AS net_amount,
+                           {COUNTRY_MASKED_VALUE} AS cancel_amount,
+                           (i + 9)::bigint AS normal_orders,
+                           i + 0.75 AS sales_excluding_cancellations
+                      FROM generate_series(3236, 0, -1) AS fixture(i);
+                CREATE VIEW {COUNTRY_VIEW} AS
+                    SELECT business_date, country, lines, cancel_lines, net_amount, cancel_amount,
+                           normal_orders, sales_excluding_cancellations
+                      FROM gold_retail_slack.country_daily_rows
+                     WHERE version = (SELECT version FROM gold_retail_slack.country_daily_head WHERE singleton);
                 GRANT USAGE ON SCHEMA gold_retail_slack TO fixture_reader;
-                GRANT SELECT ON ALL TABLES IN SCHEMA gold_retail_slack TO fixture_reader;
+                GRANT SELECT ON {COUNTRY_VIEW}, gold_retail_slack.country_daily_head,
+                                gold_retail_slack.country_daily_publication TO fixture_reader;
             """)
+            country = country_oracle(compose)
         if verify_source:
             compose('exec', '-T', 'pg', 'psql', '-U', 'postgres', '-v', 'ON_ERROR_STOP=1', payload=f"""
                 GRANT TEMP ON DATABASE postgres TO PUBLIC;
@@ -545,7 +612,7 @@ marts:
         url = 'https://' + compose('port', 'ingress', '8443').stdout.strip()
         if verify_owned:
             verify_owned_deployment(compose, browser, stage, cert, url, secret, note, dynamic_host, dynamic_ip,
-                                    dynamic_cert, country_sql)
+                                    dynamic_cert, country_sql, country)
             return
         client = https_fixture_client(url, cert)
         admin, admin_cookies = client()
@@ -556,11 +623,8 @@ marts:
         r = login_fixture_user(stage, reader, READER)
         if verify_country:
             browser = os.environ['DBX_VERIFY_BROWSER_PYTHON']
-            count = int(compose('exec', '-T', 'pg', 'psql', '-U', 'postgres', '-At', '-c',
-                                'SELECT count(*) FROM gold_retail_slack.country_daily_sales').stdout.strip())
-            assert count == 3
             subprocess.run([browser, '-B', str(ROOT / 'db_explorer/verify_country_browser.py'), str(cert)],
-                           input=json.dumps({'url': url, 'password': secret, 'sql': country_sql, 'count': count,
+                           input=json.dumps({'url': url, 'password': secret, 'sql': country_sql, 'country': country,
                                              'cookies': {cookie.name: cookie.value for cookie in reader_cookies}}),
                            text=True, check=True, timeout=75)
         if verify_source:

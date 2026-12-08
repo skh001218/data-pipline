@@ -11,6 +11,8 @@ from urllib.parse import urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
+from verify_country_browser import expect_preview
+
 
 EXPLORER = '/api/explorer/'
 ENDPOINT_FIELDS = ('name', 'engine', 'tab', 'host', 'port', 'database', 'tls')
@@ -147,12 +149,22 @@ def read(page, csrf, identifier, operation, args=None, *, status=200, error=None
 
 
 def verify_country(page, csrf, panel, identifier, fixture):
+    country = fixture['country']
+
+    def open_detail(label, operation):
+        with page.expect_response(lambda response: response.url.endswith(EXPLORER + 'read')
+                                  and response.request.post_data_json.get('op') == operation) as received:
+            detail.get_by_role('button', name=label, exact=True).click()
+        response = received.value
+        body = response.json()
+        assert response.status == 200 and body.get('data', {}).get('status') == 'ok', (operation, response.status, body)
+
     # Wait for the actual catalog request to finish before the independent API read.
     # The real service deliberately serializes operations on one viewer's lease.
     expect(panel.locator('summary').filter(has_text='배치 마트 (1)')).to_be_visible()
     result = read(page, csrf, identifier, 'batch.list')
     [mart] = result['marts']
-    assert mart['state'] == 'published' and mart['published_version'] == fixture['country_version']
+    assert mart['state'] == 'published' and mart['published_version'] == country['version']
     assert mart['mart_id'] == 'country_daily_sales'
     for label in ('배치 마트 (1)', 'online_retail_ii · 마트 (1)'):
         branch = panel.locator('summary').filter(has_text=label)
@@ -162,22 +174,89 @@ def verify_country(page, csrf, panel, identifier, fixture):
     tree = panel.get_by_role('region', name='개체 탐색')
     tree.get_by_role('button', name=re.compile(r'^country_daily_sales\b')).click()
     detail = panel.get_by_role('region', name='개체 상세')
-    for term, value in (('게시 버전', fixture['country_version']), ('행 수', fixture['country_count'])):
+    for term, value in (('게시 버전', country['version']), ('행 수', country['count'])):
         term = detail.locator('dt').filter(has_text=re.compile(f'^{term}$'))
         expect(term.locator('xpath=following-sibling::*[1][self::dd]')).to_have_text(str(value))
-    print(f'PASS installed Country v{fixture["country_version"]} in Chromium: exact PostgreSQL count '
-          f'{fixture["country_count"]}', flush=True)
-    detail.get_by_role('button', name='원천 계보', exact=True).click()
+    print(f'PASS installed Country v{country["version"]} in Chromium: exact PostgreSQL count {country["count"]}',
+          flush=True)
+    open_detail('원천 계보', 'batch.lineage')
     for edge in ('retail.order_items → bronze.online_retail_ii_snapshot',
                  'bronze.online_retail_ii_snapshot → retail_gold_work.silver',
                  'retail_gold_work.silver → gold_retail_slack.country_daily_sales'):
         expect(detail).to_contain_text(edge)
     print('PASS installed Country lineage: all three publication edges rendered', flush=True)
-    detail.get_by_role('button', name='생성 SQL', exact=True).click()
+    open_detail('생성 SQL', 'batch.build_sql')
     expect(detail.get_by_role('heading', name='전체 생성 SQL')).to_be_visible()
     assert detail.locator('pre code').first.text_content() == fixture['country_sql']
     expect(detail).to_contain_text(sha256(fixture['country_sql'].encode()).hexdigest())
     print('PASS installed Country SQL: exact SQL text and SHA-256 rendered', flush=True)
+
+    open_detail('데이터', 'batch.preview')
+    expect_preview(detail, country, country['first'][:20])
+    expect(detail.get_by_text('1~20행 · 조회 한도 20행 · 상한 도달', exact=True)).to_be_visible()
+    detail.get_by_label('정렬 열').select_option('net_amount')
+    detail.get_by_label('정렬 방향').select_option('desc')
+    submit = detail.get_by_role('button', name='미리보기 갱신', exact=True)
+    submit.click()
+    expect_preview(detail, country, country['descending'], descending=True)
+    expect(detail.get_by_role('columnheader', name='net_amount ▼')).to_have_attribute('aria-sort', 'descending')
+    detail.get_by_label('정렬 열').select_option('')
+    detail.get_by_label('데이터 검색').fill("o'brien %_")
+    submit.click()
+    expect_preview(detail, country, country['filtered'])
+
+    print('PASS owned Country expert Chromium: 20-row default, numeric sort and literal search', flush=True)
+
+    selector = {key: mart[key] for key in ('binding_id', 'mart_id')}
+
+    def preview(**args):
+        result = read(page, csrf, identifier, 'batch.preview', {**selector, **args})
+        assert result['status'] == 'ok' and result['columns'] == country['columns']
+        assert result['masked_columns'] == ['cancel_amount'] and country['masked_value'] not in json.dumps(result)
+        return result
+
+    default = preview()
+    assert default['limit'] == 20 and default['rows'] == country['first'][:20]
+    capped = preview(limit=250)
+    assert capped['limit'] == 200 and capped['rows'] == country['first']
+    assert capped['has_more'] is True and capped['limit_reached'] is True
+    filtered = preview(filters={'country': country['filter']})
+    assert filtered['rows'] == country['filtered'] and filtered['has_more'] is False
+    assert preview(search=country['masked_value'])['rows'] == []
+    assert read(page, csrf, identifier, 'batch.preview', {**selector, 'binding_id': 'unbound'}) == {'status': 'missing'}
+    for args, error in (({'sort_by': 'not_a_column'}, 'invalid_sort'),
+                        ({'sort_by': 'cancel_amount'}, 'invalid_sort'),
+                        ({'filters': {'not_a_column': 'Fixture A'}}, 'invalid_filter'),
+                        ({'filters': {'cancel_amount': country['masked_value']}}, 'invalid_filter'),
+                        ({'sql': 'SELECT 1'}, 'invalid_request')):
+        read(page, csrf, identifier, 'batch.preview', {**selector, **args}, status=400, error=error)
+    api(page, EXPLORER + 'query', status=404, body={'id': identifier, 'sql': 'SELECT 1'},
+        csrf=csrf, error='not_found')
+    print('PASS owned Country HTTPS: 200-row cap, bound exact filter, mask, invalid sort/filter and SQL refusal', flush=True)
+
+
+def verify_country_simple(page, identifier, fixture):
+    # Reconnect only Country so changing modes cannot start an unrelated operational catalog read.
+    assert page.reload().status == 200
+    expect(page.locator('#session-email')).to_have_text(fixture['viewer'])
+    page.get_by_role('tab', name='데이터 마트 DB', exact=True).click()
+    mode = page.get_by_role('switch', name='전문가 모드')
+    expect(mode).to_have_attribute('aria-checked', 'true')
+    mode.click()
+    panel = page.locator('#explorer-mart-panel')
+    panel.locator('#explorer-mart-connection').select_option(identifier)
+    panel.get_by_role('button', name='연결', exact=True).click()
+    panel.get_by_role('region', name='개체 탐색').get_by_role('button', name='country_daily_sales', exact=True).click()
+    detail = panel.get_by_role('region', name='개체 상세')
+    country = fixture['country']
+    expect_preview(detail, country, country['first'][:20])
+    detail.get_by_role('button', name='다음', exact=True).click()
+    expect_preview(detail, country, country['first'][20:40])
+    expect(detail.get_by_text('21~40행', exact=True)).to_be_visible()
+    detail.get_by_label('데이터 검색').fill(country['masked_value'])
+    detail.get_by_role('button', name='검색', exact=True).click()
+    expect(detail.get_by_text('표시할 행이 없습니다.', exact=True)).to_be_visible()
+    print('PASS owned Country simple Chromium: saved reconnect, first and second pages, masked search', flush=True)
 
 
 def verify_dynamic(page, csrf, fixture, installed):
@@ -296,6 +375,7 @@ def verify(fixture, certificate):
                                          'fixture_reader', fixture['password'])
             verify_country(viewer, csrf, viewer.locator('#explorer-mart-panel'), country['id'], fixture)
             verify_dynamic(viewer, csrf, fixture, source)
+            verify_country_simple(viewer, country['id'], fixture)
         finally:
             browser.close()
 
