@@ -1,0 +1,293 @@
+"""Assemble the one-source Stage 2 service behind verified Slack ingress.
+
+The gateway supplies verified event metadata and a sender. Database connection
+factories are confined to the collection and publication services. No tool
+response for the model should contain a card, token, approval, or result rows.
+"""
+
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from datetime import date
+from threading import Lock
+from uuid import uuid4
+
+from db_explorer.source_jobs import SourceJobs
+from db_explorer.stage2_silver import read_stage2_silver
+from db_explorer.stage2_source import FirstLoadEvidence, Stage2Source, resolve_stage2_source
+from generalization.source_v2.stage2_daily_aggregate import prepare_stage2_daily_aggregate
+
+from .adapters import CliAdapter
+from .approval import Action, Outcome, Status
+from .data_pipline_design import DataPipelineDesign, DesignContext, DesignTurn
+from .local_publication import MartTarget
+from .offline_adapter import DraftError, Failure, ScriptedAdapter
+from .planning import ApprovalCardInput
+from .slack_user_gate import RequestKind, SlackRequest, SlackUserGate
+from .source_scope import connected_snapshot
+from .stage2_design import Stage2ApprovedPlan, Stage2Design
+from .stage2_gold_store import PublicationVersion, Stage2GoldStore
+from .stage2_publication_binding import (
+    PublicationBinding, PublicationContext, PublicationEnrollment, PublicationSource,
+    Stage2PublicationApproval, ValidatedPublicationDraft,
+)
+from .stage2_query import (
+    QueryConfirmation, QueryIntent, QueryStatus, ReleaseIdentity, Rows, SlackQueryContext,
+    Stage2QueryConfirmation,
+)
+from .stage2_query_planning import plan_stage2_query
+
+
+@dataclass(frozen=True)
+class Stage2CreateCard:
+    """Server-owned card content; the target and digest shown are the bound ones."""
+
+    token: str
+    source_id: str
+    source_version: int
+    relation: str
+    gold_schema: str
+    mart_name: str
+    date_column: str
+    measure_column: str
+    draft_digest: str
+    interpretation: str
+    synthetic_examples: tuple[str, ...]
+    model_notice: str | None
+
+
+@dataclass(frozen=True)
+class Stage2QueryCard:
+    token: str
+    metric: str
+    start: date
+    end: date
+    model_notice: str | None
+
+
+@dataclass(frozen=True)
+class _Input:
+    source: Stage2Source
+    evidence: FirstLoadEvidence
+    enrollment: PublicationEnrollment
+
+
+@dataclass(frozen=True)
+class _Review:
+    turn: DesignTurn
+    plan: Stage2ApprovedPlan
+    binding: PublicationBinding
+
+
+def _release(version: PublicationVersion | None) -> ReleaseIdentity | None:
+    return ReleaseIdentity(version.version, version.ref, version.checksum) if version is not None else None
+
+
+class Stage2Service:
+    """Wire one administratively enrolled destination; create one instance per source.
+
+    The runtime owns the enrollment parameters and checks Slack workspace/channel
+    before creating a context. Neither the model nor message text supplies those
+    parameters. Local provisioning belongs to the release owner, never this class.
+    """
+
+    def __init__(
+        self, *, jobs: SourceJobs, gate: SlackUserGate, target: MartTarget,
+        metric_id: str, relation: str, date_column: str, measure_column: str,
+        gold_schema: str, open_gold: Callable[[PublicationEnrollment], Stage2GoldStore],
+        model: ScriptedAdapter | CliAdapter, send_rows: Callable[[SlackQueryContext, Rows], None],
+        explorer_url: str = '', metric_label: str | None = None,
+    ) -> None:
+        self._jobs, self._gate, self._target = jobs, gate, target
+        self._metric_id, self._metric_label = metric_id, metric_label or metric_id
+        self._relation, self._date_column, self._measure_column = relation, date_column, measure_column
+        self._gold_schema, self._open_gold, self._model = gold_schema, open_gold, model
+        self._send_rows = send_rows
+        self._model_notice = 'LLM 응답 재연' if isinstance(model, ScriptedAdapter) else None
+        self._reviews: dict[PublicationContext, _Review] = {}
+        self._lock = Lock()
+        self._design = DataPipelineDesign(
+            gate=gate, snapshot=lambda source_id: connected_snapshot(jobs.store, source_id),
+            load_scope=self._planning_scope, explorer_url=explorer_url, adapter=model,
+        )
+        self._approval = Stage2PublicationApproval(read_current=self._current_binding)
+        self._query = Stage2QueryConfirmation(
+            read_registered=self._registered, read_committed=self._committed,
+            can_read=self._can_query, read_rows=self._read_rows, send_rows=self._report,
+        )
+
+    def _input(self) -> _Input:
+        receipt: tuple[FirstLoadEvidence, str] | None = None
+
+        def read(provenance):
+            nonlocal receipt
+            receipt = self._jobs.read_first_load_receipt(provenance)
+            return receipt[0] if receipt is not None else None
+
+        source = resolve_stage2_source(
+            self._jobs.store, source_id=self._target.source_id, relation=self._relation,
+            load_root=self._jobs.directory, first_load=read,
+        )
+        if receipt is None:
+            raise ValueError('first_load_receipt_required')
+        p = source.provenance
+        return _Input(source, receipt[0], PublicationEnrollment(
+            PublicationSource(p.source_id, p.version, p.relation, receipt[1]), self._gold_schema,
+        ))
+
+    def _designer(self, current: _Input) -> Stage2Design:
+        return Stage2Design(current.source, date_column=self._date_column,
+                            measure_column=self._measure_column, mart_name=self._target.name)
+
+    def _planning_scope(self, connected):
+        try:
+            return self._designer(self._input()).load_scope(connected)
+        except ValueError:
+            return None
+
+    def _design_context(self, context: PublicationContext) -> DesignContext:
+        return DesignContext(context.actor.user_id, context.actor.channel_id,
+                             self._target.source_id, (self._relation,), thread_id=context.thread_id)
+
+    def _remember_review(self, turn: DesignTurn, context: PublicationContext) -> DesignTurn:
+        if isinstance(turn.detail, ApprovalCardInput):
+            try:
+                current = self._input()
+                if turn.source_version != current.source.provenance.version:
+                    return DesignTurn(Failure(DraftError.DATA_UNAVAILABLE))
+                plan = self._designer(current).approved_plan(turn.detail)
+                draft = ValidatedPublicationDraft(uuid4().hex, current.enrollment.source, plan.draft_digest)
+                with self._lock:
+                    if len(self._reviews) >= 128:
+                        self._reviews.pop(next(iter(self._reviews)))
+                    self._reviews[context] = _Review(turn, plan, PublicationBinding(current.enrollment, draft))
+            except ValueError:
+                return DesignTurn(Failure(DraftError.INVALID_CONFIGURATION))
+        return turn
+
+    def start_design(self, text: str, context: PublicationContext) -> DesignTurn:
+        with self._lock:
+            self._reviews.pop(context, None)
+        return self._remember_review(self._design.start(text, context=self._design_context(context)), context)
+
+    def follow_design(self, continuation: str, answer: str | Mapping[str, str], context: PublicationContext) -> DesignTurn:
+        turn = self._design.follow_up(continuation, answer, context=self._design_context(context))
+        return self._remember_review(turn, context)
+
+    def _review(self, context: PublicationContext) -> _Review | None:
+        with self._lock:
+            return self._reviews.get(context)
+
+    def _allowed_to_create(self, context: PublicationContext) -> bool:
+        a = context.actor
+        return self._gate.run(SlackRequest(a.user_id, a.channel_id, RequestKind.APPROVAL, a.user_id),
+                              execute=lambda: True) is True
+
+    def _current_binding(self, context: PublicationContext, draft_id: str) -> PublicationBinding | None:
+        review = self._review(context)
+        if review is None or review.binding.draft.draft_id != draft_id or not self._allowed_to_create(context):
+            return None
+        try:
+            current = self._input()
+        except ValueError:
+            return None
+        return review.binding if (current.enrollment == review.binding.enrollment
+                                  and current.source.provenance == review.plan.provenance) else None
+
+    def prepare_create(self, turn: DesignTurn, context: PublicationContext) -> Stage2CreateCard | Outcome:
+        review = self._review(context)
+        if review is None or review.turn is not turn or not isinstance(turn.detail, ApprovalCardInput):
+            return Outcome(Status.INVALID)
+        token = self._approval.prepare(context, review.binding)
+        if isinstance(token, Outcome):
+            return token
+        plan = review.plan
+        return Stage2CreateCard(token, plan.provenance.source_id, plan.provenance.version,
+                               plan.provenance.relation, review.binding.enrollment.gold_target, plan.mart_name,
+                               plan.date_column, plan.measure_column, plan.draft_digest,
+                               turn.detail.interpretation, turn.detail.example_rows, self._model_notice)
+
+    def _publish(self, context: PublicationContext, binding: PublicationBinding) -> Outcome:
+        try:
+            review = self._review(context)
+            if review is None or review.binding != binding:
+                return Outcome(Status.CHANGED)
+            current = self._input()
+            if (current.enrollment != binding.enrollment or current.source.provenance != review.plan.provenance
+                    or not self._allowed_to_create(context)):
+                return Outcome(Status.CHANGED)
+            plan = review.plan
+            (relation_load,) = current.evidence.result.relations
+            rows = read_stage2_silver(
+                current.source.artifacts, expected_sha256=current.enrollment.source.silver_identity,
+                expected_source_count=relation_load.source_count, expected_bronze_count=relation_load.bronze_count,
+                expected_silver_count=relation_load.silver_count,
+                day_column=plan.date_column, amount_column=plan.measure_column,
+            )
+            schema, table = plan.provenance.relation.split('.')
+            types = {name: field['type_name'] for name, field in current.source.metadata.tables[table]['columns'].items()}
+            candidate = prepare_stage2_daily_aggregate(
+                {(schema, table): types}, (schema, table), rows,
+                date_column=plan.date_column, measure_column=plan.measure_column,
+            )
+            store = self._open_gold(binding.enrollment)
+            version = store.publish_and_register(
+                self._target, candidate.rows, idempotency_key=binding.draft.draft_id,
+                before_commit=lambda: self._current_binding(context, binding.draft.draft_id) == binding,
+            )
+            # A successful SQL call is not proof that the registered head can be served.
+            if store.read_committed(self._target) != version or store.read_registered(self._metric_id) != version:
+                return Outcome(Status.PUBLICATION_UNKNOWN)
+            return Outcome(Status.PUBLISHED)
+        except Exception:
+            # Never surface source values, database locations or connection details.
+            return Outcome(Status.FAILED)
+
+    def create(self, token: str, context: PublicationContext, action: Action) -> Outcome:
+        return self._approval.click(token, context, action, publish=self._publish)
+
+    def _can_query(self, context: SlackQueryContext, intent: QueryIntent) -> bool:
+        return (intent.metric == self._metric_id and self._query_access(context))
+
+    def _query_access(self, context: SlackQueryContext) -> bool:
+        return self._gate.run(SlackRequest(context.user_id, context.channel_id, RequestKind.QUERY),
+                              execute=lambda: True) is True
+
+    def _gold(self) -> Stage2GoldStore:
+        return self._open_gold(self._input().enrollment)
+
+    def _registered(self, metric: str) -> ReleaseIdentity | None:
+        return _release(self._gold().read_registered(metric)) if metric == self._metric_id else None
+
+    def _committed(self, metric: str) -> ReleaseIdentity | None:
+        return _release(self._gold().read_committed(self._target)) if metric == self._metric_id else None
+
+    def _read_rows(self, release, start, end):
+        return self._gold().read_rows(PublicationVersion(release.version, release.ref, release.checksum), start, end)
+
+    def _report(self, context: SlackQueryContext, rows: Rows) -> None:
+        if not self._query_access(context):
+            raise PermissionError('query_access_changed')
+        self._send_rows(context, rows)
+
+    def prepare_query(self, intent: QueryIntent, context: SlackQueryContext) -> QueryConfirmation | QueryStatus:
+        return self._query.prepare(intent, context)
+
+    def start_query(self, text: str, context: SlackQueryContext) -> Stage2QueryCard | QueryStatus:
+        try:
+            if not self._query_access(context):
+                return QueryStatus.DENIED
+            registered = self._registered(self._metric_id)
+            if registered is None or registered != self._committed(self._metric_id):
+                return QueryStatus.UNAVAILABLE
+            plan = plan_stage2_query(text, self._model, metric_id=self._metric_id, metric_label=self._metric_label)
+        except Exception:
+            return QueryStatus.FAILED
+        if isinstance(plan, Failure):
+            return QueryStatus.INVALID
+        pending = self.prepare_query(plan, context)
+        if isinstance(pending, QueryStatus):
+            return pending
+        return Stage2QueryCard(pending.token, plan.metric, plan.start, plan.end, self._model_notice)
+
+    def view(self, token: str, context: SlackQueryContext) -> QueryStatus:
+        return self._query.click(token, context)

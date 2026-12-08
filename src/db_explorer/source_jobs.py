@@ -4,17 +4,26 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from hashlib import sha256
+from hashlib import file_digest, sha256
 import json
+import os
 from pathlib import Path
+import re
 from secrets import token_hex, token_urlsafe
+import stat
 from threading import Lock
 from time import monotonic
+from typing import TYPE_CHECKING
 
 from .source_config import SourceConfigError, compile_source_config
-from .source_first_load import _MAX_RELATIONS, CollectionMode, FirstLoadError, SelectedRelation, run_first_load
+from .source_first_load import (
+    _MAX_RELATIONS, CollectionMode, FirstLoadError, FirstLoadResult, RelationLoad, SelectedRelation, run_first_load,
+)
 from .source_probe import probe_postgres
 from .source_store import VersionConflict
+
+if TYPE_CHECKING:
+    from .stage2_source import FirstLoadEvidence, SourceProvenance
 
 
 _CHANGE_FIELDS = {
@@ -43,6 +52,53 @@ CREATE TABLE IF NOT EXISTS source_collection_outcomes (
     FOREIGN KEY (source_id, version) REFERENCES source_loads (source_id, version)
 )
 """
+_FIRST_LOAD_RECEIPTS = """
+CREATE TABLE IF NOT EXISTS source_first_load_receipts (
+    source_id TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    config_sha256 TEXT NOT NULL,
+    object_id TEXT NOT NULL,
+    job_directory TEXT NOT NULL,
+    silver_sha256 TEXT NOT NULL,
+    schema_name TEXT NOT NULL,
+    relation_name TEXT NOT NULL,
+    key_column TEXT,
+    configured_mode TEXT NOT NULL,
+    target_table TEXT NOT NULL,
+    source_count INTEGER NOT NULL,
+    bronze_count INTEGER NOT NULL,
+    silver_count INTEGER NOT NULL,
+    PRIMARY KEY (source_id, version, object_id),
+    UNIQUE (source_id, version, target_table),
+    FOREIGN KEY (source_id, version) REFERENCES source_collection_outcomes (source_id, version)
+)
+"""
+_JOB_DIRECTORY = re.compile(r'[A-Za-z0-9_-]{32}')  # token_urlsafe(24)
+_LOAD_TABLE = re.compile(r'relation_[1-9][0-9]*')
+_SHA256 = re.compile(r'[0-9a-f]{64}')
+
+
+def _load_directory(root, job):
+    if type(job) is not str or not _JOB_DIRECTORY.fullmatch(job):
+        raise ValueError('invalid first-load directory name')
+    directory = root.resolve(strict=True) / job
+    if directory.is_symlink() or not directory.is_dir():
+        raise ValueError('invalid first-load directory')
+    return directory
+
+
+def _matches_loaded_relation(table, row):
+    key = table['keyColumn']
+    counts = (row.source_count, row.bronze_count, row.silver_count)
+    return (
+        (row.schema, row.table) == (table['schema'], table['name'])
+        and (key is None or type(key) is str)
+        and row.key == (() if key is None else (key,))
+        and row.configured_mode == CollectionMode(table['mode'])
+        and type(row.target_table) is str and _LOAD_TABLE.fullmatch(row.target_table) is not None
+        and all(type(count) is int and count >= 0 for count in counts)
+        and len(set(counts)) == 1
+    )
 
 
 def read_collection_status(store, version):
@@ -113,6 +169,67 @@ class SourceJobs:
             if job is None:
                 return 404, {'code': 'job_missing'}
             return 200, {key: job[key] for key in ('status', 'percent', 'counts', 'code') if key in job}
+
+    def read_first_load_receipt(self, provenance: 'SourceProvenance') -> 'tuple[FirstLoadEvidence, str] | None':
+        """Return exact-version relation evidence and the Silver SHA-256 captured at load time."""
+        # stage2_source imports read_collection_status from this module.
+        from .stage2_source import FirstLoadEvidence, SourceProvenance
+
+        if (not isinstance(provenance, SourceProvenance) or type(provenance.version) is not int
+                or any(type(value) is not str for value in (
+                    provenance.source_id, provenance.config_sha256, provenance.object_id, provenance.relation,
+                ))):
+            return None
+        try:
+            with closing(self.store._connect()) as connection:
+                connection.execute('BEGIN')
+                version = self.store._get_version(connection, provenance.source_id, None)
+                if (version is None or version.version != provenance.version
+                        or version.config_sha256 != provenance.config_sha256
+                        or sha256(version.canonical_config).hexdigest() != version.config_sha256):
+                    return None
+                config = version.config
+                if config['status'] not in ('connecting', 'active'):
+                    return None
+                matches = [table for table in config['tables']
+                           if f'{table["schema"]}.{table["name"]}' == provenance.relation]
+                if len(matches) != 1 or matches[0]['objectId'] != provenance.object_id or not provenance.object_id:
+                    return None
+                table = matches[0]
+                if not connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'source_first_load_receipts'",
+                ).fetchone():
+                    return None
+                receipt = connection.execute(
+                    """SELECT r.config_sha256, r.job_directory, r.silver_sha256, r.schema_name,
+                              r.relation_name, r.key_column, r.configured_mode, r.target_table,
+                              r.source_count, r.bronze_count, r.silver_count
+                       FROM source_first_load_receipts AS r
+                       JOIN source_loads AS l USING (source_id, version)
+                       JOIN source_collection_outcomes AS o USING (source_id, version)
+                       WHERE r.source_id = ? AND r.version = ? AND r.object_id = ?
+                         AND l.status = 'active' AND o.verified_at IS NOT NULL""",
+                    (version.source_id, version.version, table['objectId']),
+                ).fetchone()
+            if receipt is None:
+                return None
+            digest, job, silver_digest, schema, name, key, mode, target, *counts = receipt
+            if digest != version.config_sha256 or type(silver_digest) is not str or not _SHA256.fullmatch(silver_digest):
+                return None
+            row = RelationLoad(schema, name, () if key is None else (key,), CollectionMode(mode), target, *counts)
+            if not _matches_loaded_relation(table, row):
+                return None
+            directory = _load_directory(self.directory, job)
+        except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+            return None
+        registered = SourceProvenance(version.source_id, version.version, version.config_sha256,
+                                      table['objectId'], f'{row.schema}.{row.table}')
+        return FirstLoadEvidence(registered, FirstLoadResult(directory, (row,))), silver_digest
+
+    def read_first_load_evidence(self, provenance: 'SourceProvenance') -> 'FirstLoadEvidence | None':
+        """Adapt the receipt lookup to resolve_stage2_source's first_load callback."""
+        receipt = self.read_first_load_receipt(provenance)
+        return receipt[0] if receipt is not None else None
 
     def _collect_old(self, now):
         for key in [key for key, value in self._tickets.items() if value.expires <= now]:
@@ -340,10 +457,43 @@ class SourceJobs:
         with self._lock:
             self._jobs[job].update(fields)
 
-    def _record_collection(self, version, *, failure=None):
+    def _first_load_receipt(self, version, job, tables, result):
+        directory = _load_directory(self.directory, job)
+        if (not isinstance(result.directory, Path) or not result.directory.is_absolute()
+                or result.directory.name != job or result.directory.resolve(strict=True) != directory
+                or result.directory.is_symlink() or result.status != 'loaded'
+                or result.baseline_mode != CollectionMode.SNAPSHOT or not isinstance(result.relations, tuple)):
+            raise ValueError('invalid first-load result')
+
+        selected = {(table['schema'], table['name']) for table in tables}
+        registered = {(table['schema'], table['name']): table for table in version.config['tables']}
+        rows = []
+        for row in result.relations:
+            if not isinstance(row, RelationLoad) or (row.schema, row.table) not in selected:
+                raise ValueError('unexpected first-load relation')
+            selected.remove((row.schema, row.table))
+            table = registered[row.schema, row.table]
+            if not _matches_loaded_relation(table, row) or type(table['objectId']) is not str or not table['objectId']:
+                raise ValueError('invalid first-load relation')
+            rows.append((table['objectId'], row.schema, row.table, table['keyColumn'], row.configured_mode,
+                         row.target_table, row.source_count, row.bronze_count, row.silver_count))
+        if selected or not rows:
+            raise ValueError('incomplete first-load result')
+
+        def open_silver(path, flags):
+            return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+
+        with open(directory / 'silver.sqlite', 'rb', opener=open_silver) as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise ValueError('invalid first-load Silver database')
+            silver_digest = file_digest(stream, 'sha256').hexdigest()
+        return [(version.source_id, version.version, version.config_sha256, object_id, job, silver_digest, *row)
+                for object_id, *row in rows]
+
+    def _record_collection(self, version, *, failure=None, receipt=None):
         state = 'failed' if failure else 'active'
         verified_at = None if failure else datetime.now(timezone.utc).isoformat(timespec='milliseconds')
-        # Commit telemetry and the load state together without changing the saved config.
+        # Commit telemetry, load state, and any current-version receipt together.
         with closing(self.store._connect()) as connection, connection:
             connection.execute('BEGIN IMMEDIATE')
             connection.execute(_COLLECTION_OUTCOMES)
@@ -351,6 +501,12 @@ class SourceJobs:
             connection.execute('INSERT INTO source_loads VALUES (?, ?, ?)', (*key, state))
             connection.execute('INSERT INTO source_collection_outcomes VALUES (?, ?, ?, ?)',
                                (*key, verified_at, failure))
+            if receipt and not failure and self.store._get_version(connection, version.source_id, None) == version:
+                connection.execute(_FIRST_LOAD_RECEIPTS)
+                connection.executemany(
+                    'INSERT INTO source_first_load_receipts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                    receipt,
+                )
 
     def _run(self, job, version, target, tables):
         self._update(job, status='running', percent=0)
@@ -368,7 +524,8 @@ class SourceJobs:
                                         progress=lambda event: self._update(job, percent=phases.get(event.phase, 10)))
             counts = [{'schema': row.schema, 'table': row.table, 'source': row.source_count,
                        'bronze': row.bronze_count, 'silver': row.silver_count} for row in result.relations]
-            self._record_collection(version)
+            receipt = self._first_load_receipt(version, job, tables, result) if isinstance(result, FirstLoadResult) else None
+            self._record_collection(version, receipt=receipt)
             self._update(job, status='succeeded', percent=100, counts=counts)
         except Exception as error:
             code = (error.code if isinstance(error, FirstLoadError) and isinstance(error.code, str)
