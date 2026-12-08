@@ -2,10 +2,11 @@
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import UTC, date, datetime
 from decimal import MAX_EMAX, MIN_EMIN, ROUND_HALF_EVEN, Context, Decimal, Inexact, InvalidOperation, Overflow
 import re
 from typing import Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .mart_candidate_gate import FailedMartCandidate, gate_candidate_grain
 
@@ -16,10 +17,16 @@ type DailySumRow = tuple[str, int | Decimal]
 
 _INTEGER_TYPES = frozenset({"smallint", "integer", "bigint"})
 _NUMERIC_TYPE = re.compile(r"numeric(?:\([1-9][0-9]*,-?[0-9]+\))?")
+_TIMESTAMPTZ_TYPE = re.compile(r"timestamp(?:\([0-6]\))? with time zone")
+_TEXT_TYPE = re.compile(r"text|(?:character varying|varchar)(?:\([1-9][0-9]*\))?")
+_OFFSET_TIMESTAMP = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?"
+    r"(?:Z|[+-](?:[01][0-9]|2[0-3])(?::[0-5][0-9](?::[0-5][0-9])?)?)"
+)
 
 
 class DailyAggregateClarification(ValueError):
-    """The upstream caller must resolve the relation or selected column type."""
+    """The upstream caller must resolve the aggregate bindings."""
 
 
 @dataclass(frozen=True)
@@ -36,23 +43,47 @@ def _identifier(value: object) -> bool:
     return isinstance(value, str) and bool(value) and "\x00" not in value
 
 
-def _measure_type(
-    registry: RegisteredColumns, relation: Relation, date_column: str, measure_column: str,
-) -> str:
+def _registered_columns(registry: RegisteredColumns, relation: Relation) -> Mapping[str, str]:
     if (not isinstance(registry, Mapping) or not isinstance(relation, tuple) or len(relation) != 2
             or not all(_identifier(part) for part in relation)):
         raise DailyAggregateClarification("registered_relation_required")
     columns = registry.get(relation)
     if not isinstance(columns, Mapping):
         raise DailyAggregateClarification("registered_relation_required")
-    if not _identifier(date_column) or columns.get(date_column) != "date":
+    return columns
+
+
+def _day_timezone(
+    columns: Mapping[str, str], date_column: str, timezone: str | None,
+) -> ZoneInfo | None:
+    date_type = columns.get(date_column) if _identifier(date_column) else None
+    if date_type == "date":
+        if timezone is not None:
+            raise DailyAggregateClarification("timezone_not_allowed_for_date")
+        return None
+    if not isinstance(date_type, str) or not _TIMESTAMPTZ_TYPE.fullmatch(date_type):
         raise DailyAggregateClarification("registered_postgres_date_required")
-    measure_type = columns.get(measure_column) if _identifier(measure_column) else None
-    if not isinstance(measure_type, str) or not (
-        measure_type in _INTEGER_TYPES or _NUMERIC_TYPE.fullmatch(measure_type)
-    ):
-        raise DailyAggregateClarification("registered_exact_sum_measure_required")
-    return measure_type
+    if (not isinstance(timezone, str) or timezone in {"", "localtime", "posixrules"}
+            or timezone.startswith(("posix/", "right/"))):
+        raise DailyAggregateClarification("iana_timezone_required")
+    try:
+        return ZoneInfo(timezone)
+    except (ValueError, ZoneInfoNotFoundError) as exc:
+        raise DailyAggregateClarification("iana_timezone_required") from exc
+
+
+def _validate_filter(
+    columns: Mapping[str, str], filter_column: str | None, filter_value: str | None,
+) -> None:
+    if (filter_column is None) != (filter_value is None):
+        raise DailyAggregateClarification("filter_column_and_value_required")
+    if filter_column is None:
+        return
+    filter_type = columns.get(filter_column) if _identifier(filter_column) else None
+    if not isinstance(filter_type, str) or not _TEXT_TYPE.fullmatch(filter_type):
+        raise DailyAggregateClarification("registered_postgres_text_filter_required")
+    if type(filter_value) is not str or "\x00" in filter_value:
+        raise DailyAggregateClarification("invalid_text_filter_literal")
 
 
 def _iso_day(value: object, row_number: int) -> str:
@@ -65,6 +96,17 @@ def _iso_day(value: object, row_number: int) -> str:
         except ValueError:
             pass
     raise ValueError(f"row {row_number}: invalid_iso_date")
+
+
+def _local_day(value: object, zone: ZoneInfo, row_number: int) -> str:
+    try:
+        if type(value) is str and _OFFSET_TIMESTAMP.fullmatch(value):
+            value = datetime.fromisoformat(value)
+        if type(value) is datetime and value.utcoffset() is not None:
+            return value.astimezone(UTC).astimezone(zone).date().isoformat()
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"row {row_number}: invalid_offset_timestamp") from exc
+    raise ValueError(f"row {row_number}: invalid_offset_timestamp")
 
 
 def _add_decimal(total: Decimal, value: Decimal) -> Decimal:
@@ -83,20 +125,35 @@ def prepare_stage2_daily_aggregate(
     *,
     date_column: str,
     measure_column: str,
+    timezone: str | None = None,
+    filter_column: str | None = None,
+    filter_value: str | None = None,
 ) -> Stage2DailyAggregateCandidate:
-    """Sum a registered column by a registered PostgreSQL DATE column.
+    """Sum a registered exact numeric column by calendar date.
 
     The trusted caller supplies a registry of PostgreSQL ``format_type`` names
-    and the verified, decoded Silver rows for the same selected relation. Dates
-    are Python dates or canonical YYYY-MM-DD strings. Integer columns require
-    Python ints, and numeric columns accept ints and finite Decimals.
+    and verified, decoded Silver rows for that relation. DATE accepts Python
+    dates or YYYY-MM-DD strings and forbids a timezone. Timestamp with time
+    zone requires an IANA timezone for bucketing and accepts aware datetimes or
+    strings with a full date, time to seconds, up to six fractional digits, and
+    an explicit UTC offset or Z.
 
     Unresolved bindings raise DailyAggregateClarification before reading rows.
-    Missing, null or invalid selected values raise ValueError. Empty input
-    succeeds with no rows. Output contains observed days in ascending order.
-    Numeric sums preserve the finest scale observed for each day.
+    An optional text equality filter skips nonmatching and null values. Missing
+    or invalid filter values in a row raise ValueError. Rows that pass the
+    filter require valid, non-null date and measure values. Integer columns
+    require Python ints, and numeric columns accept ints and finite Decimals.
+    Output contains observed days in ascending order, preserving the finest
+    numeric scale observed for each day.
     """
-    measure_type = _measure_type(registry, relation, date_column, measure_column)
+    columns = _registered_columns(registry, relation)
+    zone = _day_timezone(columns, date_column, timezone)
+    measure_type = columns.get(measure_column) if _identifier(measure_column) else None
+    if not isinstance(measure_type, str) or not (
+        measure_type in _INTEGER_TYPES or _NUMERIC_TYPE.fullmatch(measure_type)
+    ):
+        raise DailyAggregateClarification("registered_exact_sum_measure_required")
+    _validate_filter(columns, filter_column, filter_value)
     integer_measure = measure_type in _INTEGER_TYPES
     if (not isinstance(silver_rows, Iterable)
             or isinstance(silver_rows, (Mapping, str, bytes, bytearray))):
@@ -107,12 +164,22 @@ def prepare_stage2_daily_aggregate(
     for row_number, row in enumerate(silver_rows, start=1):
         if not isinstance(row, Mapping):
             raise ValueError(f"row {row_number}: silver_row_mapping_required")
+        if filter_column is not None:
+            if filter_column not in row:
+                raise ValueError(f"row {row_number}: filter_column_missing")
+            actual = row[filter_column]
+            if actual is None:
+                continue
+            if type(actual) is not str or "\x00" in actual:
+                raise ValueError(f"row {row_number}: invalid_text_filter_value")
+            if actual != filter_value:
+                continue
         if date_column not in row or measure_column not in row:
             raise ValueError(f"row {row_number}: selected_column_missing")
         day_value, amount = row[date_column], row[measure_column]
         if day_value is None or amount is None:
             raise ValueError(f"row {row_number}: selected_value_null")
-        day = _iso_day(day_value, row_number)
+        day = _iso_day(day_value, row_number) if zone is None else _local_day(day_value, zone, row_number)
         if integer_measure and type(amount) is int:
             integer_totals[day] = integer_totals.get(day, 0) + amount
         elif not integer_measure and (type(amount) is int or type(amount) is Decimal):

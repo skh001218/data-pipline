@@ -18,8 +18,11 @@ from .source_store import SourceStore
 _SOURCE_ID = re.compile(r"[a-z_][a-z0-9_]{0,62}", re.ASCII)
 # Match built-in PostgreSQL format_type spellings. Domain names alone do not
 # establish their base type, and time-of-day values do not identify a date.
-_DATE = re.compile(r"date|timestamp(?:\([0-6]\))? (?:with|without) time zone")
+POSTGRES_TIMESTAMPTZ = re.compile(r"timestamp(?:\([0-6]\))? with time zone")
+_DATE = re.compile(rf"date|{POSTGRES_TIMESTAMPTZ.pattern}|timestamp(?:\([0-6]\))? without time zone")
 _NUMERIC = re.compile(r"smallint|integer|bigint|real|double precision|numeric(?:\([0-9]{1,4},-?[0-9]{1,4}\))?")
+# PostgreSQL renders varchar as character varying in format_type.
+_CATEGORY = re.compile(r"text|(?:character varying|varchar)(?:\([1-9][0-9]*\))?")
 _LOAD_TABLE = re.compile(r"relation_[1-9][0-9]*")
 
 
@@ -80,13 +83,17 @@ class Stage2Source:
                 for name, column in columns.items() if pattern.fullmatch(column["type_name"])
             ]
 
-        return {
+        context = {
             "source_id": provenance.source_id,
             "version": provenance.version,
             "relation": provenance.relation,
             "date_columns": project(_DATE),
             "numeric_columns": project(_NUMERIC),
         }
+        categories = project(_CATEGORY)
+        if categories:
+            context["categorical_columns"] = categories
+        return context
 
 
 def _metadata(table, allowed_columns) -> MetadataSnapshot:
@@ -95,7 +102,9 @@ def _metadata(table, allowed_columns) -> MetadataSnapshot:
         name, type_name, nullable = column["name"], column["type"], column["nullable"]
         if not isinstance(type_name, str) or (nullable is not None and type(nullable) is not bool):
             raise Stage2SourceError("invalid_registered_metadata")
-        if name in allowed_columns and (_DATE.fullmatch(type_name) or _NUMERIC.fullmatch(type_name)):
+        if name in allowed_columns and any(
+            pattern.fullmatch(type_name) for pattern in (_DATE, _NUMERIC, _CATEGORY)
+        ):
             columns[name] = MappingProxyType({"exists": True, "type_name": type_name, "nullable": nullable})
     observation = MappingProxyType({"exists": True, "columns": MappingProxyType(columns)})
     # The persisted inspection supplies registered column types. It carries

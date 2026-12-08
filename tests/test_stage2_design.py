@@ -1,5 +1,7 @@
 import json
-from dataclasses import replace
+from copy import deepcopy
+from dataclasses import asdict, replace
+from hashlib import sha256
 from unittest.mock import Mock
 
 import pytest
@@ -30,7 +32,8 @@ def registration(schema, table, date_column, measure_column, measure_type):
     columns = {
         "alternative_date": "date", date_column: "date", measure_column: measure_type,
         "collected_at": "timestamp(3) with time zone", "prediction": "double precision",
-        "other_amount": "integer", "private_notes": "text",
+        "other_amount": "integer", "private_notes": "text", "region": "character varying(30)",
+        "unqualified_time": "timestamp without time zone",
     }
     metadata = MetadataSnapshot({table: {"exists": True, "columns": {
         name: {"exists": True, "type_name": kind, "nullable": False} for name, kind in columns.items()
@@ -114,6 +117,11 @@ def test_registered_selection_through_shared_design_and_review(schema, table, da
     plan = design.approved_plan(approved.detail)
     assert plan.provenance == source.provenance
     assert (plan.mart_name, plan.date_column, plan.measure_column) == (name, day, amount)
+    assert (plan.timezone, plan.filter_column, plan.filter_value) == (None, None, None)
+    legacy_digest_input = {"source": asdict(source.provenance), "draft": asdict(approved.detail)}
+    assert plan.draft_digest == sha256(
+        json.dumps(legacy_digest_input, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
     assert plan.draft_digest != design.approved_plan(replace(approved.detail, interpretation="Reworded")).draft_digest
     refreshed = replace(source, provenance=replace(source.provenance, config_sha256="f" * 64))
     current = Stage2Design(refreshed, date_column=day, measure_column=amount, mart_name=name)
@@ -129,7 +137,7 @@ def design_inputs():
 
 @pytest.mark.parametrize(("day", "amount", "error"), [
     (None, "units", "registered_postgres_date_required"),
-    ("collected_at", "units", "registered_postgres_date_required"),
+    ("unqualified_time", "units", "registered_postgres_date_required"),
     ("Sampled_on", "units", "registered_postgres_date_required"),
     ("sampled_on", "prediction", "registered_exact_sum_measure_required"),
     ("sampled_on", "private_notes", "registered_exact_sum_measure_required"),
@@ -153,6 +161,100 @@ def test_scope_denies_stale_or_nonexact_selection_before_replay(design_inputs):
         flow, adapter = pipeline(design, unavailable, context)
         assert flow.start("Total units per day", context=context).model_output() != {"status": "review_required"}
         assert adapter.requests == ()
+
+
+@pytest.mark.parametrize(("day", "options", "error"), [
+    ("collected_at", {}, "iana_timezone_required"),
+    ("collected_at", {"timezone": "+09:00"}, "iana_timezone_required"),
+    ("collected_at", {"timezone": "localtime"}, "iana_timezone_required"),
+    ("collected_at", {"timezone": "../Asia/Seoul"}, "iana_timezone_required"),
+    ("sampled_on", {"timezone": "UTC"}, "timezone_not_allowed_for_date"),
+    ("sampled_on", {"filter_value": "observed"}, "filter_column_and_value_required"),
+    ("sampled_on", {"filter_column": "units", "filter_value": "2"}, "registered_postgres_text_filter_required"),
+    ("sampled_on", {"filter_column": "Region", "filter_value": "x"}, "registered_postgres_text_filter_required"),
+    ("sampled_on", {"filter_column": "region"}, "filter_column_and_value_required"),
+    ("sampled_on", {"filter_column": "region", "filter_value": 4}, "invalid_text_filter_literal"),
+    ("sampled_on", {"filter_column": "region", "filter_value": "x\x00y"}, "invalid_text_filter_literal"),
+])
+def test_stage2_policy_requires_iana_timezone_and_exact_text_filter(design_inputs, day, options, error):
+    source, *_ = design_inputs
+    with pytest.raises(ValueError, match=f"^{error}$"):
+        Stage2Design(source, date_column=day, measure_column="units", mart_name="daily_samples", **options)
+
+
+def test_timestamp_and_observed_filter_are_bound_outside_the_b3_draft(design_inputs):
+    source, connected, context, _ = design_inputs
+    literal = "  Observed '북부'  "
+    options = {
+        "date_column": "collected_at", "measure_column": "units", "mart_name": "daily_samples",
+        "timezone": "Asia/Seoul", "filter_column": "region", "filter_value": literal,
+    }
+    design = Stage2Design(source, **options)
+    relation, columns = connected.tables[0]
+    missing_filter_column = tuple(column for column in columns if column != "region")
+    assert design.load_scope(replace(connected, tables=((relation, missing_filter_column),))) is None
+
+    request = "Total units per day"
+    response = scripted_response(mart("daily_samples", "units"), request)
+    flow, adapter = pipeline(design, connected, context, response)
+    review = flow.start(request, context=context)
+    assert review.detail.examples == (
+        "합성 예시 (DATE) · collected_at=2000-01-01, sum_units=5",
+        "합성 예시 (DATE) · collected_at=2000-01-02, sum_units=7",
+    )
+    draft = flow.follow_up(review.continuation, {"example_calculation": "confirm"}, context=context).detail
+    config = json.loads(draft.settings_json)
+    assert validate(config) == []
+    assert config["marts"] == [mart("daily_samples", "units")]
+    assert config["tables"]["readings"]["time"] == "collected_at"
+    assert json.loads(adapter.requests[0].prompt)["schema"]["tables"]["readings"]["columns"] == {
+        "collected_at": "timestamp(3) with time zone", "units": "smallint",
+    }
+    for output in (adapter.requests[0].prompt, draft.settings_json, *draft.example_rows):
+        assert "Observed" not in output
+        assert "Asia/Seoul" not in output
+        assert "region" not in output
+
+    plan = design.approved_plan(draft)
+    assert (plan.timezone, plan.filter_column, plan.filter_value) == ("Asia/Seoul", "region", literal)
+    for change in ({"timezone": "UTC"}, {"filter_column": "private_notes"}, {"filter_value": ""}):
+        changed_plan = Stage2Design(source, **{**options, **change}).approved_plan(draft)
+        assert changed_plan.draft_digest != plan.draft_digest
+    for column, kind in (
+        ("collected_at", "timestamp with time zone"), ("region", "text"), ("units", "integer"),
+    ):
+        tables = deepcopy(source.metadata.tables)
+        tables["readings"]["columns"][column]["type_name"] = kind
+        changed_source = replace(source, metadata=replace(source.metadata, tables=tables))
+        assert Stage2Design(changed_source, **options).approved_plan(draft).draft_digest != plan.draft_digest
+
+
+def test_date_can_bind_an_empty_observed_filter_literal(design_inputs):
+    source, connected, context, unfiltered = design_inputs
+    filtered = Stage2Design(
+        source, date_column="sampled_on", measure_column="units", mart_name="daily_samples",
+        filter_column="private_notes", filter_value="",
+    )
+    response = scripted_response(mart("daily_samples", "units"), "Total units per day")
+    flow, _ = pipeline(filtered, connected, context, response)
+    review = flow.start("Total units per day", context=context)
+    draft = flow.follow_up(review.continuation, {"example_calculation": "confirm"}, context=context).detail
+    plan = filtered.approved_plan(draft)
+    assert (plan.timezone, plan.filter_column, plan.filter_value) == (None, "private_notes", "")
+    assert plan.draft_digest != unfiltered.approved_plan(draft).draft_digest
+
+
+@pytest.mark.parametrize("injection", [{"filter": {"region": "model choice"}}, {"sql": "select 1"}])
+def test_model_cannot_replace_the_server_policy(design_inputs, injection):
+    source, connected, context, _ = design_inputs
+    design = Stage2Design(
+        source, date_column="collected_at", measure_column="units", mart_name="daily_samples",
+        timezone="UTC", filter_column="region", filter_value="server choice",
+    )
+    request = "Total units per day"
+    response = scripted_response(mart("daily_samples", "units", **injection), request)
+    flow, _ = pipeline(design, connected, context, response, response, response)
+    assert isinstance(flow.start(request, context=context).detail, (Failure, ReviewEnded))
 
 
 @pytest.mark.parametrize("route", ["sql", "model_training"])

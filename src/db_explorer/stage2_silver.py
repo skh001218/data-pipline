@@ -1,4 +1,4 @@
-"""Read the approved projection of one attested first-load Silver table."""
+"""Read narrow projections of one attested first-load Silver table."""
 
 import hashlib
 import json
@@ -6,10 +6,13 @@ import os
 import re
 import sqlite3
 import stat
+from collections.abc import Generator, Iterator
 from contextlib import closing
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+
+from generalization.source_v2.stage2_daily_aggregate import _OFFSET_TIMESTAMP
 
 from .source_first_load import _MAX_BYTES, _MAX_RELATIONS, _MAX_ROW_BYTES, _MAX_ROWS
 from .stage2_source import FirstLoadArtifacts
@@ -17,6 +20,8 @@ from .stage2_source import FirstLoadArtifacts
 
 # Allow for SQLite page and schema overhead beyond the loader's JSON budget.
 _MAX_DATABASE_BYTES = 4 * _MAX_BYTES
+_MAX_FILTER_CHOICES = 100
+_MAX_FILTER_VALUE_LENGTH = 256
 _TABLE = re.compile(r"relation_([1-9][0-9]{0,2})")
 _SHA256 = re.compile(r"[a-f0-9]{64}")
 _COLUMNS = (
@@ -100,7 +105,7 @@ def _invalid_constant(_token: str) -> None:
     raise ValueError
 
 
-def _project(payload: str, day_column: str, amount_column: str) -> dict[str, str | int | Decimal]:
+def _payload_fields(payload: str) -> dict[str, object]:
     try:
         pairs = json.loads(payload, parse_float=Decimal, parse_int=_exact_integer,
                            parse_constant=_invalid_constant, object_pairs_hook=_JSONObject)
@@ -110,21 +115,44 @@ def _project(payload: str, day_column: str, amount_column: str) -> dict[str, str
         if isinstance(pairs, _JSONObject):
             fields = dict(pairs)
             if len(fields) == len(pairs):
-                day, amount = fields.get(day_column), fields.get(amount_column)
-                if (type(day) is str and len(day) == 10
-                        and (type(amount) is int or type(amount) is Decimal and amount.is_finite())):
-                    try:
-                        if date.fromisoformat(day).isoformat() == day:
-                            return {day_column: day, amount_column: amount}
-                    except ValueError:
-                        pass
+                return fields
     raise Stage2SilverError("silver_payload_invalid")
 
 
-def _read_rows(
-    data: bytes, table: str, count: int, day_column: str, amount_column: str,
-) -> tuple[dict[str, str | int | Decimal], ...]:
-    rows = []
+def _filter_value(fields: dict[str, object], filter_column: str) -> str | None:
+    value = fields.get(filter_column)
+    if type(value) is str or (value is None and filter_column in fields):
+        return value
+    raise Stage2SilverError("silver_payload_invalid")
+
+
+def _project(
+    fields: dict[str, object], day_column: str, amount_column: str, filter_column: str | None,
+    date_is_timestamptz: bool,
+) -> dict[str, str | int | Decimal | None]:
+    day, amount = fields.get(day_column), fields.get(amount_column)
+    if (type(day) is str
+            and (type(amount) is int or type(amount) is Decimal and amount.is_finite())):
+        try:
+            if date_is_timestamptz:
+                valid_day = (_OFFSET_TIMESTAMP.fullmatch(day) is not None
+                             and datetime.fromisoformat(day).utcoffset() is not None)
+            else:
+                valid_day = len(day) == 10 and date.fromisoformat(day).isoformat() == day
+        except ValueError:
+            valid_day = False
+        if valid_day:
+            row: dict[str, str | int | Decimal | None] = {day_column: day, amount_column: amount}
+            if filter_column is not None:
+                row[filter_column] = _filter_value(fields, filter_column)
+            return row
+    raise Stage2SilverError("silver_payload_invalid")
+
+
+def _read_payloads(
+    data: bytes, table: str, count: int,
+) -> Iterator[str]:
+    ordinal = 0
     with closing(sqlite3.connect(":memory:")) as connection:
         connection.deserialize(data)
         connection.execute("PRAGMA trusted_schema = OFF")
@@ -147,28 +175,20 @@ def _read_rows(
                 raise Stage2SilverError("silver_row_number_mismatch")
             if type(payload) is not str:
                 raise Stage2SilverError("silver_payload_invalid")
-            rows.append(_project(payload, day_column, amount_column))
-    if len(rows) != count:
+            yield payload
+    if ordinal != count:
         raise Stage2SilverError("silver_count_mismatch")
-    return tuple(rows)
 
 
-def read_stage2_silver(
+def _verified_payloads(
     artifacts: FirstLoadArtifacts,
     *,
     expected_sha256: str,
     expected_source_count: int,
     expected_bronze_count: int,
     expected_silver_count: int,
-    day_column: str,
-    amount_column: str,
-) -> tuple[dict[str, str | int | Decimal], ...]:
-    """Read the selected DATE and exact numeric fields in first-load row order.
-
-    Call from the approved publisher with the digest captured at first-load
-    receipt, counts for this relation from that receipt, and column names
-    validated against the approved draft. Return rows only after all checks pass.
-    """
+    columns: tuple[str, ...],
+) -> Generator[str]:
     if (not isinstance(artifacts, FirstLoadArtifacts) or type(expected_sha256) is not str
             or not _SHA256.fullmatch(expected_sha256)):
         raise Stage2SilverError("silver_receipt_invalid")
@@ -176,8 +196,8 @@ def read_stage2_silver(
     if (any(type(count) is not int or not 0 <= count <= _MAX_ROWS for count in counts)
             or len(set(counts)) != 1):
         raise Stage2SilverError("silver_expected_counts_invalid")
-    if (any(type(name) is not str or not name or "\x00" in name for name in (day_column, amount_column))
-            or day_column == amount_column):
+    if (any(type(name) is not str or not name or "\x00" in name for name in columns)
+            or len(set(columns)) != len(columns)):
         raise Stage2SilverError("silver_projection_invalid")
     table = artifacts.silver_table
     match = _TABLE.fullmatch(table) if type(table) is str else None
@@ -197,7 +217,85 @@ def read_stage2_silver(
     if data[:16] != b"SQLite format 3\x00" or data[18:20] != b"\x01\x01":
         raise Stage2SilverError("silver_sqlite_format_invalid")
     try:
-        return _read_rows(data, table, expected_silver_count, day_column, amount_column)
+        yield from _read_payloads(data, table, expected_silver_count)
     except (sqlite3.Error, UnicodeError):
         pass
+    else:
+        return
     raise Stage2SilverError("silver_sqlite_read_failed")
+
+
+def read_stage2_silver(
+    artifacts: FirstLoadArtifacts,
+    *,
+    expected_sha256: str,
+    expected_source_count: int,
+    expected_bronze_count: int,
+    expected_silver_count: int,
+    day_column: str,
+    amount_column: str,
+    filter_column: str | None = None,
+    date_is_timestamptz: bool = False,
+) -> tuple[dict[str, str | int | Decimal | None], ...]:
+    """Read the approved temporal, exact numeric and optional nullable text fields.
+
+    Call from the approved publisher with the digest and counts captured at
+    first-load receipt and column names validated against the approved draft.
+    The temporal field is a DATE by default. For TIMESTAMPTZ, require an
+    offset-aware timestamp and return the original string for later bucketing.
+    Return rows in first-load order after all checks pass.
+    """
+    if type(date_is_timestamptz) is not bool:
+        raise Stage2SilverError("silver_projection_invalid")
+    columns: tuple[str, ...] = (day_column, amount_column)
+    if filter_column is not None:
+        columns += (filter_column,)
+    with closing(_verified_payloads(
+        artifacts,
+        expected_sha256=expected_sha256,
+        expected_source_count=expected_source_count,
+        expected_bronze_count=expected_bronze_count,
+        expected_silver_count=expected_silver_count,
+        columns=columns,
+    )) as payloads:
+        return tuple(
+            _project(_payload_fields(payload), day_column, amount_column, filter_column, date_is_timestamptz)
+            for payload in payloads
+        )
+
+
+def read_stage2_filter_choices(
+    artifacts: FirstLoadArtifacts,
+    *,
+    expected_sha256: str,
+    expected_source_count: int,
+    expected_bronze_count: int,
+    expected_silver_count: int,
+    filter_column: str,
+) -> tuple[str, ...]:
+    """Read exact, sorted text choices from one vetted column for a trusted human.
+
+    The caller authorizes the human and vets the column before calling. Keep
+    choices out of model inputs, general row disclosure and preapproval
+    aggregates. Nulls contribute no choice. Invalid values and limit
+    violations fail the whole read.
+    """
+    choices: set[str] = set()
+    with closing(_verified_payloads(
+        artifacts,
+        expected_sha256=expected_sha256,
+        expected_source_count=expected_source_count,
+        expected_bronze_count=expected_bronze_count,
+        expected_silver_count=expected_silver_count,
+        columns=(filter_column,),
+    )) as payloads:
+        for payload in payloads:
+            value = _filter_value(_payload_fields(payload), filter_column)
+            if value is None:
+                continue
+            if not 0 < len(value) <= _MAX_FILTER_VALUE_LENGTH or not value.isprintable():
+                raise Stage2SilverError("silver_filter_value_invalid")
+            choices.add(value)
+            if len(choices) > _MAX_FILTER_CHOICES:
+                raise Stage2SilverError("silver_filter_choices_limit")
+    return tuple(sorted(choices))
