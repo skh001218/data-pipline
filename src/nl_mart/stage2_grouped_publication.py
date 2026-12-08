@@ -10,6 +10,11 @@ from db_explorer import stage2_silver
 from db_explorer.source_first_load import RelationLoad
 from db_explorer.source_jobs import SourceJobs
 from db_explorer.stage2_source import FirstLoadEvidence, SourceProvenance, Stage2Source, resolve_stage2_source
+from generalization.source_v2.stage2_daily_duration import (
+    DailyDurationPlan,
+    prepare_stage2_daily_duration,
+    validate_stage2_duration_plan,
+)
 from generalization.source_v2.stage2_grouped_ratio import (
     GroupedDailyPlan,
     prepare_stage2_grouped_ratio,
@@ -28,6 +33,8 @@ from .stage2_publication_binding import (
     ValidatedPublicationDraft,
 )
 
+type _DailyPlan = GroupedDailyPlan | DailyDurationPlan
+
 
 @dataclass(frozen=True)
 class Stage2GroupedCard:
@@ -37,7 +44,7 @@ class Stage2GroupedCard:
     provenance: SourceProvenance
     silver_sha256: str
     receipt_digest: str
-    plan: GroupedDailyPlan
+    plan: _DailyPlan
     plan_digest: str
 
 
@@ -47,7 +54,7 @@ class _Snapshot:
     receipt: RelationLoad
     receipt_digest: str
     columns: dict[str, str]
-    plan: GroupedDailyPlan
+    plan: _DailyPlan
     target: MartTarget
     settings_json: str
     binding: PublicationBinding
@@ -71,7 +78,7 @@ class Stage2GroupedPublication:
 
     def __init__(
         self, *, jobs: SourceJobs, gate: SlackUserGate, target: MartTarget, relation: str,
-        gold_schema: str, plan: GroupedDailyPlan, store: LocalMartStore,
+        gold_schema: str, plan: _DailyPlan, store: LocalMartStore,
     ) -> None:
         self._jobs, self._gate, self._store = jobs, gate, store
         self._target, self._relation, self._gold_schema, self._plan = target, relation, gold_schema, plan
@@ -100,8 +107,14 @@ class Stage2GroupedPublication:
         )
         _, table = p.relation.split(".")
         columns = {name: field["type_name"] for name, field in source.metadata.tables[table]["columns"].items()}
-        validate_stage2_grouped_plan(columns, plan)
+        if isinstance(plan, DailyDurationPlan):
+            validate_stage2_duration_plan(columns, plan)
+        else:
+            validate_stage2_grouped_plan(columns, plan)
         plan_settings = asdict(plan)
+        if isinstance(plan, DailyDurationPlan):
+            # Bind the operator and its unit while retaining existing ratio plan identities.
+            plan_settings["kind"] = "daily_duration"
         plan_digest = _digest(_json(plan_settings))
         receipt_settings = {
             "job_directory": evidence.result.directory.name,
@@ -175,9 +188,13 @@ class Stage2GroupedPublication:
             return Outcome(Status.DENIED)
 
         plan = current.plan
+        measure_columns = (
+            (plan.duration.start_column, plan.duration.end_column)
+            if isinstance(plan, DailyDurationPlan)
+            else (plan.ended_column, *(ratio.column for ratio in plan.ratios))
+        )
         projection = tuple(dict.fromkeys((
-            plan.day_column, *plan.group_columns, plan.distinct_column, plan.ended_column,
-            *(ratio.column for ratio in plan.ratios),
+            plan.day_column, *plan.group_columns, plan.distinct_column, *measure_columns,
         )))
         expected_digest = binding.enrollment.source.silver_identity
         receipt = current.receipt
@@ -191,7 +208,11 @@ class Stage2GroupedPublication:
         )
         schema, table = current.source.provenance.relation.split(".")
         relation = (schema, table)
-        rows = prepare_stage2_grouped_ratio({relation: current.columns}, relation, silver_rows, plan=plan)
+        registry = {relation: current.columns}
+        if isinstance(plan, DailyDurationPlan):
+            rows = prepare_stage2_daily_duration(registry, relation, silver_rows, plan=plan)
+        else:
+            rows = prepare_stage2_grouped_ratio(registry, relation, silver_rows, plan=plan)
         artifact = _json([
             {name: str(value) if isinstance(value, Decimal) else value for name, value in row.items()}
             for row in rows
