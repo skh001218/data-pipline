@@ -1,0 +1,265 @@
+--- a/elp-standing-release/slack_publisher.py
++++ b/elp-standing-release/slack_publisher.py
+@@ -204,6 +204,10 @@
+     return {"type": "raw_text", "text": text}
+ 
+ 
++def cell_text_units(cell):
++    return len(cell["text"].encode("utf-16-le")) // 2
++
++
+ def display_table(payload, *, use_table, field_budget=35, require_native=False):
+     has_columns, has_rows = "display_columns" in payload, "display_rows" in payload
+     if not has_columns and not has_rows and not require_native:
+@@ -221,14 +225,14 @@
+ 
+     headings = [table_cell(col) for col in columns]
+     row_cells = [[table_cell(value) for value in row] for row in rows[-MAX_DATA_ROWS:]]
+-    remaining = CELL_TEXT_LIMIT - sum(len(cell["text"]) for cell in headings)
++    remaining = CELL_TEXT_LIMIT - sum(map(cell_text_units, headings))
+     if use_table and len(columns) <= MAX_DATA_COLUMNS and remaining >= 0:
+         if not rows:
+             return [TableBlock(rows=[headings]).to_dict(),
+                     *context("표시할 데이터가 없습니다."), *row_count(total, 0)]
+         shown = []
+         for cells in reversed(row_cells):
+-            size = sum(len(cell["text"]) for cell in cells)
++            size = sum(map(cell_text_units, cells))
+             if size > remaining:
+                 break
+             remaining -= size
+@@ -311,7 +315,7 @@
+     ).to_dict()
+ 
+ 
+-def clarification_blocks(title, instructions, questions, *, use_tables=True):
++def clarification_blocks(title, instructions, questions, *, use_tables=True, require_native=False):
+     blocks = [header(title), *context(instructions)]
+     table_used = False
+     for question in questions:
+@@ -327,9 +331,13 @@
+             rows, columns = [[row[0]] for row in rows], columns[:1]
+         choice_blocks = display_table({"display_columns": columns, "display_rows": rows},
+                                       use_table=use_tables and not table_used,
+-                                      field_budget=max(0, 45 - len(blocks)))
++                                      field_budget=max(0, 45 - len(blocks)), require_native=require_native)
++        if require_native and (len(choice_blocks) != 1 or len(choice_blocks[0]["rows"]) != len(rows) + 1):
++            raise PublishError("invalid_output")
+         blocks.extend(choice_blocks)
+         table_used |= any(block["type"] == "table" for block in choice_blocks)
++    if require_native and not table_used:
++        raise PublishError("invalid_output")
+     return blocks
+ 
+ 
+@@ -390,6 +398,8 @@
+ 
+ 
+ def render_approval(payload, *, use_tables):
++    if not use_tables:
++        raise PublishError("invalid_output")
+     if not matches(r"[0-9a-f]{64}", payload.get("approval_digest")):
+         raise PublishError("invalid_output")
+     interpretation, route = label(payload.get("interpretation")), payload.get("route")
+@@ -400,23 +410,45 @@
+     title = f"📋 마트 초안 · {name}" if name else "📋 마트 초안"
+     method = "정해진 계산 틀 사용" if route == "operator" else "SQL 초안 사용 · 검토 전"
+ 
+-    def named_values(key, separator):
++    def named_values(key, separator, labels):
+         values = definition.get(key)
+         if isinstance(values, (list, tuple)):
+-            return separator.join(METRIC_LABELS.get(value, value) for value in values if label(value))
+-
+-    blocks = [header(title), *context("아래 내용대로 만들어도 될지 확인해 주세요."), *fields((
+-        ("요청 이해", interpretation), ("한 줄의 기준", named_values("grains", " × ")),
+-        ("계산하는 값", named_values("measures", ", ")), ("만드는 방식", method),
+-        ("정한 규칙", display_lines(payload.get("definitions"))),
+-        ("가져오는 표와 연결", display_lines(payload.get("joins"))),
+-        ("데이터 특성", display_lines(payload.get("profile_answers"))),
+-        ("예시", display_lines(payload.get("examples"))),
+-    ))]
++            return separator.join(labels.get(value, value) for value in values if label(value))
++
++    summary = {
++        "요청 이해": interpretation,
++        "한 줄의 기준": named_values("grains", " × ", METRIC_LABELS),
++        "계산하는 값": named_values("measures", ", ", METRIC_LABELS),
++        "만드는 방식": method,
++        "정한 규칙": display_lines(payload.get("definitions")),
++        "가져오는 표와 연결": display_lines(payload.get("joins")),
++        "데이터 특성": display_lines(payload.get("profile_answers")),
++        "예시": display_lines(payload.get("examples")),
++    }
++    blocks = [header(title), *context("아래 내용대로 만들어도 될지 확인해 주세요.")]
+     preview = obj(payload.get("preview"))
+     sample_scope = label(preview.get("sample_scope"))
+     sample_payload = payload if "display_columns" in payload or "display_rows" in payload else preview
+-    sample = display_table(sample_payload, use_table=use_tables, field_budget=max(0, 38 - len(blocks)))
++    grain = named_values("grains", " × ", GRAIN_LABELS)
++    key = named_values("key", ", ", {})
++    source, _ = SOURCE_LABELS.get(label(payload.get("source_id")), (None, None))
++    design = {
++        "마트 이름": name,
++        **summary,
++        "한 줄의 기준": " · ".join(filter(None, (grain, key))),
++        "시간대·출처": " · ".join(filter(None, (label(definition.get("timezone")), source))),
++    }
++    has_sample_rows = bool(sample_payload.get("display_rows"))
++    sample = display_table(sample_payload, use_table=use_tables, require_native=has_sample_rows)
++    if has_sample_rows:
++        # Keep one native table for typed sample data. Summary and checks use labelled Slack fields.
++        blocks.extend(fields(design.items()))
++    else:
++        rows = [[table_cell(key), table_cell(value)]
++                for key, value in {"조건": "설계", **design}.items() if label(value)]
++        if sum(cell_text_units(cell) for row in rows for cell in row) > CELL_TEXT_LIMIT:
++            raise PublishError("invalid_output")
++        blocks.append(TableBlock(rows=rows, column_settings=[{"is_wrapped": True}] * 2).to_dict())
+     legacy_rows = display_lines(preview.get("sample_rows")) if sample_scope else None
+     if sample or legacy_rows or sample_scope:
+         blocks.extend([plain("표본 결과"), *context(sample_scope), *sample])
+@@ -512,6 +544,8 @@
+                 title, blocks = render(kind, payload, use_tables=use_tables)
+             except (AttributeError, KeyError, TypeError, ValueError):
+                 raise PublishError("invalid_output") from None
++            if action_block and not any(block["type"] == "table" for block in blocks):
++                raise PublishError("invalid_output")
+             blocks.extend(action_block)
+             if len(blocks) + (png is not None) > 50:
+                 raise PublishError("invalid_output")
+@@ -584,6 +618,8 @@
+                 and getattr(result, "status_code", 200) in (200, 400)
+                 and result.get("ts") is None and result.get("message") is None
+                 and self._explicit_table_error(result, blocks)):
++            if any(block["type"] == "actions" and block.get("block_id") == "mart_click" for block in blocks):
++                raise PublishError("table_rejected")
+             return None
+         raise PublishError("delivery_unknown")
+ 
+@@ -629,8 +665,9 @@
+             return False
+         elements = found[0].get("elements")
+         return isinstance(elements, list) and [
+-            (obj(element).get("type"), obj(element).get("action_id")) for element in elements
+-        ] == [("button", action) for action in actions]
++            (obj(element).get("type"), obj(element).get("action_id"), obj(element).get("value"))
++            for element in elements
++        ] == [("button", action, None) for action in actions]
+ 
+     def _upload_private_png(self, png):
+         try:
+--- a/gateway/elp_standing_inputs.py
++++ b/gateway/elp_standing_inputs.py
+@@ -235,6 +235,7 @@
+                 serialized = dumps(DRAFT, sort_keys=True)
+                 return self.card(context, "game_draft_preview", {
+                     "route": "operator", "interpretation": "기존 UTC 일별 게임 집계 설계 미리보기. 운영 게시는 소유자가 처리합니다.",
++                    "source_id": SOURCE,
+                     "mart_json": serialized, "approval_digest": sha256(serialized.encode()).hexdigest(),
+                     "definitions": [definition for _, definition, _ in METRICS.values()],
+                 }, "awaiting_approval")
+--- a/gateway/run_turn_runner_clarify_delivery.py
++++ b/gateway/run_turn_runner_clarify_delivery.py
+@@ -40,6 +40,9 @@
+ 
+     if not isinstance(adapter, BasePlatformAdapter) \
+             or type(adapter).send_clarify is BasePlatformAdapter.send_clarify:
++        return None
++    if send_kwargs.get("choices") and getattr(adapter, "_elp_authenticated_bot_ids", None) is not None:
++        # A Data-Pipline choice prompt is delivered only as a confirmed native Slack table.
+         return None
+     # A human-decision prompt: Telegram's "important" mode must push it, not deliver it silently (#132516).
+     metadata = {**(send_kwargs.pop("metadata", None) or {}), "is_approval_prompt": True}
+--- a/plugins/platforms/slack/adapter.py
++++ b/plugins/platforms/slack/adapter.py
+@@ -5115,7 +5115,8 @@
+         self, chat_id: str, metadata: Optional[dict[str, Any]],
+         build: Callable[[], tuple[str, list]], label: str, *,
+         resolved: Optional[dict[Any, bool]] = None, resolved_max: int = 0,
+-        team_scoped_key: bool = True, sanitize: bool = True) -> SendResult:
++        team_scoped_key: bool = True, sanitize: bool = True,
++        require_native_table: bool = False) -> SendResult:
+         """Shared body of the Block Kit prompt senders: DM-resolve, ``build()`` -> ``(fallback
+         text, blocks)``, post, then mark the message unresolved in ``resolved`` (double-click
+         guard). Any failure is logged as ``<label> failed`` and returned, never raised."""
+@@ -5127,6 +5128,8 @@
+             result = await self._post_interactive_blocks(
+                 chat_id, text, blocks, metadata, sanitize=sanitize, team_scoped=team_scoped_key)
+             msg_ts = result.get("ts", "")
++            if require_native_table and not self._elp_clarify_echoes(result, blocks, chat_id, metadata):
++                return SendResult(success=False, error="delivery_unknown")
+             if msg_ts and resolved is not None:
+                 key = msg_ts
+                 if team_scoped_key:
+@@ -5139,6 +5142,32 @@
+                 return SendResult(success=False, error="delivery_unknown")
+             logger.error("[Slack] %s failed: %s", label, e, exc_info=True)
+             return SendResult(success=False, error=str(e))
++
++    def _elp_clarify_echoes(self, result, sent, chat_id, metadata):
++        from slack_publisher import TS, matches
++
++        message = result.get("message")
++        thread = self._resolve_thread_ts(None, metadata)
++        ts = result.get("ts")
++        if (result.get("ok") is not True or result.get("error") is not None
++                or result.get("channel") != chat_id or not matches(TS, ts) or ts == thread
++                or not isinstance(message, dict) or message.get("ts") != ts
++                or message.get("thread_ts") != thread
++                or message.get("bot_id") not in self._elp_authenticated_bot_ids.values()):
++            return False
++        echoed = message.get("blocks")
++        if not isinstance(echoed, list):
++            return False
++
++        def presentation(blocks):
++            return ([
++                block["rows"] for block in blocks if block["type"] == "table"
++            ], [
++                [(button["type"], button["action_id"], button["value"]) for button in block["elements"]]
++                for block in blocks if block["type"] == "actions"
++            ])
++
++        return any(block["type"] == "table" for block in sent) and presentation(echoed) == presentation(sent)
+ 
+     # The fence uses the base's own-line opener/closer: a fence touching the command's own backticks
+     # would merge into one longer run.
+@@ -5610,6 +5639,8 @@
+                 chat_id=chat_id, question=question, choices=choices, clarify_id=clarify_id,
+                 session_key=session_key, metadata=metadata)
+ 
++        require_native_table = getattr(self, "_elp_authenticated_bot_ids", None) is not None
++
+         def _build() -> tuple[str, list]:
+             # Escape mrkdwn control chars so the question renders literally;
+             # budget against the 3000-char section cap.
+@@ -5634,16 +5665,17 @@
+                              f"{clarify_id}|other", emoji=True)
+             )
+             blocks: list = [{"type": "section", "text": {"type": "mrkdwn", "text": body}}]
+-            if getattr(self, "_elp_authenticated_bot_ids", None) is not None:
++            if require_native_table:
+                 from slack_publisher import clarification_blocks
+                 options = [
+                     {"label": (f"{idx + 1}. " if numbered else "") +
+                      (str(choice).strip() or t("platform.slack.clarify.option_n", n=str(idx + 1)))}
+                     for idx, choice in enumerate(choices)
+                 ]
++                options.append({"label": elements[-1]["text"]["text"]})
+                 blocks = clarification_blocks(
+                     "❓ 추가 확인이 필요해요", "아래 선택지에서 답을 골라 주세요.",
+-                    [{"prompt": question, "choices": options}], use_tables=False,
++                    [{"prompt": question, "choices": options}], require_native=True,
+                 )
+             for start in range(0, len(elements), 5):
+                 blocks.append({"type": "actions", "elements": elements[start : start + 5]})
+@@ -5654,7 +5686,7 @@
+         result = await self._send_interactive_prompt(
+             chat_id, metadata, _build, "send_clarify",
+             resolved=self._clarify_resolved, resolved_max=self._CLARIFY_RESOLVED_MAX,
+-            team_scoped_key=False, sanitize=False)
++            team_scoped_key=False, sanitize=False, require_native_table=require_native_table)
+         if result.success and result.message_id:
+             question_text, _blocks = _build()
+             response_channel = str((result.raw_response or {}).get("channel") or chat_id)
