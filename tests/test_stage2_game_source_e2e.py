@@ -1,7 +1,7 @@
 """Run the supplied game handoff through an isolated Stage 2 demo."""
 
 from contextlib import closing
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import date
 from decimal import Decimal
 from hashlib import sha256
@@ -246,6 +246,7 @@ def test_game_source_approved_publication_and_query(game_source, registered_game
         )
         assert (card.timezone, card.filter_column, card.filter_value) == (TIMEZONE, STATUS_COLUMN, selected)
         assert sorted(card.filter_choices) == sorted(statuses)
+        assert not {"draft_digest", "model_notice"}.intersection(asdict(card))
 
     initial = stage2.prepare_create(draft, CONTEXT)
     assert_card(initial, SELECTED_STATUS)
@@ -253,8 +254,6 @@ def test_game_source_approved_publication_and_query(game_source, registered_game
     assert_card(canceled, "CANCELED")
     approved = stage2.prepare_create(draft, CONTEXT, selected_filter_value=SELECTED_STATUS)
     assert_card(approved, SELECTED_STATUS)
-    assert initial.draft_digest != canceled.draft_digest
-    assert canceled.draft_digest != approved.draft_digest
     assert len({initial.token, canceled.token, approved.token}) == 3
     # Try the original card after returning to its status to check the binding was replaced.
     for stale in (initial, canceled):

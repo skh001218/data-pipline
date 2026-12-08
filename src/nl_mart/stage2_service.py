@@ -3,8 +3,13 @@
 The gateway supplies verified event metadata and a sender. Database connection
 factories are confined to the collection and publication services. No tool
 response for the model should contain a card, token, approval, or result rows.
+
+The Gateway must render create-card text and fields exclusively from
+Stage2CreateCard.public_payload(). Pass the token separately as the opaque
+approval action value. The full card stays in the trusted application.
 """
 
+import logging
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import date
@@ -38,9 +43,13 @@ from .stage2_query import (
 )
 from .stage2_query_planning import plan_stage2_query
 
+
+_LOGGER = logging.getLogger(__name__)
+
+
 @dataclass(frozen=True)
 class Stage2CreateCard:
-    """Server-owned card content; the target and digest shown are the bound ones."""
+    """Server-owned create confirmation and its Slack display fields."""
 
     token: str
     source_id: str
@@ -50,15 +59,30 @@ class Stage2CreateCard:
     mart_name: str
     date_column: str
     measure_column: str | None
-    draft_digest: str
     interpretation: str
     synthetic_examples: tuple[str, ...]
-    model_notice: str | None
     timezone: str | None = None
     filter_column: str | None = None
     filter_value: str | None = None
     filter_choices: tuple[str, ...] = ()
     measures: tuple[daily.Stage2Measure, ...] = ()
+
+    def public_payload(self) -> dict[str, object]:
+        """Return the bound plan fields the Gateway can render for human review."""
+        return {
+            'relation': self.relation,
+            'mart_name': self.mart_name,
+            'date_column': self.date_column,
+            'measure_column': self.measure_column,
+            'timezone': self.timezone,
+            'filter_column': self.filter_column,
+            'filter_value': self.filter_value,
+            'filter_choices': self.filter_choices,
+            'measures': tuple(
+                {'name': measure.name, 'operation': measure.operation, 'column': measure.column}
+                for measure in self.measures
+            ),
+        }
 
 
 @dataclass(frozen=True)
@@ -67,7 +91,6 @@ class Stage2QueryCard:
     metric: str
     start: date
     end: date
-    model_notice: str | None
     timezone: str | None = None
 
 
@@ -117,7 +140,13 @@ class Stage2Service:
         self._timezone, self._filter_column, self._filter_value = timezone, filter_column, filter_value
         self._gold_schema, self._open_gold, self._model = gold_schema, open_gold, model
         self._send_rows = send_rows
-        self._model_notice = 'LLM 응답 재연' if isinstance(model, ScriptedAdapter) else None
+        self._model_replay = isinstance(model, ScriptedAdapter)
+        if self._model_replay:
+            _LOGGER.info('Stage 2 replay adapter configured.', extra={
+                'event': 'stage2_model_adapter_configured',
+                'model_adapter': 'scripted',
+                'model_replay': True,
+            })
         self._reviews: dict[PublicationContext, _Review] = {}
         self._lock = Lock()
         self._design = DataPipelineDesign(
@@ -252,11 +281,31 @@ class Stage2Service:
         if isinstance(token, Outcome):
             return token
         plan = review.plan
+        self._audit_publication('stage2_create_card_prepared', review.binding)
         return Stage2CreateCard(token, plan.provenance.source_id, plan.provenance.version,
                                plan.provenance.relation, review.binding.enrollment.gold_target, plan.mart_name,
-                               plan.date_column, plan.measure_column, plan.draft_digest,
-                               turn.detail.interpretation, turn.detail.example_rows, self._model_notice,
+                               plan.date_column, plan.measure_column,
+                               turn.detail.interpretation, turn.detail.example_rows,
                                plan.timezone, plan.filter_column, plan.filter_value, choices, plan.measures)
+
+    def _audit_publication(
+        self, event: str, binding: PublicationBinding, release: PublicationVersion | None = None,
+    ) -> None:
+        source = binding.enrollment.source
+        extra = {
+            'event': event,
+            'source_id': source.source_id,
+            'source_version': source.version,
+            'gold_schema': binding.enrollment.gold_target,
+            'mart_name': self._target.name,
+            'metric_id': self._metric_id,
+            'draft_id': binding.draft.draft_id,
+            'draft_digest': binding.draft.digest,
+            'model_replay': self._model_replay,
+        }
+        if release is not None:
+            extra.update(release_version=release.version, release_ref=release.ref, release_checksum=release.checksum)
+        _LOGGER.info('Stage 2 publication audit.', extra=extra)
 
     def _publish(self, context: PublicationContext, binding: PublicationBinding) -> Outcome:
         try:
@@ -276,6 +325,7 @@ class Stage2Service:
                 self._target, published_rows, idempotency_key=binding.draft.draft_id,
                 before_commit=lambda: self._current_binding(context, binding.draft.draft_id) == binding,
             )
+            self._audit_publication('stage2_publication_release_recorded', binding, version)
             # A successful SQL call is not proof that the registered head can be served.
             if store.read_committed(self._target) != version or store.read_registered(self._metric_id) != version:
                 return Outcome(Status.PUBLICATION_UNKNOWN)
@@ -303,8 +353,18 @@ class Stage2Service:
     def _committed(self, metric: str) -> ReleaseIdentity | None:
         return _release(self._gold().read_committed(self._target)) if metric == self._metric_id else None
 
-    def _read_rows(self, release, start, end):
-        return self._gold().read_rows(PublicationVersion(release.version, release.ref, release.checksum), start, end)
+    def _read_rows(self, release: ReleaseIdentity, start: date, end: date) -> Rows:
+        rows = self._gold().read_rows(PublicationVersion(release.version, release.ref, release.checksum), start, end)
+        _LOGGER.info('Stage 2 query release read.', extra={
+            'event': 'stage2_query_release_read',
+            'metric_id': self._metric_id,
+            'source_id': self._target.source_id,
+            'release_version': release.version,
+            'release_ref': release.ref,
+            'release_checksum': release.checksum,
+            'model_replay': self._model_replay,
+        })
+        return rows
 
     def _report(self, context: SlackQueryContext, rows: Rows) -> None:
         if not self._query_access(context):
@@ -329,7 +389,7 @@ class Stage2Service:
         pending = self.prepare_query(plan, context)
         if isinstance(pending, QueryStatus):
             return pending
-        return Stage2QueryCard(pending.token, plan.metric, plan.start, plan.end, self._model_notice, self._timezone)
+        return Stage2QueryCard(pending.token, plan.metric, plan.start, plan.end, self._timezone)
 
     def view(self, token: str, context: SlackQueryContext) -> QueryStatus:
         return self._query.click(token, context)
