@@ -359,7 +359,7 @@ def test_stage2_demo_registered_source_to_slack(table_name, registered_sources, 
     assert (create_card.source_id, create_card.source_version, create_card.relation, create_card.gold_schema) == (
         demo.provenance.source_id, demo.provenance.version, table.relation, demo.enrollment.gold_target,
     )
-    assert create_card.model_notice == "LLM 응답 재연"
+    assert not {"draft_digest", "model_notice"}.intersection(asdict(create_card))
     assert isinstance(other_service.prepare_create(draft, CONTEXT), Outcome)
     assert other_service.create(create_card.token, CONTEXT, Action.CREATE).status == Status.UNAPPROVED
     assert stage2.create(create_card.token, replace(CONTEXT, thread_id=OTHER_THREAD), Action.CREATE).status == (
@@ -394,7 +394,7 @@ def test_stage2_demo_registered_source_to_slack(table_name, registered_sources, 
     view_card = stage2.start_query(query_request, QUERY_CONTEXT)
     assert isinstance(view_card, Stage2QueryCard)
     assert (view_card.metric, view_card.start, view_card.end) == (demo.metric, start, end)
-    assert view_card.model_notice == "LLM 응답 재연"
+    assert "model_notice" not in asdict(view_card)
     assert all(access == "reader" for _, access in gold_connections[len(connections_before_wrong_metric):])
     connections_before_invalid_views = list(gold_connections)
     assert other_service.view(view_card.token, QUERY_CONTEXT) == QueryStatus.UNCONFIRMED

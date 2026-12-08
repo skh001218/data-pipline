@@ -11,6 +11,11 @@ dependencies = [
     "pyarrow==26.0.1",
 ]
 
+[project.optional-dependencies]
+slack-charts = [
+    "pillow>=11,<13",
+]
+
 [dependency-groups]
 dev = [
     "pytest>=9.2,<10",
