@@ -1,5 +1,6 @@
 """Admit PostgreSQL connections from server-side target registrations."""
 
+from collections.abc import Callable
 import logging
 import os
 import re
@@ -126,6 +127,19 @@ SELECT
     )
 """
 
+_PUBLIC_WARNINGS = f"""
+SELECT EXISTS (
+    SELECT FROM pg_database AS d
+    CROSS JOIN LATERAL aclexplode(COALESCE(d.datacl, acldefault('d', d.datdba))) AS a
+    WHERE d.datname = current_database() AND a.grantee = 0 AND a.privilege_type = 'TEMPORARY'
+), EXISTS (
+    SELECT FROM pg_proc AS p
+    CROSS JOIN LATERAL aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) AS a
+    WHERE p.pronamespace = 'pg_catalog'::regnamespace AND p.proname IN ({_LO_CREATORS})
+      AND a.grantee = 0 AND a.privilege_type = 'EXECUTE'
+)
+"""
+
 
 def _failure_reason(error: psycopg.Error, *, opening: bool) -> FailureReason:
     if isinstance(error, psycopg.errors.ConnectionTimeout) or error.sqlstate in ("57014", "55P03"):
@@ -143,12 +157,16 @@ def connect(
     password: str,
     *,
     relay_address: tuple[str, int] | None = None,
+    sslrootcert: str | None = None,
+    on_public_warnings: Callable[[tuple[str, ...]], None] | None = None,
 ) -> psycopg.Connection:
     """Return an admitted connection for trusted, app-owned queries.
 
     A server-owned relay address can override the TCP destination while the
     registered host remains the TLS peer name. Request handlers resolve the
-    connection ID before calling this function.
+    connection ID before calling this function. Explicit trust material also
+    disables automatic client certificate selection. The optional callback
+    receives stable codes for effective PUBLIC TEMP and large-object grants.
     """
     # libpq can merge a service file into explicit connection parameters.
     if type(target) is not Target or target.engine != "postgresql" or "PGSERVICE" in os.environ:
@@ -174,6 +192,12 @@ def connect(
 
     connection = None
     admitted = False
+    tls_options = {}
+    if sslrootcert is not None:
+        if target.tls != "verify-full" or type(sslrootcert) is not str or not sslrootcert:
+            del password
+            raise PostgresConnectionError("connection_failed")
+        tls_options = {"sslrootcert": sslrootcert, "sslcertmode": "disable", "sslnegotiation": "postgres"}
     # psycopg's DEBUG messages can include raw startup diagnostics. Filter this
     # synchronous attempt even when application or test logging enables DEBUG.
     thread = get_ident()
@@ -197,18 +221,30 @@ def connect(
             target_session_attrs="any",
             require_auth="scram-sha-256,md5,password",
             application_name="db_explorer",
+            replication="false",
             options=_STARTUP_OPTIONS,
+            **tls_options,
         )
         connection.read_only = True
         with connection.cursor() as cursor:
             cursor.execute(_PRIVILEGES, (username,))
             checks = cursor.fetchone()
+            if checks == (True, False) and on_public_warnings is not None:
+                cursor.execute(_PUBLIC_WARNINGS)
+                grants = cursor.fetchone()
+                if grants is None or len(grants) != 2 or any(type(flag) is not bool for flag in grants):
+                    raise PostgresConnectionError("connection_failed")
+                warnings = tuple(code for allowed, code in zip(
+                    grants, ("public_temp_inherited", "public_large_object_inherited"),
+                ) if allowed)
 
         reason: FailureReason = "connection_failed"
         if checks == (True, True):
             reason = "read_only_required"
         elif checks == (True, False):
             connection.rollback()
+            if on_public_warnings is not None:
+                on_public_warnings(warnings)
             admitted = True
             return connection
     except psycopg.Error as error:

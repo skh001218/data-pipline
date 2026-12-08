@@ -40,12 +40,14 @@ def _valid_csrf(csrf, headers):
 
 
 class AuthAPI:
-    def __init__(self, store=None, enqueue=None, connections=(), admission=None, *, slack_users=None, source_admin=None):
+    def __init__(self, store=None, enqueue=None, connections=(), admission=None, *, slack_users=None, source_admin=None,
+                 user_connections_enabled=False):
         self.store = store
         self.enqueue = enqueue
         self.admission = admission
         self.slack_users = slack_users
         self.source_admin = source_admin
+        self.user_connections_enabled = user_connections_enabled
         # Never project extra configuration fields, even when the install config grows.
         self.connections = tuple({key: row[key] for key in ('id', 'name', 'engine', 'host', 'port', 'database')}
                                  for row in connections)
@@ -55,7 +57,10 @@ class AuthAPI:
         session = self.store.session(token) if self.store is not None and token else None
         if method == 'GET' and route == '/api/session':
             csrf = csrf or token_urlsafe(32)
-            return 200, {'configured': self.store is not None, 'user': session, 'csrf': csrf}, [_cookie(_CSRF, csrf)]
+            body = {'configured': self.store is not None, 'user': session, 'csrf': csrf}
+            if session and self.user_connections_enabled:
+                body['userConnections'] = True
+            return 200, body, [_cookie(_CSRF, csrf)]
         if self.store is None:
             return 503, {'error': 'not_configured'}, []
         if route in SLACK_USER_ROUTES:
@@ -74,6 +79,8 @@ class AuthAPI:
         if _SOURCE_READ.fullmatch(route) or route in SOURCE_POST_ROUTES:
             # No credentials or catalogue operations reach the wizard before
             # the installation administrator and request intent are verified.
+            if self.user_connections_enabled:
+                return 404, {'error': 'not_found'}, []
             if not session or session.get('role') != 'admin':
                 return 403, {'error': 'forbidden'}, []
             if method == 'POST' and not _valid_csrf(csrf, headers):
@@ -139,6 +146,8 @@ class AuthAPI:
                 if route == '/api/admin/events':
                     return 200, {'events': self.store.list_events(token)}, []
                 if route == '/api/admin/connections':
+                    if self.user_connections_enabled:
+                        return 404, {'error': 'not_found'}, []
                     return 200, {'connections': self.connections}, []
             if method == 'POST' and route == '/api/admin/users':
                 try:

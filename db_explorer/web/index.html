@@ -12,8 +12,8 @@
     <script src="/assets/operational.js" defer></script>
     <script src="/assets/marts.js" defer></script>
     <script src="/assets/slack_users.js" defer></script>
-    <script src="/assets/auth.js" defer></script>
     <script src="/assets/source_wizard.js" defer></script>
+    <script src="/assets/auth.js" defer></script>
     <link rel="stylesheet" href="/assets/source_wizard.css">
     <link rel="stylesheet" href="/assets/app.css">
     <link rel="stylesheet" href="/assets/explorer.css">
@@ -95,7 +95,7 @@
         <div id="explorer-root" hidden></div>
 
         <div class="admin-view" id="admin-view" hidden>
-          <details id="admin-source-panel">
+          <details id="admin-source-panel" hidden>
             <summary>소스 연결</summary>
             <div id="admin-source-wizard"></div>
           </details>
@@ -115,8 +115,8 @@
                 <select id="admin-action" name="action" required>
                   <option value="">작업 선택</option>
                   <option value="add">추가</option>
-                  <option value="suspend">중지</option>
-                  <option value="enable">활성화</option>
+                  <option id="admin-action-suspend" value="suspend" hidden disabled>중지</option>
+                  <option id="admin-action-enable" value="enable" hidden disabled>활성화</option>
                   <option value="delete">삭제</option>
                 </select>
               </div>
@@ -144,14 +144,16 @@
             </table>
           </div>
 
-          <h3 id="connections-heading">등록된 연결</h3>
-          <div class="table-scroll" role="region" aria-labelledby="connections-heading" tabindex="0">
-            <table aria-labelledby="connections-heading">
-              <thead>
-                <tr><th scope="col">ID</th><th scope="col">이름</th><th scope="col">엔진</th><th scope="col">호스트</th><th scope="col">포트</th><th scope="col">데이터베이스</th></tr>
-              </thead>
-              <tbody id="admin-connections"></tbody>
-            </table>
+          <div id="admin-connections-panel" hidden>
+            <h3 id="connections-heading">등록된 연결</h3>
+            <div class="table-scroll" role="region" aria-labelledby="connections-heading" tabindex="0">
+              <table aria-labelledby="connections-heading">
+                <thead>
+                  <tr><th scope="col">ID</th><th scope="col">이름</th><th scope="col">엔진</th><th scope="col">호스트</th><th scope="col">포트</th><th scope="col">데이터베이스</th></tr>
+                </thead>
+                <tbody id="admin-connections"></tbody>
+              </table>
+            </div>
           </div>
         </div>
       </section>

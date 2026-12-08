@@ -1,7 +1,7 @@
 const assert = require('node:assert/strict');
 const { setTimeout: delay } = require('node:timers/promises');
 const { test } = require('node:test');
-const { mount } = require('../db_explorer/web/source_wizard.js');
+const { mount, mountOwned } = require('../db_explorer/web/source_wizard.js');
 
 const api = '/api/admin/sources';
 
@@ -42,6 +42,8 @@ class Element {
   }
 
   setAttribute(key, value) { this.attributes.set(key, value); }
+  get parentNode() { return this.parent; }
+  contains(node) { return this === node || this.children.some(child => child.contains(node)); }
   removeAttribute(key) { this.attributes.delete(key); }
   focus() { this.ownerDocument.activeElement = this; }
   addEventListener(type, listener) { this.listeners.set(type, listener); }
@@ -520,4 +522,121 @@ test('shows verified baseline time, unavailable ongoing lag, and sanitized retai
   click(view, '목록 새로고침');
   await until(() => view.textContent.includes('최근 수집 오류: 첫 적재를 완료하지 못했습니다.'));
   assert.doesNotMatch(view.textContent, /private driver exception/);
+});
+
+const ownedDestination = {
+  name: 'Fixture warehouse', tab: 'mart', host: 'warehouse.fixture.test',
+  port: 5432, database: 'warehouse', tls: 'verify-full', address: '192.0.2.15',
+};
+
+function ownedFixture(view, register, resolve = () => ({ resolutionId: 'fixture-pin', address: '192.0.2.15' })) {
+  const calls = [];
+  const connected = [];
+  const wizard = mountOwned(view, {
+    tab: 'mart',
+    destinations: [ownedDestination, { ...ownedDestination, tab: 'operational', tls: 'disable' }],
+    async request(path, signal, body) {
+      calls.push({ path, signal, body });
+      if (path === '/api/explorer/resolve') return resolve();
+      return register();
+    },
+    onCancel: () => wizard.destroy(),
+    onConnected: result => connected.push(result),
+  });
+  return { wizard, calls, connected };
+}
+
+async function confirmOwnedPin(view) {
+  input(view, '허용된 접속 대상', '0');
+  click(view, '접속 주소 확인');
+  await until(() => view.textContent.includes('확정할 IP 주소'));
+  click(view, '이 주소로 계속');
+}
+
+test('owned address resolution requires the exact destination and confirmation before credentials', async () => {
+  const view = createView();
+  const result = { status: 'connected', id: 'fixture-saved', tls: 'verify-full', warnings: [] };
+  const { wizard, calls, connected } = ownedFixture(view, () => result);
+  assert.equal(control(view, 'TLS').value, 'verify-full');
+  assert.deepEqual(control(view, 'TLS').children.map(option => option.value), ['verify-full']);
+  assert.equal(control(view, '탭').value, 'mart');
+  input(view, '연결 이름', 'My warehouse');
+  input(view, '호스트', ownedDestination.host);
+  input(view, '데이터베이스', ownedDestination.database);
+  input(view, '포트', '5432.5');
+  click(view, '접속 주소 확인');
+  assert.equal(calls.length, 0);
+  assert.match(view.textContent, /허용된 호스트/);
+  input(view, '포트', '5432');
+  click(view, '접속 주소 확인');
+  await until(() => view.textContent.includes('확정할 IP 주소 192.0.2.15'));
+  assert.equal(view.querySelectorAll('input').some(node => node.type === 'password'), false);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].body, {
+    name: 'My warehouse', engine: 'postgres', tab: 'mart', host: ownedDestination.host,
+    port: 5432, database: 'warehouse', tls: 'verify-full',
+  });
+  click(view, '이 주소로 계속');
+  assert.equal(calls.length, 1);
+  const username = input(view, '사용자 이름', 'fixture-user');
+  const password = input(view, '비밀번호', 'fixture-password');
+  click(view, '연결 등록');
+  assert.equal(username.value, '');
+  assert.equal(password.value, '');
+  await until(() => connected.length === 1);
+  assert.deepEqual(calls[1].body, {
+    resolutionId: 'fixture-pin', username: 'fixture-user', password: 'fixture-password', caPem: null,
+  });
+  assert.doesNotMatch(view.textContent, /fixture-user|fixture-password|fixture-pin/);
+  wizard.destroy();
+});
+
+test('owned private CA upload is bounded and registration errors clear secrets', async () => {
+  const view = createView();
+  const { wizard, calls } = ownedFixture(view, () => {
+    throw Object.assign(new Error('fixture-password and secret CA content'), { code: 'invalid_ca' });
+  });
+  await confirmOwnedPin(view);
+  input(view, '인증 기관', 'private');
+  const file = control(view, 'CA 인증서 (PEM, 최대 16 KiB)');
+  assert.equal(file.type, 'file');
+  assert.equal(file.disabled, false);
+  file.files = [{ size: 16 * 1024 + 1, text() { assert.fail('Oversized file was read'); } }];
+  input(view, '사용자 이름', 'fixture-user');
+  input(view, '비밀번호', 'fixture-password');
+  click(view, '연결 등록');
+  assert.equal(calls.length, 1);
+  assert.match(view.textContent, /16 KiB 이하/);
+
+  const pem = '-----BEGIN CERTIFICATE-----\nZml4dHVyZQ==\n-----END CERTIFICATE-----';
+  file.files = [{ size: pem.length, async text() { return pem; } }];
+  const username = input(view, '사용자 이름', 'fixture-user');
+  const password = input(view, '비밀번호', 'fixture-password');
+  click(view, '연결 등록');
+  await until(() => view.textContent.includes('PEM CA 인증서를 확인해 주세요.'));
+  assert.equal(calls[1].body.caPem, pem);
+  assert.equal(username.value, '');
+  assert.equal(password.value, '');
+  assert.equal(file.value, '');
+  assert.doesNotMatch(view.textContent, /fixture-password|secret CA content|BEGIN CERTIFICATE/);
+  assert.ok(findButton(view, '접속 주소 확인'));
+  wizard.destroy();
+});
+
+test('canceling an owned registration aborts it and discards the late reply', async () => {
+  const view = createView();
+  let complete;
+  const { calls, connected } = ownedFixture(view, () => new Promise(resolve => { complete = resolve; }));
+  await confirmOwnedPin(view);
+  const username = input(view, '사용자 이름', 'fixture-user');
+  const password = input(view, '비밀번호', 'fixture-password');
+  click(view, '연결 등록');
+  click(view, '취소');
+  assert.equal(calls[1].signal.aborted, true);
+  assert.equal(username.value, '');
+  assert.equal(password.value, '');
+  complete({ status: 'connected', id: 'fixture-saved' });
+  await delay(0);
+  assert.deepEqual(connected, []);
+  assert.equal(view.children.length, 0);
 });

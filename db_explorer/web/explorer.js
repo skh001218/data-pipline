@@ -46,7 +46,8 @@
     const data = await response.json();
     if (!response.ok) {
       const fallback = response.status === 504 ? errors.get("timeout") : "";
-      throw new RequestError(errors.get(data?.error) || fallback, data?.error);
+      const code = data?.error ?? data?.code;
+      throw new RequestError(errors.get(code) || fallback, code);
     }
     return data;
   }
@@ -78,8 +79,9 @@
       id: `${prefix}-password`, type: "password", autocomplete: "off", maxlength: "1024", required: "",
     });
     const submit = element("button", { type: "submit" }, "연결");
-    fields.append(labeled("등록된 연결", picker), labeled("DB 계정", username),
-      labeled("DB 비밀번호", password), submit);
+    const usernameField = labeled("DB 계정", username);
+    const passwordField = labeled("DB 비밀번호", password);
+    fields.append(labeled("등록된 연결", picker), usernameField, passwordField, submit);
     const loadStatus = element("p", { class: "explorer-message", role: "status" });
     const loadError = element("p", { class: "explorer-message explorer-notice", role: "alert" });
     const reload = element("button", { type: "button" }, "연결 목록 다시 불러오기");
@@ -87,6 +89,8 @@
     const connectionStatus = element("p", { class: "explorer-message", role: "status" });
     const warning = element("p", { class: "explorer-message explorer-notice", role: "status" });
     form.append(loadStatus, loadError, reload, fields, connectError, connectionStatus, warning);
+    const add = element("button", { id: `${prefix}-add`, type: "button", hidden: "" }, "연결 추가");
+    const wizardRoot = element("div", { id: `${prefix}-wizard` });
 
     const panes = element("div", { class: "explorer-panes" });
     const tree = element("section", { class: "explorer-pane", "aria-label": "개체 탐색" });
@@ -94,9 +98,10 @@
     const queryStatus = element("footer", { class: "explorer-query-status", role: "status" });
     const queryRoot = element("div", { class: "explorer-query", hidden: "" });
     panes.append(tree, details);
-    panel.append(form, panes, queryStatus, queryRoot);
+    panel.append(form, add, wizardRoot, panes, queryStatus, queryRoot);
     return { id, button, panel, form, fields, picker, username, password, submit, loadStatus,
       loadError, reload, connectError, connectionStatus, warning, tree, details, panes, queryStatus, queryRoot,
+      usernameField, passwordField, add, wizardRoot,
       entries: new Map(), connection: null, state: null, paneController: null, unknownTarget: false,
       queryAvailable: false, queryController: null, queryRelations: [] };
   }
@@ -110,7 +115,10 @@
       if (!active && tab !== view.connecting && tab.password) tab.password.value = "";
     }
     if (view.activeTab !== selected) {
-      if (view.activeTab?.queryRoot) stopQuery(view.activeTab);
+      if (view.activeTab?.queryRoot) {
+        closeWizard(view, view.activeTab);
+        stopQuery(view.activeTab);
+      }
       view.slackLifetime?.abort();
       view.slackLifetime = null;
       view.activeTab = selected;
@@ -138,17 +146,63 @@
   }
 
   function paintConnection(view, tab) {
-    tab.fields.disabled = view.loading || !tab.entries.size || tab === view.connecting;
-    tab.submit.disabled = Boolean(view.connecting) || !tab.entries.has(tab.picker.value);
+    const entry = tab.entries.get(tab.picker.value);
+    tab.fields.disabled = view.loading || !tab.entries.size || tab === view.connecting || Boolean(tab.wizard);
+    tab.submit.disabled = Boolean(view.connecting || tab.wizard) || !entry || (view.userConnections && !entry.saved);
+    tab.usernameField.hidden = tab.passwordField.hidden = view.userConnections;
+    tab.username.disabled = tab.password.disabled = view.userConnections;
+    tab.add.hidden = !view.userConnections;
+    tab.add.disabled = view.loading || Boolean(view.connecting || tab.wizard) || !tab.destinations?.length;
     if (!view.loading) tab.reload.hidden = !tab.loadError.textContent && !tab.unknownTarget;
-    tab.reload.disabled = view.loading || Boolean(view.connecting);
+    tab.reload.disabled = view.loading || Boolean(view.connecting || tab.wizard);
     tab.submit.textContent = tab.connectError.textContent ? "다시 시도" : "연결";
     const current = tab.connection;
     tab.connectionStatus.textContent = tab === view.connecting ? "DB에 연결하는 중입니다."
       : current ? `${current.name} · 연결됨 · 읽기 전용` : "연결되지 않음";
-    tab.warning.textContent = current?.tls === "disable"
-      ? "보안 경고: TLS가 꺼져 있어 DB로 전송하는 계정 정보와 데이터가 암호화되지 않습니다."
-      : "";
+    const warnings = [];
+    if (current?.tls === "disable") {
+      warnings.push("보안 경고: TLS가 꺼져 있어 DB로 전송하는 계정 정보와 데이터가 암호화되지 않습니다.");
+    }
+    if (current?.publicTemp) {
+      warnings.push("주의: 이 로그인은 PUBLIC에서 TEMP 권한을 상속합니다. 탐색기는 임시 테이블을 만들지 않습니다.");
+    }
+    tab.warning.textContent = warnings.join(" ");
+  }
+
+  function closeWizard(view, tab, focus = false) {
+    if (!tab.wizard) return;
+    tab.wizard.destroy();
+    tab.wizard = null;
+    paintConnection(view, tab);
+    if (focus && !tab.add.disabled) tab.add.focus();
+  }
+
+  function openWizard(view, tab) {
+    if (tab.add.hidden || tab.add.disabled || view.activeTab !== tab) return;
+    tab.wizard = window.DBExplorerSourceWizard?.mountOwned(tab.wizardRoot, {
+      tab: tab.id, destinations: tab.destinations,
+      async request(path, signal, payload) {
+        try {
+          const { csrf } = await readSession(view, signal);
+          const body = JSON.stringify(payload);
+          payload = null;
+          return await request(path, signal, { csrf, body });
+        } catch (error) {
+          if (!signal.aborted && (error.code === "forbidden" || error.code === "csrf")) unmount();
+          throw error;
+        } finally {
+          payload = null;
+        }
+      },
+      onCancel: () => closeWizard(view, tab, true),
+      onConnected(result) {
+        closeWizard(view, tab, true);
+        tab.pendingRegistration = { id: result.id, tls: result.tls, warnings: result.warnings };
+        tab.connectError.textContent = "";
+        loadConnections(view);
+      },
+    });
+    paintConnection(view, tab);
   }
 
   async function loadConnections(view, retryTab) {
@@ -161,28 +215,50 @@
       paintConnection(view, tab);
     }
     try {
-      const { connections } = await request("/api/explorer/connections", signal);
+      const { connections, userConnections, allowedDestinations } = await request("/api/explorer/connections", signal);
       if (signal.aborted) return;
       if (!Array.isArray(connections)) throw new RequestError();
+      view.userConnections ||= userConnections === true;
+      if (view.userConnections && !Array.isArray(allowedDestinations)) throw new RequestError();
       for (const tab of view.tabs.values()) {
         const previous = tab.picker.value;
         tab.entries = new Map();
+        tab.destinations = view.userConnections ? allowedDestinations.filter(entry => entry?.tab === tab.id
+          && typeof entry.host === "string" && typeof entry.database === "string" && typeof entry.name === "string"
+          && Number.isInteger(entry.port) && entry.port >= 1 && entry.port <= 65535
+          && ["verify-full", "disable"].includes(entry.tls)) : [];
         tab.picker.replaceChildren(element("option", { value: "" }, "연결 선택"));
         for (const entry of connections) {
+          const engine = view.userConnections && entry?.engine === "postgres" ? "postgresql" : entry?.engine;
           if (entry?.tab !== tab.id || typeof entry.id !== "string" || !entry.id
-              || typeof entry.name !== "string" || !engines.has(entry.engine)) continue;
-          const { id, name, engine } = entry;
-          tab.entries.set(id, { id, name, engine, tab: tab.id });
+              || typeof entry.name !== "string" || !engines.has(engine)) continue;
+          const { id, name, saved, catalog } = entry;
+          if (view.userConnections && (saved !== true || !["postgres", "mart"].includes(catalog))) continue;
+          tab.entries.set(id, { id, name, engine, tab: tab.id, ...(view.userConnections && { saved, catalog }) });
           tab.picker.append(element("option", { value: id }, `${name} · ${engines.get(engine)}`));
         }
         tab.picker.value = tab.entries.has(previous) ? previous : "";
         if (tab.picker.value !== previous) resetQuery(tab);
         tab.hasRealtime = connections.some((entry) => entry?.tab === "mart" && entry.engine === "clickhouse");
         tab.loadStatus.textContent = tab.entries.size ? "" : "이 탭에 등록된 연결이 없습니다.";
-        if (tab.id === "mart" && !tab.entries.size && !tab.hasRealtime) {
+        if (view.userConnections && !tab.destinations.length) {
+          tab.loadStatus.textContent += `${tab.loadStatus.textContent ? " " : ""}이 탭에 허용된 접속 대상이 없습니다.`;
+        }
+        if (!view.userConnections && tab.id === "mart" && !tab.entries.size && !tab.hasRealtime) {
           tab.loadStatus.textContent += " 실시간 묶음 미설치";
         }
         tab.unknownTarget = false;
+        if (tab.pendingRegistration) {
+          const entry = tab.entries.get(tab.pendingRegistration.id);
+          if (entry) {
+            const result = tab.pendingRegistration;
+            tab.pendingRegistration = null;
+            tab.picker.value = entry.id;
+            useConnection(view, tab, entry, result);
+          } else {
+            tab.loadError.textContent = "등록한 연결을 목록에서 확인할 수 없습니다. 목록을 다시 불러와 주세요.";
+          }
+        }
       }
     } catch (error) {
       if (signal.aborted) return;
@@ -251,7 +327,7 @@
         if (!signal.aborted && tab.expertMode) tab.queryStatus.textContent = text;
       },
     };
-    const panes = registrations.get(tab.id);
+    const panes = registrations.get(paneTab(tab));
     for (const name of ["tree", "details"]) {
       const root = tab[name];
       const mountPane = panes?.[name];
@@ -265,6 +341,12 @@
         root.textContent = "화면을 열 수 없습니다. DB에 다시 연결해 주세요.";
       }
     }
+  }
+
+  function paneTab(tab) {
+    if (tab.connection?.catalog === "postgres") return "operational";
+    if (tab.connection?.catalog === "mart") return "mart";
+    return tab.id;
   }
 
   function stopQuery(tab) {
@@ -350,7 +432,7 @@
 
   async function connect(view, tab) {
     const entry = tab.entries.get(tab.picker.value);
-    if (view.loading || view.connecting || !entry || !tab.form.reportValidity()) return;
+    if (view.loading || tab.submit.disabled || !entry || !tab.form.reportValidity()) return;
     const { signal } = view.controller;
     view.connecting = tab;
     resetQuery(tab);
@@ -362,7 +444,8 @@
       try {
         response = request("/api/explorer/connect", signal, {
           csrf,
-          body: JSON.stringify({ id: entry.id, username: tab.username.value, password: tab.password.value }),
+          body: JSON.stringify(entry.saved ? { id: entry.id }
+            : { id: entry.id, username: tab.username.value, password: tab.password.value }),
         });
       } finally {
         tab.password.value = "";
@@ -370,16 +453,7 @@
       const result = await response;
       if (signal.aborted) return;
       if (result?.status !== "connected" || result.id !== entry.id) throw new RequestError();
-      tab.unknownTarget = false;
-      if (tab.connection?.id !== entry.id) {
-        tab.state = { expandedNodes: new Set(), openObjects: new Map(), activeObjectId: null,
-          events: new EventTarget() };
-      }
-      tab.connection = Object.freeze({ ...entry, tls: result.tls });
-      mountPanes(view, tab);
-      tab.queryAvailable = result.queryAvailable === true && tab.picker.value === entry.id;
-      tab.queryRelations = tab.queryAvailable && Array.isArray(result.queryRelations) ? result.queryRelations : [];
-      mountQuery(view, tab);
+      useConnection(view, tab, entry, result);
     } catch (error) {
       if (!signal.aborted) {
         if (error instanceof RequestError && error.code === "forbidden") {
@@ -397,6 +471,22 @@
         for (const item of view.tabs.values()) paintConnection(view, item);
       }
     }
+  }
+
+  function useConnection(view, tab, entry, result) {
+    resetQuery(tab);
+    tab.unknownTarget = false;
+    if (tab.connection?.id !== entry.id) {
+      tab.state = { expandedNodes: new Set(), openObjects: new Map(), activeObjectId: null,
+        events: new EventTarget() };
+    }
+    const publicTemp = Array.isArray(result.warnings) ? result.warnings.includes("public_temp_inherited")
+      : tab.connection?.id === entry.id && tab.connection.publicTemp;
+    tab.connection = Object.freeze({ ...entry, tls: result.tls, publicTemp });
+    mountPanes(view, tab);
+    tab.queryAvailable = result.queryAvailable === true && tab.picker.value === entry.id;
+    tab.queryRelations = tab.queryAvailable && Array.isArray(result.queryRelations) ? result.queryRelations : [];
+    mountQuery(view, tab);
   }
 
   function savedExpertMode() {
@@ -424,7 +514,7 @@
     if (view.expertMode && view.activeTab?.queryRoot) mountQuery(view, view.activeTab);
   }
 
-  function mount(root) {
+  function mount(root, { userConnections = false } = {}) {
     if (workspace?.root === root) return;
     if (!(root instanceof HTMLElement)) throw new TypeError("DBExplorer.mount requires an HTML element");
     unmount();
@@ -439,7 +529,7 @@
     toolbar.append(tablist, modeSwitch);
     shell.append(toolbar);
     const view = { root, shell, controller, expertMode, modeSwitch, tabs: new Map(), navigation: [],
-      loading: false, connecting: null };
+      userConnections, loading: false, connecting: null };
     workspace = view;
     const { signal } = controller;
     modeSwitch.addEventListener("click", () => switchMode(view), { signal });
@@ -476,6 +566,7 @@
         paintConnection(view, tab);
       }, { signal });
       tab.reload.addEventListener("click", () => loadConnections(view, tab), { signal });
+      tab.add.addEventListener("click", () => openWizard(view, tab), { signal });
       tab.form.addEventListener("submit", (event) => {
         event.preventDefault();
         connect(view, tab);
@@ -500,6 +591,7 @@
     workspace = undefined;
     view.controller.abort();
     for (const tab of view.tabs.values()) {
+      closeWizard(view, tab);
       tab.password.value = "";
       tab.username.value = "";
       tab.paneController?.abort();
@@ -521,11 +613,17 @@
     }
     const registration = { tree, details };
     registrations.set(tabId, registration);
-    if (workspace) mountPanes(workspace, workspace.tabs.get(tabId));
+    function refresh() {
+      if (!workspace) return;
+      for (const tab of workspace.tabs.values()) {
+        if (paneTab(tab) === tabId) mountPanes(workspace, tab);
+      }
+    }
+    refresh();
     return () => {
       if (registrations.get(tabId) !== registration) return;
       registrations.delete(tabId);
-      if (workspace) mountPanes(workspace, workspace.tabs.get(tabId));
+      refresh();
     };
   }
 

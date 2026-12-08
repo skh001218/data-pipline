@@ -30,6 +30,9 @@ class Element {
   }
 
   get id() { return this.attributes.id; }
+  set id(value) { this.setAttribute("id", value); }
+  get parentNode() { return this.parent; }
+  contains(node) { return this === node || this.children.some((child) => child.contains(node)); }
   setAttribute(name, value) {
     this.attributes[name] = value;
     if (name === "hidden") this.hidden = true;
@@ -60,6 +63,12 @@ class Element {
   focus() { this.ownerDocument.activeElement = this; }
   reportValidity() { return true; }
   reset() {}
+  querySelectorAll(selector) {
+    const patterns = selector.split(", ");
+    const matches = this.children.filter((child) => patterns.some((part) => part.startsWith("[")
+      ? Object.hasOwn(child.attributes, part.slice(1, -1)) : child.tag === part));
+    return matches.concat(this.children.flatMap((child) => child.querySelectorAll(selector)));
+  }
   find(predicate) {
     if (predicate(this)) return this;
     for (const child of this.children) {
@@ -69,12 +78,17 @@ class Element {
   }
 }
 
-async function harness({ user = alice, csrf = "csrf-alice", values = new Map(), mode = "expert" } = {}) {
-  const document = { createElement: (tag) => new Element(tag, document) };
+async function harness({ user = alice, csrf = "csrf-alice", values = new Map(), mode = "expert",
+  owned = false, ownedList = owned } = {}) {
+  const document = {
+    createElement: (tag) => new Element(tag, document),
+    createDocumentFragment: () => new Element("fragment", document),
+  };
   const page = document.createElement("body");
-  for (const [, tag, id] of index.matchAll(/<(\w+)\b[^>]*\bid="([^"]+)"/g)) {
+  for (const [markup, tag, id] of index.matchAll(/<(\w+)\b[^>]*\bid="([^"]+)"[^>]*>/g)) {
     const element = document.createElement(tag);
     element.setAttribute("id", id);
+    element.hidden = /\shidden\b/.test(markup);
     page.append(element);
   }
   document.getElementById = (id) => page.find((node) => node.id === id);
@@ -89,8 +103,12 @@ async function harness({ user = alice, csrf = "csrf-alice", values = new Map(), 
     },
   };
   const requests = [];
+  const panes = [];
+  const destination = { name: "Generic mart", host: "mart.fixture.test", port: 5432,
+    database: "warehouse", tab: "mart", tls: "verify-full", address: "192.0.2.5", engine: "postgresql" };
   const server = {
     user, csrf,
+    saved: [{ id: "country", name: "Country", tab: "mart", engine: "postgresql", saved: true, catalog: "mart" }],
     connect: ({ id }) => connected(id),
     query: () => result("result value"),
   };
@@ -98,8 +116,9 @@ async function harness({ user = alice, csrf = "csrf-alice", values = new Map(), 
     requests.push({ path, options });
     switch (path) {
       case "/api/session":
-        return response({ configured: true, user: server.user, csrf: server.csrf });
+        return response({ configured: true, user: server.user, csrf: server.csrf, ...(owned && { userConnections: true }) });
       case "/api/explorer/connections":
+        if (ownedList) return response({ userConnections: true, connections: server.saved, allowedDestinations: [destination] });
         return response({ connections: [
           { id: "batch", name: "Batch", tab: "mart", engine: "postgresql", queryAvailable: true },
           { id: "realtime", name: "Realtime", tab: "mart", engine: "clickhouse" },
@@ -107,8 +126,18 @@ async function harness({ user = alice, csrf = "csrf-alice", values = new Map(), 
         ] });
       case "/api/explorer/connect":
         return server.connect(JSON.parse(options.body));
+      case "/api/explorer/resolve":
+        return response({ resolutionId: "fixture-resolution", address: destination.address });
+      case "/api/explorer/register":
+        server.saved.push({ id: "generic", name: destination.name, engine: "postgresql", tab: "mart",
+          saved: true, catalog: "postgres" });
+        return response({ status: "connected", id: "generic", tls: "verify-full", warnings: ["public_temp_inherited"] });
       case "/api/explorer/query":
         return server.query();
+      case "/api/admin/users": return response({ users: [] });
+      case "/api/admin/events": return response({ events: [] });
+      case "/api/admin/connections": return response({ connections: [] });
+      case "/api/admin/sources": return response({ sources: [] });
       case "/api/auth/logout":
         server.user = null;
         server.csrf = "csrf-after-logout";
@@ -117,10 +146,17 @@ async function harness({ user = alice, csrf = "csrf-alice", values = new Map(), 
         assert.fail(`Unexpected request to ${path}`);
     }
   }
-  const context = { window, document, HTMLElement: Element, AbortController, EventTarget, fetch };
+  const context = { window, document, HTMLElement: Element, AbortController, EventTarget, fetch, Headers };
   for (const name of scripts) {
-    if (["operational.js", "marts.js"].includes(name)) continue;
+    if (["operational.js", "marts.js"].includes(name)) {
+      if (ownedList) {
+        const kind = name === "operational.js" ? "operational" : "mart";
+        window.DBExplorer.registerPanes(kind, { tree: ({ connection }) => panes.push([kind, connection.id]) });
+      }
+      continue;
+    }
     runInNewContext(asset(name), context, { filename: name });
+    if (name === "source_wizard.js") window.DBExplorerSourceWizard = context.DBExplorerSourceWizard;
   }
   await flush();
 
@@ -134,8 +170,10 @@ async function harness({ user = alice, csrf = "csrf-alice", values = new Map(), 
   }
   async function connect(id, tab = "mart") {
     if (control("connection", tab).value !== id) select(id, tab);
-    control("username", tab).value = "fixture_reader";
-    control("password", tab).value = "fixture_password";
+    if (!control("username", tab).disabled) {
+      control("username", tab).value = "fixture_reader";
+      control("password", tab).value = "fixture_password";
+    }
     control("panel", tab).find((node) => node.tag === "form").dispatch("submit");
     await flush();
   }
@@ -146,7 +184,8 @@ async function harness({ user = alice, csrf = "csrf-alice", values = new Map(), 
     return queryPane().find((node) => node.tag === "form").dispatch("submit");
   };
   const queryRequests = () => requests.filter(({ path }) => path === "/api/explorer/query");
-  return { server, requests, queryRequests, values, useTab, select, connect, editor, queryPane, run, root, byId };
+  return { server, requests, queryRequests, values, useTab, select, connect, editor, queryPane, run, root, byId, panes,
+    control };
 }
 
 test("loads the standalone query assets before the explorer uses them", () => {
@@ -316,4 +355,90 @@ test("revocation during a query and logout tear down the pane without recording 
   assert.equal(newReader.editor().value, "");
   assert.equal(newReader.queryPane().find((node) => node.tag === "ol").children.length, 0);
   assert.equal(newReader.requests.some(({ path }) => path === "/api/auth/request"), false);
+});
+
+test("the viewer lists, pins, registers and reconnects saved PostgreSQL connections without storing secrets", async () => {
+  const app = await harness({ ownedList: true });
+  app.useTab("mart");
+  assert.equal(app.control("add").hidden, false);
+  assert.equal(app.control("add", "operational").disabled, true);
+  assert.equal(app.control("username").disabled, true);
+  app.control("add").dispatch("click");
+
+  const wizard = app.control("wizard");
+  const field = (label) => wizard.find((node) => node.attributes["aria-label"] === label);
+  const button = (label) => wizard.find((node) => node.tag === "button" && node.textContent === label);
+  const submit = async () => {
+    wizard.find((node) => node.tag === "form").dispatch("submit");
+    await flush();
+  };
+  field("허용된 접속 대상").value = "0";
+  field("허용된 접속 대상").dispatch("change");
+  await submit();
+  assert.ok(wizard.find((node) => node.textContent === "확정할 IP 주소 192.0.2.5"));
+  assert.equal(field("비밀번호"), undefined);
+  const resolve = app.requests.find(({ path }) => path === "/api/explorer/resolve");
+  assert.deepEqual(JSON.parse(resolve.options.body), {
+    name: "Generic mart", host: "mart.fixture.test", port: 5432, database: "warehouse",
+    tls: "verify-full", engine: "postgresql", tab: "mart",
+  });
+  assert.equal(app.requests.some(({ path }) => path === "/api/explorer/register"), false);
+  button("이 주소로 계속").dispatch("click");
+  const username = field("사용자 이름");
+  const password = field("비밀번호");
+  username.value = "fixture-owner";
+  password.value = "fixture-owned-password";
+  await submit();
+  assert.equal(username.value, "");
+  assert.equal(password.value, "");
+  assert.equal(wizard.children.length, 0);
+
+  const register = app.requests.find(({ path }) => path === "/api/explorer/register");
+  assert.equal(register.options.headers["X-CSRF-Token"], "csrf-alice");
+  assert.deepEqual(JSON.parse(register.options.body), {
+    resolutionId: "fixture-resolution", username: "fixture-owner", password: "fixture-owned-password", caPem: null,
+  });
+  assert.equal(app.requests.at(-1).path, "/api/explorer/connections");
+  assert.equal(app.control("connection").value, "generic");
+  assert.deepEqual(app.panes, [["operational", "generic"]]);
+  assert.ok(app.root.find((node) => node.textContent.includes("PUBLIC에서 TEMP")));
+
+  app.server.connect = ({ id }) => connected(id, false);
+  await app.connect("generic");
+  await app.connect("country");
+  assert.deepEqual(app.panes.slice(-2), [["operational", "generic"], ["mart", "country"]]);
+  assert.deepEqual(app.requests.filter(({ path }) => path === "/api/explorer/connect")
+    .map(({ options }) => JSON.parse(options.body)), [{ id: "generic" }, { id: "country" }]);
+  for (const request of app.requests.filter((item) => item !== register)) {
+    assert.doesNotMatch(request.options.body || "", /fixture-owner|fixture-owned-password|fixture-resolution/);
+  }
+  assert.equal(app.values.size, 0);
+});
+
+test("owned administrators see enrollment and login history without requests to legacy DB endpoints", async () => {
+  const admin = { role: "admin", email: "admin@fixture.test" };
+  assert.match(index, /<details id="admin-source-panel" hidden>/);
+  assert.match(index, /<div id="admin-connections-panel" hidden>/);
+  const app = await harness({ user: admin, owned: true });
+  const source = app.byId("admin-source-panel");
+  assert.equal(source.hidden, true);
+  assert.equal(app.byId("admin-connections-panel").hidden, true);
+  assert.equal(app.byId("admin-action-enable").disabled, true);
+  assert.equal(app.byId("admin-action-suspend").disabled, true);
+  source.open = true;
+  source.dispatch("toggle");
+  app.byId("admin-action").value = "suspend";
+  app.byId("admin-form").dispatch("submit");
+  await flush();
+  assert.deepEqual(app.requests.map(({ path }) => path), ["/api/session", "/api/admin/users", "/api/admin/events"]);
+
+  const legacy = await harness({ user: admin });
+  const legacySource = legacy.byId("admin-source-panel");
+  assert.equal(legacySource.hidden, false);
+  assert.equal(legacy.byId("admin-connections-panel").hidden, false);
+  legacySource.open = true;
+  legacySource.dispatch("toggle");
+  await flush();
+  assert.deepEqual(legacy.requests.map(({ path }) => path),
+    ["/api/session", "/api/admin/users", "/api/admin/events", "/api/admin/connections", "/api/admin/sources"]);
 });

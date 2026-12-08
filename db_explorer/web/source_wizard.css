@@ -146,3 +146,17 @@
 .source-wizard__source :is(h3, li) {
   overflow-wrap: anywhere;
 }
+
+.source-wizard--owned {
+  max-inline-size: 36rem;
+  margin-inline: 0;
+}
+
+.source-wizard--owned fieldset {
+  margin: 0;
+}
+
+.source-wizard__pin {
+  font-family: monospace;
+  overflow-wrap: anywhere;
+}

@@ -2,6 +2,7 @@
 !db_explorer/Dockerfile
 !db_explorer/network/deploy.py
 !db_explorer/network/policy.py
+!db_explorer/network/user_egress.py
 !db_explorer/web/
 !db_explorer/web/**
 !src/db_explorer/**/*.py

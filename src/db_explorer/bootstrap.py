@@ -17,6 +17,7 @@ from db_explorer.admission import MAX_QUERY_LENGTH
 from db_explorer.http_auth import AuthAPI, SLACK_USER_ROUTES, SOURCE_POST_ROUTES
 from db_explorer.relay_connector import relay_connector
 from db_explorer.runtime_auth import configured_auth
+from db_explorer.user_connections import MAX_CA_BYTES, REGISTER, RESOLVE
 from db_explorer.source_transport import source_connector
 
 
@@ -133,7 +134,8 @@ def handler_for(web_root, auth_api: AuthAPI | None = None):
         def do_POST(self):
             self.close_connection = True
             if self.path not in SLACK_USER_ROUTES | SOURCE_POST_ROUTES and self.path not in ('/api/auth/request', '/api/auth/verify', '/api/auth/logout',
-                                 '/api/admin/users', '/api/explorer/connect', '/api/explorer/read', _QUERY):
+                                 '/api/admin/users', '/api/explorer/connect', '/api/explorer/read', _QUERY,
+                                 REGISTER, RESOLVE):
                 self._respond(405, 'application/json', b'{"error":"not_available"}\n')
                 return
             try:
@@ -143,13 +145,15 @@ def handler_for(web_root, auth_api: AuthAPI | None = None):
                     raise ValueError('invalid framing')
                 size = int(lengths[0])
                 is_query = self.path == _QUERY
-                limit = _QUERY_BODY_LIMIT if is_query else 4096
+                limit = (_QUERY_BODY_LIMIT if is_query else 6 * MAX_CA_BYTES + 8192
+                         if self.path == REGISTER else 4096)
                 if not 1 <= size <= limit:
                     raise ValueError('invalid size')
                 body = self.rfile.read(size)
                 if len(body) != size:
                     raise ValueError('incomplete body')
-                payload = json.loads(body.decode('utf-8'), object_pairs_hook=_unique_object if is_query else None)
+                payload = json.loads(body.decode('utf-8'), object_pairs_hook=_unique_object
+                                     if is_query or self.path in {REGISTER, RESOLVE} else None)
             except (TimeoutError, ValueError, RecursionError):
                 self._respond(400, 'application/json', b'{"error":"invalid_request"}\n')
                 return
@@ -262,11 +266,15 @@ def main():
 
         signal.signal(signal.SIGTERM, terminate)
     mail_relay = Path(egress) / 'mail.sock' if egress else None
+    from db_explorer.user_transport import user_transport
+
     with configured_auth(os.environ.get('DB_EXPLORER_CONFIG'), os.environ.get('DB_EXPLORER_STATE_DIR'),
                          connector=relay_connector(egress) if egress else None,
                          collection_connector=source_connector(egress) if egress else None,
                          artifact_root=os.environ.get('DB_EXPLORER_ARTIFACT_ROOT'),
                          ddl_root=os.environ.get('DB_EXPLORER_DDL_ROOT'),
+                         owned_transport=user_transport(egress) if egress else None,
+                         pins_path=os.environ.get('DB_EXPLORER_PINS'),
                          mail_relay=mail_relay, require_mail_relay=True) as api:
         if ingress:
             with secure_unix_server(ingress, root, cert, key, api, gateway_peer=True) as server:
