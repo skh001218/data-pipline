@@ -27,9 +27,15 @@ import sys
 from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+import pytest
+
+OVERLAY_ROOT = os.environ.get("STAGE2_GATEWAY_OVERLAY_ROOT")
+if not OVERLAY_ROOT:
+    # Do not import historical runtime or optional adapters under ordinary collection.
+    pytest.skip("set STAGE2_GATEWAY_OVERLAY_ROOT to opt in", allow_module_level=True)
+
 import psycopg
 from psycopg import sql
-import pytest
 
 from nl_mart import stage2_service
 from nl_mart.offline_adapter import RawResponse, ScriptedAdapter
@@ -39,9 +45,6 @@ from test_stage2_game_source_e2e import EXPECTED_DAILY, _assert_purchase_first_l
 from test_stage2_game_source_e2e import game_source, registered_game  # noqa: F401 - shared fixtures
 from test_stage2_gold_store import postgres  # noqa: F401 - shared fixture
 
-
-OVERLAY_ROOT = os.environ.get("STAGE2_GATEWAY_OVERLAY_ROOT")
-pytestmark = pytest.mark.skipif(not OVERLAY_ROOT, reason="set STAGE2_GATEWAY_OVERLAY_ROOT to opt in")
 
 COMMIT = "53b61a7c3ea7941188a48e3d3ee362ce2030d8cd"
 SERVICE_SHA256 = "d62aceff9bb53e68f14d057bed75c88042d503384b9805ef2ee3bb920031b952"
