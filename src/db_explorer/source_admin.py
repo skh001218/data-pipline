@@ -108,7 +108,7 @@ class SourceAdmin:
         password = self._store.get_collection_credential(version.source_id, version.version)
         if password is None:
             raise Rejected('connection_failed')
-        objects, _, _ = self._catalog(target, username, password)
+        objects, _, _, _ = self._catalog(target, username, password)
         return Probe(self._owner(token), self._clock(), target, username, password, objects)
 
     def __call__(self, method, route, actor, token, payload):
@@ -163,7 +163,7 @@ class SourceAdmin:
                 return self._inspect(probe, payload['objectIds'])
         except Rejected as err:
             reason = str(err)
-            if reason not in {'read_only_required', 'public_temp_required_revoke', 'permission_denied',
+            if reason not in {'read_only_required', 'permission_denied',
                               'connection_failed', 'timeout', 'catalog_limit'}:
                 reason = 'connection_failed'
             return 422, {'code' if retained else 'error': reason}
@@ -209,7 +209,7 @@ class SourceAdmin:
         if len(matches) != 1:
             return 422, {'error': 'unregistered_target'}
         target = matches[0]
-        objects, wal, replication = self._catalog(target, username, password)
+        objects, wal, replication, warnings = self._catalog(target, username, password)
         if not objects:
             return 422, {'error': 'no_readable_tables'}
         probe_id = token_urlsafe(24)
@@ -220,10 +220,12 @@ class SourceAdmin:
                 return 429, {'error': 'probe_limit'}
             self._probes[probe_id] = Probe(self._owner(token), now + 300, target, username, password, objects)
         return 200, {'probeId': probe_id, 'walLevel': wal, 'replication': replication,
+                     **({'warnings': list(warnings)} if warnings else {}),
                      'cdcCapability': 'supported' if any(o['cdc'] for o in objects) else 'unsupported'}
 
     def _catalog(self, target, username, password):
         with closing(self._connect(target, username, password)) as lease:
+            warnings = getattr(lease, 'warnings', ())
             connection = lease.connection
             with connection.transaction(), connection.cursor(row_factory=tuple_row) as cursor:
                 cursor.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY')
@@ -238,7 +240,7 @@ class SourceAdmin:
                          'schema': schema, 'name': name, 'kind': 'table',
                          'estimatedRows': estimate, 'cdc': wal == 'logical' and replication and published}
                         for schema, name, estimate, published in rows)
-        return objects, wal, replication
+        return objects, wal, replication, warnings
 
     def _inspect(self, probe, ids):
         if type(ids) is not list or not 1 <= len(ids) <= 20 or any(type(x) is not str for x in ids):

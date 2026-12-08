@@ -359,6 +359,7 @@ marts:
         """)
         if verify_source:
             compose('exec', '-T', 'pg', 'psql', '-U', 'postgres', '-v', 'ON_ERROR_STOP=1', payload=f"""
+                GRANT TEMP ON DATABASE postgres TO PUBLIC;
                 CREATE SCHEMA u4c;
                 CREATE TABLE u4c.orders (id int PRIMARY KEY, created_at timestamptz NOT NULL);
                 INSERT INTO u4c.orders VALUES (1, '2026-12-01 00:00:00Z'), (2, '2026-12-02 00:00:00Z');
