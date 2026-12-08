@@ -10,8 +10,22 @@ from urllib.parse import urlsplit
 from playwright.sync_api import expect, sync_playwright
 
 
+def expect_preview(detail, country, rows, *, descending=False):
+    table = detail.get_by_role('region', name='마트 데이터 미리보기')
+    columns = country['columns']
+    labels = {'cancel_amount': 'cancel_amount (가림)'}
+    if descending:
+        labels['net_amount'] = 'net_amount ▼'
+    expect(table.get_by_role('columnheader')).to_have_text([labels.get(name, name) for name in columns])
+    expect(table.locator('tbody td')).to_have_text([
+        '가림' if name == 'cancel_amount' else str(row[name]) for row in rows for name in columns
+    ])
+    expect(table).not_to_contain_text(country['masked_value'])
+
+
 def verify(fixture, certificate):
     url = fixture['url']
+    country = fixture['country']
     assert urlsplit(url).scheme == 'https' and urlsplit(url).hostname == '127.0.0.1'
     key = subprocess.check_output(['openssl', 'x509', '-in', certificate, '-pubkey', '-noout'])
     der = subprocess.check_output(['openssl', 'pkey', '-pubin', '-outform', 'DER'], input=key)
@@ -50,7 +64,9 @@ def verify(fixture, certificate):
                 panel.get_by_role('region', name='개체 탐색').get_by_role('button', name=re.compile(r'^country_daily_sales\b')).click()
                 detail = panel.get_by_role('region', name='개체 상세')
                 term = detail.locator('dt').filter(has_text=re.compile(r'^행 수$'))
-                expect(term.locator('xpath=following-sibling::*[1][self::dd]')).to_have_text(str(fixture['count']))
+                expect(term.locator('xpath=following-sibling::*[1][self::dd]')).to_have_text(str(country['count']))
+                detail.get_by_role('button', name='데이터', exact=True).click()
+                expect_preview(detail, country, country['first'][:20])
                 detail.get_by_role('button', name='원천 계보', exact=True).click()
                 expect(detail).to_contain_text('retail.order_items → bronze.online_retail_ii_snapshot')
                 expect(detail).to_contain_text('retail_gold_work.silver → gold_retail_slack.country_daily_sales')
@@ -65,7 +81,8 @@ def verify(fixture, certificate):
             finally:
                 context.close()
         browser.close()
-    print('PASS Country fixture Chromium: list, exact count oracle, lineage, exact SQL/hash and missing SQL', flush=True)
+    print('PASS legacy Country Chromium: list, SQL-oracle count and first page, lineage, exact SQL/hash and missing SQL',
+          flush=True)
 
 
 if __name__ == '__main__':

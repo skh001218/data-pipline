@@ -2,7 +2,9 @@ from types import SimpleNamespace
 
 import pytest
 
+from db_explorer.admission import Rejected
 from db_explorer.catalog_read import build_reader
+from db_explorer.pg_catalog import CatalogRequestError
 from db_explorer.runtime_auth import _country_bindings
 from db_explorer.targets import TargetRegistry
 
@@ -23,7 +25,7 @@ def install():
             'ref': 'postgres:gold_retail_slack.country_daily_sales:v1', 'checksum': 'a' * 64}
 
 
-def test_country_binding_artifacts_are_install_only_and_metadata_dispatch_is_explicit(registry, install, tmp_path, monkeypatch):
+def test_country_binding_artifacts_are_install_only_and_preview_dispatch_is_explicit(registry, install, tmp_path, monkeypatch):
     from db_explorer import country_mart_catalog
 
     (tmp_path / 'lineage.json').write_bytes(b'{"read_only": true}')
@@ -39,18 +41,36 @@ def test_country_binding_artifacts_are_install_only_and_metadata_dispatch_is_exp
         def list_marts(self):
             return {'status': 'ok', 'marts': ['country_daily_sales']}
 
+        def preview(self, **args):
+            return args
+
+        def simple_preview(self, **args):
+            if args.get('sort_by') == 'net_amount':
+                raise CatalogRequestError('invalid_sort')
+            return args
+
     monkeypatch.setattr(country_mart_catalog, 'CountryMartCatalog', Catalog)
     target = registry.resolve('mart')
     lease = SimpleNamespace(connection=object())
-    read = build_reader(registry, [], country_bindings=bindings)
+    read = build_reader(registry, [{'connection': 'mart', 'schema': 'gold_retail_slack',
+                                   'table': 'country_daily_sales', 'columns': ['net_amount']}],
+                        country_bindings=bindings)
     assert read(target, lease, 'batch.list', {}) == {'status': 'ok', 'marts': ['country_daily_sales']}
     connection, receipt, sql_bytes = calls.pop()
     assert connection is lease.connection
     assert receipt.version == 1 and receipt.checksum == 'a' * 64
     assert receipt.comparison == {'read_only': True} and sql_bytes == b'\nSELECT 1\n'
-    assert read(target, lease, 'batch.preview', {'binding_id': 'v1', 'mart_id': 'country_daily_sales'}) == {
-        'status': 'unsupported'}
+    selector = {'binding_id': 'v1', 'mart_id': 'country_daily_sales'}
+    assert read(target, lease, 'batch.structure', selector) == {'status': 'unsupported'}
     assert calls == []
+    assert read(target, lease, 'batch.preview', {**selector, 'limit': 5}) == {
+        **selector, 'limit': 5, 'masked_columns': {'net_amount'}}
+    assert read(target, lease, 'batch.simple_preview', {**selector, 'offset': 0, 'search': 'United'}) == {
+        **selector, 'offset': 0, 'search': 'United', 'masked_columns': {'net_amount'}}
+    with pytest.raises(Rejected, match='^invalid_sort$'):
+        read(target, lease, 'batch.simple_preview', {**selector, 'offset': 0, 'search': '', 'sort_by': 'net_amount'})
+    with pytest.raises(Rejected, match='^invalid_request$'):
+        read(target, lease, 'batch.preview', {**selector, 'relation': 'other.secret'})
 
 
 @pytest.mark.parametrize('override', [
