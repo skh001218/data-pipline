@@ -137,6 +137,16 @@ def test_startup_failures_are_sanitized(tmp_path, target, driver, relay, caplog,
     assert "driver logging resumed" in caplog.text
 
 
+def test_public_temp_is_diagnosed_but_never_admitted(tmp_path, target, driver, relay):
+    _, connection, cursor = driver
+    cursor.fetchone.side_effect = [(True, True), (True,)]
+    with pytest.raises(Rejected, match='^public_temp_required_revoke$'):
+        source_connector(tmp_path)(target, 'collector', 'disposable credential')
+    cursor.execute.assert_called_with(source_transport._PUBLIC_TEMP)
+    connection.close.assert_called_once()
+    assert relay[-1] == 'bridge closed'
+
+
 def test_invalid_inputs_and_libpq_service_fail_before_dial(tmp_path, target, driver, relay, monkeypatch):
     dial, _, _ = driver
     with pytest.raises(ValueError, match="absolute"):

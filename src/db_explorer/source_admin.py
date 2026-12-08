@@ -163,7 +163,8 @@ class SourceAdmin:
                 return self._inspect(probe, payload['objectIds'])
         except Rejected as err:
             reason = str(err)
-            if reason not in {'read_only_required', 'permission_denied', 'connection_failed', 'timeout', 'catalog_limit'}:
+            if reason not in {'read_only_required', 'public_temp_required_revoke', 'permission_denied',
+                              'connection_failed', 'timeout', 'catalog_limit'}:
                 reason = 'connection_failed'
             return 422, {'code' if retained else 'error': reason}
         except SourceProbeError as err:
