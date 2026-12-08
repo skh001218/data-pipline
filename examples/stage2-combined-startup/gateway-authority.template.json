@@ -1,0 +1,25 @@
+{
+  "approved": false,
+  "supersedes_revoked_phase2": false,
+  "commit": "53b61a7c3ea7941188a48e3d3ee362ce2030d8cd",
+  "expires_at": "1970-01-01T00:00:00+00:00",
+  "explorer_url": "https://approved-explorer.invalid/",
+  "source_id": "<registered_source_id>",
+  "source_version": 1,
+  "object_id": "<registered_object_id>",
+  "config_sha256": "<registered_config_sha256>",
+  "job_id": "<first_load_job_id>",
+  "silver_sha256": "<attested_silver_sha256>",
+  "registry": {
+    "path": "/absolute/canonical/path/to/stage2-registry.json",
+    "sha256": "<registry_sha256>"
+  },
+  "snapshot": {
+    "path": "/absolute/canonical/path/to/snapshot-binding.py",
+    "sha256": "<snapshot_binding_sha256>"
+  },
+  "gold": {
+    "path": "/absolute/canonical/path/to/gold-binding.py",
+    "sha256": "<gold_binding_sha256>"
+  }
+}
