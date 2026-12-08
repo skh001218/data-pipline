@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 from playwright.sync_api import expect, sync_playwright
 
 from verify_country_browser import expect_preview
+from verify_deployed import https_fixture_client
 
 
 EXPLORER = '/api/explorer/'
@@ -20,7 +21,9 @@ ENDPOINT_FIELDS = ('name', 'engine', 'tab', 'host', 'port', 'database', 'tls')
 
 def api(page, path, *, status=200, body=None, csrf=None, error=None):
     result = page.evaluate("""async ({path, body, csrf}) => {
-        const response = await fetch(path, body === null ? {} : {
+        const signal = AbortSignal.timeout(8000);
+        const response = await fetch(path, body === null ? {signal} : {
+            signal,
             method: 'POST',
             headers: {'Content-Type': 'application/json', 'X-CSRF-Token': csrf},
             body: JSON.stringify(body),
@@ -88,6 +91,50 @@ def verify_admin(page, csrf, fixture):
         api(page, EXPLORER + action, status=403, body=body, csrf=csrf, error='forbidden')
     print('PASS admin UI/API: email add/delete controls, both viewer enrollments, no connection or source controls',
           flush=True)
+
+
+def verify_revocation_and_logout(admin, viewer, other, fixture, certificate):
+    email = fixture['other_viewer']
+    capture = Path(fixture['capture'])
+    # Remove the previous legitimate test delivery so a new one cannot be mistaken for it.
+    (capture / email).unlink()
+    admin.locator('#admin-email').fill(email)
+    admin.locator('#admin-action').select_option('delete')
+    with admin.expect_response(lambda response: response.url.endswith('/api/admin/users')
+                               and response.request.method == 'POST') as deleted:
+        admin.get_by_role('button', name='적용', exact=True).click()
+    assert deleted.value.status == 200
+    expect(admin.locator('#admin-users')).not_to_contain_text(email)
+    assert api(other, '/api/session')['user'] is None
+    api(other, EXPLORER + 'connections', status=403, error='forbidden')
+    print('PASS administrator removed a viewer and immediately revoked the existing session', flush=True)
+
+    for denied in (email, 'unregistered@fixture.test'):
+        # Use fresh certificate-validated HTTPS clients to avoid a stale browser challenge or resend UI.
+        request, _ = https_fixture_client(fixture['url'], certificate)()
+        status, anonymous = request('/api/session')
+        assert status == 200 and anonymous['user'] is None
+        csrf = anonymous['csrf']
+        assert request('/api/auth/request', {'email': denied}, csrf) == (202, {'status': 'accepted'})
+        assert request('/api/auth/verify', {'email': denied, 'code': '123456'}, csrf) == (
+            401, {'error': 'verification_failed'})
+        assert request('/api/session')[1]['user'] is None
+    assert {path.name for path in capture.iterdir()} == {fixture['admin'], fixture['viewer']}
+    events = api(admin, '/api/admin/events')['events']
+    for denied in (email, 'unregistered@fixture.test'):
+        assert next(event for event in events if event['email'] == denied)['result'] == 'failed'
+    print('PASS unregistered and deleted addresses received no OTP despite uniform 202 responses', flush=True)
+
+    assert api(viewer, '/api/session')['user']['email'] == fixture['viewer']
+    with viewer.expect_response('**/api/auth/logout') as signed_out:
+        viewer.locator('#logout').click()
+    assert signed_out.value.status == 200
+    expect(viewer.locator('#login-form')).to_be_visible()
+    expect(viewer.locator('#explorer-root')).to_be_hidden()
+    assert api(viewer, '/api/session')['user'] is None
+    api(viewer, EXPLORER + 'connections', status=403, error='forbidden')
+    assert not any(cookie['name'] == '__Host-explorer-session' for cookie in viewer.context.cookies())
+    print('PASS Chromium logout removed the session cookie and denied explorer access', flush=True)
 
 
 def verify_source_routes_disabled(page, csrf):
@@ -376,6 +423,7 @@ def verify(fixture, certificate):
             verify_country(viewer, csrf, viewer.locator('#explorer-mart-panel'), country['id'], fixture)
             verify_dynamic(viewer, csrf, fixture, source)
             verify_country_simple(viewer, country['id'], fixture)
+            verify_revocation_and_logout(admin, viewer, other, fixture, certificate)
         finally:
             browser.close()
 
