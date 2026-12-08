@@ -1,0 +1,11 @@
+{
+  "admin_email": "owner@example.invalid",
+  "approved_user_emails": [],
+  "source_wizard": true,
+  "mail": {
+    "provider": "resend",
+    "from_email": "noreply@otp.example.invalid",
+    "resend_api_key_file": "/mail-secrets/resend-api-key"
+  },
+  "connections": []
+}

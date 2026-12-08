@@ -18,6 +18,7 @@ _TIMEOUT_SECONDS = 10
 _SECRET_LIMIT = 4096
 _SUBJECT = "DB Explorer sign-in code"
 _RESEND_HOST = "api.resend.com"
+_RESEND_SUBJECT = "Sign-in code"
 _COMMON_SETTINGS = {"provider", "from_email"}
 _SMTP_SETTINGS = _COMMON_SETTINGS | {
     "smtp_host", "smtp_port", "smtp_security", "smtp_username", "smtp_password_file",
@@ -50,17 +51,27 @@ def _secret_path(value: object) -> Path:
     return Path(value)
 
 
-def _read_secret(path: Path) -> str:
+def _read_secret(path: Path, *, require_private_file: bool = False) -> str:
     try:
         # A nonblocking open lets us reject special files such as FIFOs before reading.
-        descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
-        with os.fdopen(descriptor, "rb") as secret_file:
-            if stat.S_ISREG(os.fstat(secret_file.fileno()).st_mode):
-                data = secret_file.read(_SECRET_LIMIT + 1)
+        flags = os.O_RDONLY | os.O_NONBLOCK
+        if require_private_file:
+            flags |= os.O_NOFOLLOW
+        descriptor = os.open(path, flags)
+        try:
+            info = os.fstat(descriptor)
+            if stat.S_ISREG(info.st_mode) and (
+                not require_private_file
+                or (info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) in (0o600, 0o400))
+            ):
+                with os.fdopen(descriptor, "rb", closefd=False) as secret_file:
+                    data = secret_file.read(_SECRET_LIMIT + 1)
                 if len(data) <= _SECRET_LIMIT:
                     secret = data.decode("ascii").rstrip("\r\n")
                     if secret and secret.strip() and all(32 <= ord(c) <= 126 for c in secret):
                         return secret
+        finally:
+            os.close(descriptor)
     except (OSError, ValueError):
         pass
     raise MailDeliveryError("Mail credential file is unavailable or invalid.")
@@ -174,15 +185,17 @@ class _ResendMailer:
     relay_socket: str | None
 
     def send_code(self, email: str, code: str) -> None:
-        api_key = _read_secret(self.api_key_file)
+        if not isinstance(code, str) or len(code) != 6 or not code.isascii() or not code.isdecimal():
+            raise MailDeliveryError("Invalid sign-in code.")
+        api_key = _read_secret(self.api_key_file, require_private_file=True)
         if " " in api_key:
             raise MailDeliveryError("Mail credential file is unavailable or invalid.")
         try:
             payload = json.dumps({
                 "from": self.sender,
                 "to": [_mailbox(email)],
-                "subject": _SUBJECT,
-                "text": _body(code),
+                "subject": _RESEND_SUBJECT,
+                "text": code,
             }).encode("utf-8")
             context = _tls_context()
             if self.relay_socket is not None:
@@ -230,7 +243,8 @@ def build_mailer(
     SMTP uses `smtp_host`, `smtp_security` (tls or starttls), and optionally
     `smtp_port` (defaults to 465 or 587 respectively). Authenticated SMTP
     requires both `smtp_username` and `smtp_password_file`.
-    Resend requires `resend_api_key_file`. Credentials are read at delivery.
+    Resend requires `resend_api_key_file`, a regular file owned by the service
+    user with mode 0600 or 0400. Credentials are read at delivery.
 
     The installer supplies `relay_socket` separately as an absolute path to
     a raw Unix stream relay for the configured provider. Production callers
