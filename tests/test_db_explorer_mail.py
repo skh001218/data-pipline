@@ -1,11 +1,14 @@
 import http.client
 import json
+import os
 import smtplib
 import socket
 import socketserver
 import ssl
 import threading
 import traceback
+from io import BytesIO
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -31,9 +34,10 @@ def block_external_connections(monkeypatch):
 
 
 @pytest.fixture
-def credential_file(tmp_path):
+def credential_file(tmp_path, request):
     path = tmp_path / "mail-credential"
     path.write_text(TOKEN + "\n", encoding="ascii")
+    path.chmod(getattr(request, "param", 0o600))
     return str(path)
 
 
@@ -67,7 +71,10 @@ def assert_redacted(error, capsys, caplog, *extra):
 
 
 @pytest.mark.parametrize(("security", "port"), [("tls", 465), ("starttls", 587)])
-def test_smtp_envelope_and_tls(security, port, credential_file, monkeypatch, capsys, caplog):
+@pytest.mark.parametrize("credential_file", [0o644], indirect=True)
+def test_smtp_envelope_and_tls(
+    security, port, credential_file, tmp_path, monkeypatch, capsys, caplog,
+):
     session = Mock()
     session.send_message.return_value = {}
     tls = Mock(return_value=session)
@@ -75,8 +82,10 @@ def test_smtp_envelope_and_tls(security, port, credential_file, monkeypatch, cap
     monkeypatch.setattr(smtplib, "SMTP_SSL", tls)
     monkeypatch.setattr(smtplib, "SMTP", starttls)
 
+    link = tmp_path / "smtp-credential-link"
+    link.symlink_to(credential_file)
     mailer = mail.build_mailer(smtp_settings(
-        smtp_security=security, smtp_username="relay-user", smtp_password_file=credential_file,
+        smtp_security=security, smtp_username="relay-user", smtp_password_file=str(link),
     ))
     assert not tls.called and not starttls.called
     assert TOKEN not in repr(mailer)
@@ -104,7 +113,7 @@ def test_smtp_envelope_and_tls(security, port, credential_file, monkeypatch, cap
     assert message["From"] == SENDER and message["To"] == RECIPIENT
     assert message["Subject"] == "DB Explorer sign-in code"
     assert message.get_content_type() == "text/plain"
-    assert CODE in message.get_content()
+    assert message.get_content() == f"Your DB Explorer sign-in code is: {CODE}\n"
     assert TOKEN not in message.as_string()
     assert capsys.readouterr() == ("", "")
     assert caplog.text == ""
@@ -221,10 +230,76 @@ def test_resend_fixed_destination_and_redaction(
     assert session.request.call_args.kwargs["headers"]["Authorization"] == f"Bearer {TOKEN}"
     payload = json.loads(body)
     assert payload == {
-        "from": SENDER, "to": [RECIPIENT], "subject": "DB Explorer sign-in code",
-        "text": f"Your DB Explorer sign-in code is: {CODE}\n",
+        "from": SENDER, "to": [RECIPIENT], "subject": "Sign-in code", "text": CODE,
     }
     response.read.assert_not_called()
+
+
+@pytest.mark.parametrize("credential_file", [0o600, 0o400], indirect=True)
+@pytest.mark.parametrize("result", ["202 Accepted", "307 Temporary Redirect", "422 Rejected", "tls"])
+def test_production_resend_https_over_unix_relay(
+    result, credential_file, monkeypatch, capsys, caplog,
+):
+    relay_path = "/fixture/mail.sock"
+    redirect = "https://redirect.example.test/"
+    raw_stream, tls_stream = Mock(), Mock()
+    socket_factory = Mock(return_value=raw_stream)
+    monkeypatch.setattr(socket, "socket", socket_factory)
+
+    def forbid_network(*args, **kwargs):
+        pytest.fail("Unexpected TCP or DNS access in relay mode")
+
+    monkeypatch.setattr(socket, "create_connection", forbid_network)
+    monkeypatch.setattr(socket, "getaddrinfo", forbid_network)
+
+    def wrap_socket(context, stream, *, server_hostname):
+        assert stream is raw_stream
+        assert server_hostname == "api.resend.com"
+        assert context.check_hostname and context.verify_mode == ssl.CERT_REQUIRED
+        assert context.keylog_filename is None
+        if result == "tls":
+            raise ssl.SSLCertVerificationError(DIAGNOSTIC)
+        return tls_stream
+
+    monkeypatch.setattr(ssl.SSLContext, "wrap_socket", wrap_socket)
+    tls_stream.makefile.return_value = BytesIO(
+        f"HTTP/1.1 {result}\r\nLocation: {redirect}\r\n"
+        f"Content-Length: {len(DIAGNOSTIC)}\r\n\r\n{DIAGNOSTIC}".encode("ascii"),
+    )
+    mailer = mail.build_mailer(
+        resend_settings(credential_file), relay_socket=relay_path, require_relay=True,
+    )
+
+    if result == "202 Accepted":
+        assert mailer.send_code(RECIPIENT, CODE) is None
+        assert capsys.readouterr() == ("", "")
+        assert caplog.text == ""
+    else:
+        with pytest.raises(mail.MailDeliveryError, match=r"^Resend delivery failed\.$") as error:
+            mailer.send_code(RECIPIENT, CODE)
+        assert_redacted(error, capsys, caplog, credential_file, redirect, relay_path, DIAGNOSTIC)
+
+    socket_factory.assert_called_once_with(socket.AF_UNIX, socket.SOCK_STREAM)
+    raw_stream.connect.assert_called_once_with(relay_path)
+    raw_stream.sendall.assert_not_called()
+    if result == "tls":
+        raw_stream.close.assert_called_once_with()
+        assert not tls_stream.method_calls
+        return
+
+    tls_stream.makefile.assert_called_once_with("rb")
+    tls_stream.close.assert_called_once_with()
+    request = b"".join(call.args[0] for call in tls_stream.sendall.call_args_list)
+    headers, body = request.split(b"\r\n\r\n", 1)
+    request_line, *fields = headers.split(b"\r\n")
+    assert request_line == b"POST /emails HTTP/1.1"
+    assert f"Authorization: Bearer {TOKEN}".encode() in fields
+    assert b"Host: api.resend.com" in fields
+    assert b"Content-Type: application/json" in fields
+    assert f"Content-Length: {len(body)}".encode() in fields
+    assert json.loads(body) == {
+        "from": SENDER, "to": [RECIPIENT], "subject": "Sign-in code", "text": CODE,
+    }
 
 
 @pytest.mark.parametrize("override", [
@@ -256,15 +331,66 @@ def test_rejects_inline_resend_secret_or_custom_url(override, credential_file, c
     assert_redacted(error, capsys, caplog, "redirect.example.test")
 
 
-@pytest.mark.parametrize("contents", [None, b"", b"token\nInjected: header", b"a" * 4097])
-def test_missing_or_invalid_secret_fails_before_network(contents, tmp_path, capsys, caplog):
+@pytest.mark.parametrize("contents", [None, b"", b"token\nInjected: header", b"a" * 4097, b"two words"])
+def test_missing_or_invalid_secret_fails_before_network(
+    contents, tmp_path, monkeypatch, capsys, caplog,
+):
     path = tmp_path / TOKEN
     if contents is not None:
         path.write_bytes(contents)
+        path.chmod(0o600)
+    transport = Mock()
+    monkeypatch.setattr(mail, "_tls_context", transport)
     mailer = mail.build_mailer(resend_settings(str(path)))
     with pytest.raises(mail.MailDeliveryError, match="credential file") as error:
         mailer.send_code(RECIPIENT, CODE)
+    transport.assert_not_called()
     assert_redacted(error, capsys, caplog, str(path), "Injected: header")
+
+
+@pytest.mark.parametrize("insecure", [
+    0o644, 0o640, 0o604, 0o200, 0o700, 0o4600, "owner", "symlink", "directory", "fifo",
+])
+def test_resend_rejects_insecure_credential(
+    insecure, credential_file, tmp_path, monkeypatch, capsys, caplog,
+):
+    path = Path(credential_file)
+    if isinstance(insecure, int):
+        path.chmod(insecure)
+    elif insecure == "owner":
+        monkeypatch.setattr(os, "geteuid", lambda: path.stat().st_uid + 1)
+    else:
+        path = tmp_path / "invalid-credential"
+        if insecure == "symlink":
+            path.symlink_to(credential_file)
+        elif insecure == "directory":
+            path.mkdir(mode=0o700)
+        else:
+            os.mkfifo(path, mode=0o600)
+    transport = Mock()
+    monkeypatch.setattr(mail, "_tls_context", transport)
+    mailer = mail.build_mailer(resend_settings(str(path)))
+
+    with pytest.raises(mail.MailDeliveryError, match=r"^Mail credential file is unavailable or invalid\.$") as error:
+        mailer.send_code(RECIPIENT, CODE)
+    transport.assert_not_called()
+    assert_redacted(error, capsys, caplog, str(path))
+
+
+@pytest.mark.parametrize("code", [
+    None, 123456, b"123456", "", "12345", "1234567", "12345\n", "123 45", "１２３４５６",
+    DIAGNOSTIC,
+])
+def test_resend_rejects_malformed_code_before_reading_credentials(
+    code, credential_file, monkeypatch, capsys, caplog,
+):
+    read_secret = Mock()
+    monkeypatch.setattr(mail, "_read_secret", read_secret)
+    mailer = mail.build_mailer(resend_settings(credential_file))
+    with pytest.raises(mail.MailDeliveryError, match=r"^Invalid sign-in code\.$") as error:
+        mailer.send_code(RECIPIENT, code)
+    read_secret.assert_not_called()
+    assert_redacted(error, capsys, caplog, credential_file, DIAGNOSTIC)
 
 
 @pytest.mark.parametrize("recipient", [

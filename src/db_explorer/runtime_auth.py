@@ -47,7 +47,8 @@ def mail_queue(store, mailer):
         while (item := pending.get()) is not None:
             email, code = item
             try:
-                mailer.send_code(email, code)
+                if store.can_deliver_code(email, code):
+                    mailer.send_code(email, code)
             except Exception:
                 store.delivery_failed(email, code)
             finally:
@@ -201,12 +202,17 @@ def configured_auth(config_path, state_path, *, connector=None, mail_relay=None,
     if not mail:
         yield AuthAPI()
         return
+    approved_users = config.get('approved_user_emails')
+    if ((isinstance(mail, dict) and mail.get('provider') == 'resend') or 'approved_user_emails' in config):
+        if type(approved_users) is not list:
+            raise ValueError('An explicit approved_user_emails list is required')
     if not state_path:
         raise ValueError('configured authentication requires a state directory')
     state = Path(state_path)
     if not state.is_dir() or state.stat().st_uid != os.geteuid() or state.stat().st_mode & 0o077:
         raise ValueError('authentication must use a private installation state directory')
-    store = AuthStore(state / 'auth.sqlite3', admin_email=config['admin_email'], secret=_secret(state))
+    store = AuthStore(state / 'auth.sqlite3', admin_email=config['admin_email'], secret=_secret(state),
+                      approved_user_emails=approved_users)
     slack_users = None
     if 'slack_workspace_id' in config:
         from db_explorer.slack_registry import SlackRegistry

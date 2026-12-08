@@ -99,12 +99,21 @@ def _ip_prefix(ip: str) -> str:
 class AuthStore:
     """SQLite-backed auth state. The configured mailbox is the sole administrator."""
 
-    def __init__(self, path: Path, *, admin_email: str, secret: bytes, clock=time.time):
+    def __init__(self, path: Path, *, admin_email: str, secret: bytes, clock=time.time,
+                 approved_user_emails: list[str] | None = None):
         self._admin_email = _email(admin_email)
         if not self._admin_email:
             raise ValueError("A valid administrator email is required.")
         if not isinstance(secret, bytes) or not secret:
             raise ValueError("An authentication secret is required.")
+        self._approved_users = None
+        if approved_user_emails is not None:
+            if type(approved_user_emails) is not list or len(approved_user_emails) > 256:
+                raise ValueError("Invalid approved user email list.")
+            approved = frozenset(map(_email, approved_user_emails))
+            if "" in approved or self._admin_email in approved or len(approved) != len(approved_user_emails):
+                raise ValueError("Invalid approved user email list.")
+            self._approved_users = approved
         self._path = path
         self._secret = secret
         self._clock = clock
@@ -150,6 +159,8 @@ class AuthStore:
     def _account_role(self, db: sqlite3.Connection, email: str) -> str | None:
         row = db.execute("SELECT role, status FROM accounts WHERE email = ?", (email,)).fetchone()
         expected = "admin" if email == self._admin_email else "user"
+        if expected == "user" and self._approved_users is not None and email not in self._approved_users:
+            return None
         if row and row["status"] == "active" and row["role"] == expected:
             return expected
         return None
@@ -226,6 +237,14 @@ class AuthStore:
             remaining = _REQUEST_MIN_SECONDS - (time.monotonic() - started)
             if remaining > 0:
                 time.sleep(remaining)
+
+    def can_deliver_code(self, email: str, code: str) -> bool:
+        """Drop revoked, expired, used or superseded jobs before sending to the provider."""
+        with self._transaction() as db:
+            row = db.execute("SELECT salt, digest, expires FROM codes WHERE email = ?", (email,)).fetchone()
+            return bool(row and row['expires'] > self._clock() and self._account_role(db, email)
+                        and hmac.compare_digest(self._code_digest(email, row['salt'], code, deliverable=True),
+                                                row['digest']))
 
     def delivery_failed(self, email: str, code: str) -> None:
         """Invalidate only the queued challenge that failed, not a later resend."""
@@ -350,6 +369,8 @@ class AuthStore:
                 raise ValueError("A valid user email is required.")
             if email == self._admin_email:
                 raise ValueError("The administrator is managed through installation settings.")
+            if action in ("add", "enable") and self._approved_users is not None and email not in self._approved_users:
+                raise ValueError("User email is outside installation approval.")
             if action == "add":
                 change = db.execute(
                     """
