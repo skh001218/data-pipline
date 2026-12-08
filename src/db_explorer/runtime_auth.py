@@ -14,7 +14,7 @@ from db_explorer.auth import AuthStore
 from db_explorer.catalog_read import build_masks, build_reader
 from db_explorer.http_auth import AuthAPI
 from db_explorer.mail import build_mailer
-from db_explorer.mart_artifacts import MartArtifactProvider
+from db_explorer.mart_artifacts import MartArtifactProvider, read_mart_artifact
 from db_explorer.targets import TargetRegistry
 
 
@@ -86,6 +86,46 @@ def _retail_targets(registry, configured):
     return targets
 
 
+def _country_bindings(registry, configured, artifact_root):
+    if type(configured) is not list or len(configured) > 256:
+        raise ValueError('invalid Country mart bindings')
+    if not configured:
+        return {}
+    from db_explorer.country_mart_catalog import CountryInstallationReceipt
+
+    result = {}
+    required = {'connection', 'version', 'ref', 'checksum'}
+    for row in configured:
+        if type(row) is not dict or not required <= row.keys() <= required | {'lineage_artifact', 'sql_artifact'}:
+            raise ValueError('invalid Country mart binding fields')
+        target = registry.resolve(row['connection'])
+        if target in result or target.tab != 'mart' or target.engine != 'postgresql':
+            raise ValueError('Country binding requires a unique PostgreSQL mart connection')
+        version, ref, checksum = row['version'], row['ref'], row['checksum']
+        if (type(version) is not int or version <= 0
+                or ref != f'postgres:gold_retail_slack.country_daily_sales:v{version}'
+                or type(checksum) is not str or len(checksum) != 64
+                or any(char not in '0123456789abcdef' for char in checksum)):
+            raise ValueError('invalid Country publication identity')
+        comparison = None
+        for field in ('lineage_artifact', 'sql_artifact'):
+            if field in row and artifact_root is None:
+                raise ValueError('Country artifacts require an installation mount')
+        raw = read_mart_artifact(artifact_root, row['lineage_artifact']) if 'lineage_artifact' in row else None
+        if raw is not None:
+            try:
+                comparison = json.loads(raw, object_pairs_hook=_unique_fields)
+            except (UnicodeDecodeError, ValueError):
+                # Invalid evidence must not look like an authenticated raw/Silver bound cut.
+                comparison = {}
+            if not isinstance(comparison, dict):
+                comparison = {}
+        sql_bytes = read_mart_artifact(artifact_root, row['sql_artifact']) if 'sql_artifact' in row else None
+        result[target] = (CountryInstallationReceipt(version=version, ref=ref, checksum=checksum,
+                                                     comparison=comparison), sql_bytes)
+    return result
+
+
 def _query_options(registry, configured, configured_masks):
     """Only explicitly enabled, bounded mart targets may reach their adapter."""
     if (type(configured) is not list or len(configured) > 256 or
@@ -151,8 +191,11 @@ def configured_auth(config_path, state_path, *, connector=None, mail_relay=None,
         history = DDLHistoryProvider(registry, ddl_root, definitions)
     mask_rules = config.get('masks', [])
     retail_targets = _retail_targets(registry, config.get('retail_mart_connections', []))
+    country_bindings = _country_bindings(registry, config.get('country_mart_connections', []), artifact_root)
+    if set(country_bindings).intersection(retail_targets):
+        raise ValueError('Country and Retail archive catalogs require distinct connection IDs')
     query_options = _query_options(registry, config.get('query_connections', []), mask_rules)
-    if query_options and any(query_options['query_targets'](target) for target in retail_targets):
+    if query_options and any(query_options['query_targets'](target) for target in retail_targets.union(country_bindings)):
         raise ValueError('Retail mart connections cannot enable the SQL query pane')
     mail = config.get('mail')
     if not mail:
@@ -190,7 +233,7 @@ def configured_auth(config_path, state_path, *, connector=None, mail_relay=None,
             source_admin = SourceAdmin(registry, collection_connector, store=version_store, load_root=load_root)
             current_scope = version_store.operational_scope
         reader = build_reader(registry, mask_rules, provider, ddl_history=history, current_scope=current_scope,
-                              retail_targets=retail_targets)
+                              retail_targets=retail_targets, country_bindings=country_bindings)
         admission = (Admission(store, registry, connector, reader, current_scope=current_scope, **query_options)
                      if connector is not None else None)
         api = AuthAPI(store, enqueue, registry.admin_connections(), admission, slack_users=slack_users,

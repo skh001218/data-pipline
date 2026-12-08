@@ -86,9 +86,10 @@ def _scoped_object(pg, connection, op, object_id, tables):
 
 
 def build_reader(registry, configured_masks, artifacts=None, *, ddl_history=None, current_scope=None,
-                 retail_targets=frozenset()):
+                 retail_targets=frozenset(), country_bindings=None):
     """Apply the same live source callback as admission when source-only mode is enabled."""
     masks = build_masks(registry, configured_masks)
+    country_bindings = country_bindings or {}
 
     def read(target, handle, op, args):
         from db_explorer.postgres import PostgresConnectionError
@@ -162,6 +163,15 @@ def build_reader(registry, configured_masks, artifacts=None, *, ddl_history=None
                 options = _PREVIEW_OPTIONS if op == 'batch.preview' else set()
             if not minimum <= args.keys() <= minimum | options or not _valid_strings({key: args[key] for key in required}):
                 raise Rejected('invalid_request')
+            if target in country_bindings:
+                from db_explorer.country_mart_catalog import CountryMartCatalog
+
+                # Installed publication evidence provides metadata only; no arbitrary or preview SQL.
+                if op not in {'batch.list', 'batch.overview', 'batch.build_sql', 'batch.lineage'}:
+                    return {'status': 'unsupported'}
+                receipt, sql_bytes = country_bindings[target]
+                catalog = CountryMartCatalog(handle.connection, receipt=receipt, sql_bytes=sql_bytes)
+                return getattr(catalog, _BATCH[op])(**args)
             if target in retail_targets:
                 from db_explorer.retail_mart_catalog import RETAIL_SERVING_SCHEMA, RetailMartCatalog
 

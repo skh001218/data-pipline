@@ -194,6 +194,7 @@ def verify(stage, *, realtime):
     verify_ddl = os.environ.get('DBX_VERIFY_TABLE_DDL') == '1'
     verify_query = os.environ.get('DBX_VERIFY_BATCH_QUERY') == '1'
     verify_rt_query = realtime and os.environ.get('DBX_VERIFY_REALTIME_QUERY') == '1'
+    verify_country = os.environ.get('DBX_VERIFY_COUNTRY') == '1'
     cert, key = tls_fixture(stage, 'pg')
     artifacts = stage / 'artifacts'
     artifacts.mkdir(mode=0o755)
@@ -243,6 +244,35 @@ marts:
                    {'id': 'batch', 'name': 'Batch fixture', 'engine': 'postgresql', 'tab': 'mart', 'host': 'pg',
                     'port': 5432, 'database': 'postgres', 'tls': 'verify-full'}]
     pins = {'db-source': network + '.51', 'db-batch': network + '.51', 'mail': network + '.52'}
+    country_bindings = []
+    country_sql = '\nSELECT 42 AS synthetic_value\n'
+    country_ref = 'postgres:gold_retail_slack.country_daily_sales:v1'
+    country_checksum = sha256(b'isolated synthetic country output').hexdigest()
+    country_pin = {}
+    if verify_country:
+        country_pin = {
+            'relation': 'retail_gold_work.silver', 'relation_oid': '123', 'upstream_version': 1,
+            'generation': 'airflow:' + 'a' * 64, 'binding_id': 'b' * 64, 'boundary': 'c' * 64,
+            'pin_sha256': 'd' * 64, 'bronze': {'baseline_id': 1234, 'item': {'snapshot': None}, 'iceberg': {
+                'baseline': {'table': 'bronze.online_retail_ii_snapshot'},
+                'entity': {'table': 'bronze.online_retail_ii_customer_changes'},
+                'item': {'table': 'bronze.retail_order_items_events'},
+            }},
+        }
+        comparison = {'status': 'matched_operating_raw_oracle_to_pinned_operating_silver',
+                      'raw': {'pin': {'relation': 'retail.order_items'}}, 'silver': country_pin,
+                      'row_fingerprints_match_certified_cut': ['order_items']}
+        for name, text in (('country.sql', country_sql), ('country.json', json.dumps(comparison))):
+            path = artifacts / name
+            path.write_text(text)
+            path.chmod(0o444)
+        for identifier, name in (('country', 'Country fixture'), ('country-no-sql', 'Country fixture without SQL')):
+            connections.append(dict(id=identifier, name=name, engine='postgresql', tab='mart', host='pg',
+                                    port=5432, database='postgres', tls='verify-full'))
+            pins['db-' + identifier] = pins['db-source']
+            country_bindings.append(dict(connection=identifier, version=1, ref=country_ref,
+                                         checksum=country_checksum, lineage_artifact='country.json'))
+        country_bindings[0]['sql_artifact'] = 'country.sql'
     if realtime:
         connections.append({'id': 'realtime', 'name': 'Realtime fixture', 'engine': 'clickhouse', 'tab': 'mart',
                             'host': 'clickhouse-fixture', 'port': 8123, 'database': 'rt', 'tls': 'disable'})
@@ -254,7 +284,7 @@ marts:
                   {'connection': 'batch', 'schema': 'b5_fixture', 'table': 'gold', 'columns': ['amount_minor_sum']}]
                  + ([{'connection': 'realtime', 'schema': 'rt', 'table': 'events_1m', 'columns': ['result']}]
                     if verify_rt_query else []),
-        'table_ddl_history': ddl_bindings,
+        'table_ddl_history': ddl_bindings, 'country_mart_connections': country_bindings,
         'query_connections': (['batch'] if verify_query else []) + (['realtime'] if verify_rt_query else []),
         'mart_artifacts': [{'connection': 'batch', 'binding_id': 'fixture-binding', 'mart_id': 'fixture-mart',
                             'source_config': 'source.yaml', 'approved_sql': 'approved.sql'},
@@ -357,6 +387,20 @@ marts:
             GRANT SELECT ON ALL TABLES IN SCHEMA ctl TO fixture_reader;
             {b5_rows}
         """)
+        if verify_country:
+            binding_json = json.dumps({'silver_pin': country_pin,
+                                       'execution_sql_sha256': sha256(country_sql.encode()).hexdigest()})
+            compose('exec', '-T', 'pg', 'psql', '-U', 'postgres', '-v', 'ON_ERROR_STOP=1', payload=f"""
+                CREATE SCHEMA gold_retail_slack;
+                CREATE TABLE gold_retail_slack.country_daily_head (singleton boolean, version bigint);
+                CREATE TABLE gold_retail_slack.country_daily_publication (version bigint, ref text, checksum text, source_binding jsonb);
+                INSERT INTO gold_retail_slack.country_daily_head VALUES (true, 1);
+                INSERT INTO gold_retail_slack.country_daily_publication VALUES
+                    (1, '{country_ref}', '{country_checksum}', $binding${binding_json}$binding$::jsonb);
+                CREATE VIEW gold_retail_slack.country_daily_sales AS SELECT generate_series(1, 3) AS fixture_value;
+                GRANT USAGE ON SCHEMA gold_retail_slack TO fixture_reader;
+                GRANT SELECT ON ALL TABLES IN SCHEMA gold_retail_slack TO fixture_reader;
+            """)
         if verify_source:
             compose('exec', '-T', 'pg', 'psql', '-U', 'postgres', '-v', 'ON_ERROR_STOP=1', payload=f"""
                 GRANT TEMP ON DATABASE postgres TO PUBLIC;
@@ -397,6 +441,15 @@ marts:
         a = login_fixture_user(stage, admin, ADMIN)
         assert admin('/api/admin/users', {'email': READER, 'action': 'add'}, a)[0] == 200
         r = login_fixture_user(stage, reader, READER)
+        if verify_country:
+            browser = os.environ['DBX_VERIFY_BROWSER_PYTHON']
+            count = int(compose('exec', '-T', 'pg', 'psql', '-U', 'postgres', '-At', '-c',
+                                'SELECT count(*) FROM gold_retail_slack.country_daily_sales').stdout.strip())
+            assert count == 3
+            subprocess.run([browser, '-B', str(ROOT / 'db_explorer/verify_country_browser.py'), str(cert)],
+                           input=json.dumps({'url': url, 'password': secret, 'sql': country_sql, 'count': count,
+                                             'cookies': {cookie.name: cookie.value for cookie in reader_cookies}}),
+                           text=True, check=True, timeout=75)
         if verify_source:
             browser = os.environ['DBX_VERIFY_BROWSER_PYTHON']
             source_count = int(compose('exec', '-T', 'pg', 'psql', '-U', 'postgres', '-At', '-c',

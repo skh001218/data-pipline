@@ -118,3 +118,17 @@ class MartArtifactProvider:
                 return result
         except OSError:
             return {}
+
+
+def read_mart_artifact(root: str | os.PathLike[str], path: str) -> bytes | None:
+    """Read one installer-selected artifact with the same mount and size boundary."""
+    absolute = os.fspath(root)
+    if not isinstance(absolute, str) or not absolute.startswith('/'):
+        raise ValueError('artifact root must be a dedicated absolute directory')
+    parts = _relative_parts(path)
+    root_parts = _relative_parts(absolute[1:])
+    try:
+        with _directory(root_parts) as fd:
+            return _read(fd, parts, _MAX_ARTIFACT_BYTES)
+    except OSError:
+        return None
