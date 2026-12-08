@@ -142,6 +142,48 @@ def retry(action):
     raise RuntimeError('fixture readiness timed out')
 
 
+def tls_fixture(stage, *hosts):
+    names = ','.join(['DNS:localhost', 'IP:127.0.0.1', 'DNS:sink', *(f'DNS:{host}' for host in hosts)])
+    cert, key = stage / 'cert.pem', stage / 'key.pem'
+    subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+                    '-subj', '/CN=localhost', '-addext', 'subjectAltName=' + names,
+                    '-keyout', str(key), '-out', str(cert)], check=True, capture_output=True)
+    key.chmod(0o444)  # Only the fixture-specific read-only mounts can traverse this private directory.
+    stage.joinpath('mail').mkdir(mode=0o755)
+    stage.joinpath('capture').mkdir(mode=0o700)
+    return cert, key
+
+
+def https_fixture_client(url, cert):
+    context = ssl.create_default_context(cafile=str(cert))
+    def client():
+        jar = http.cookiejar.CookieJar()
+        opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=context),
+                                              urllib.request.HTTPCookieProcessor(jar))
+        def request(path, body=None, csrf=''):
+            request = urllib.request.Request(url + path, None if body is None else json.dumps(body).encode(),
+                                             headers={'Content-Type': 'application/json', 'X-CSRF-Token': csrf})
+            try:
+                response = opener.open(request, timeout=14)
+            except urllib.error.HTTPError as error:
+                response = error
+            with response:
+                return response.status, json.load(response)
+        return request, jar
+
+    return client
+
+
+def login_fixture_user(stage, request, email):
+    csrf = request('/api/session')[1]['csrf']
+    assert request('/api/auth/request', {'email': email}, csrf)[0] == 202
+    # Read only the in-memory-equivalent private fixture capture; never print codes.
+    code = retry(lambda: stage.joinpath('capture', email).read_text())
+    status, value = request('/api/auth/verify', {'email': email, 'code': code}, csrf)
+    assert status == 200
+    return value['csrf']
+
+
 def verify(stage, *, realtime):
     sys.path.insert(0, str(ROOT / 'src'))
     # Direct-script execution resolves this sibling fixture from sys.path[0].
@@ -152,13 +194,7 @@ def verify(stage, *, realtime):
     verify_ddl = os.environ.get('DBX_VERIFY_TABLE_DDL') == '1'
     verify_query = os.environ.get('DBX_VERIFY_BATCH_QUERY') == '1'
     verify_rt_query = realtime and os.environ.get('DBX_VERIFY_REALTIME_QUERY') == '1'
-    cert, key = stage / 'cert.pem', stage / 'key.pem'
-    subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
-                    '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost,IP:127.0.0.1,DNS:pg,DNS:sink',
-                    '-keyout', str(key), '-out', str(cert)], check=True, capture_output=True)
-    key.chmod(0o444)  # Only the fixture-specific read-only mounts can traverse this private directory.
-    stage.joinpath('mail').mkdir(mode=0o755)
-    stage.joinpath('capture').mkdir(mode=0o700)
+    cert, key = tls_fixture(stage, 'pg')
     artifacts = stage / 'artifacts'
     artifacts.mkdir(mode=0o755)
     source = f'''source_id: fixture-source
@@ -353,35 +389,13 @@ marts:
             GRANT INSERT ON rt.sample TO fixture_writer;
         """)
         url = 'https://' + compose('port', 'ingress', '8443').stdout.strip()
-        context = ssl.create_default_context(cafile=str(cert))
-        def client():
-            jar = http.cookiejar.CookieJar()
-            opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=context),
-                                                  urllib.request.HTTPCookieProcessor(jar))
-            def request(path, body=None, csrf=''):
-                request = urllib.request.Request(url + path, None if body is None else json.dumps(body).encode(),
-                                                 headers={'Content-Type': 'application/json', 'X-CSRF-Token': csrf})
-                try:
-                    response = opener.open(request, timeout=14)
-                except urllib.error.HTTPError as error:
-                    response = error
-                with response:
-                    return response.status, json.load(response)
-            return request, jar
+        client = https_fixture_client(url, cert)
         admin, admin_cookies = client()
         reader, reader_cookies = client()
         assert retry(lambda: admin('/healthz')) == (200, {'status': 'ok'})
-        def login(request, email):
-            csrf = request('/api/session')[1]['csrf']
-            assert request('/api/auth/request', {'email': email}, csrf)[0] == 202
-            # Read only the in-memory-equivalent private fixture capture; never print codes.
-            code = retry(lambda: stage.joinpath('capture', email).read_text())
-            status, value = request('/api/auth/verify', {'email': email, 'code': code}, csrf)
-            assert status == 200
-            return value['csrf']
-        a = login(admin, ADMIN)
+        a = login_fixture_user(stage, admin, ADMIN)
         assert admin('/api/admin/users', {'email': READER, 'action': 'add'}, a)[0] == 200
-        r = login(reader, READER)
+        r = login_fixture_user(stage, reader, READER)
         if verify_source:
             browser = os.environ['DBX_VERIFY_BROWSER_PYTHON']
             source_count = int(compose('exec', '-T', 'pg', 'psql', '-U', 'postgres', '-At', '-c',

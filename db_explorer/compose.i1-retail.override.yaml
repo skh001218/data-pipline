@@ -1,0 +1,36 @@
+# Merge after Explorer, I1 storage and I1 realtime in the same Compose project.
+# The installer pins these addresses in DB_EXPLORER_PINS_FILE by connection ID.
+services:
+  ingress:
+    ports: !reset []
+
+  egress:
+    networks: !override
+      databases: {}
+
+  clickhouse-fixture: !reset null
+
+  # Retain the upstreams' existing default-network path for batch and realtime.
+  elp-ops-db:
+    ports: !reset []
+    networks:
+      default: {}
+      databases:
+        ipv4_address: "${I1_DBX_OPS_IP:?set the Explorer network IPv4 address of elp-ops-db}"
+
+  elp-mart-db:
+    ports: !reset []
+    networks:
+      default: {}
+      databases:
+        ipv4_address: "${I1_DBX_MART_IP:?set the Explorer network IPv4 address of elp-mart-db}"
+
+  clickhouse:
+    ports: !reset []
+    networks:
+      default: {}
+      databases:
+        ipv4_address: "${I1_DBX_CLICKHOUSE_IP:?set the Explorer network IPv4 address of clickhouse}"
+
+volumes:
+  clickhouse-fixture-state: !reset null

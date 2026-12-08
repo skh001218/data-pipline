@@ -76,6 +76,16 @@ def _unique_fields(pairs):
     return fields
 
 
+def _retail_targets(registry, configured):
+    if (type(configured) is not list or len(configured) > 256 or
+            any(type(key) is not str for key in configured) or len(set(configured)) != len(configured)):
+        raise ValueError('invalid Retail mart connection list')
+    targets = frozenset(registry.resolve(key) for key in configured)
+    if any(target.tab != 'mart' or target.engine != 'postgresql' for target in targets):
+        raise ValueError('Retail mart connection must be a PostgreSQL mart')
+    return targets
+
+
 def _query_options(registry, configured, configured_masks):
     """Only explicitly enabled, bounded mart targets may reach their adapter."""
     if (type(configured) is not list or len(configured) > 256 or
@@ -140,7 +150,10 @@ def configured_auth(config_path, state_path, *, connector=None, mail_relay=None,
 
         history = DDLHistoryProvider(registry, ddl_root, definitions)
     mask_rules = config.get('masks', [])
+    retail_targets = _retail_targets(registry, config.get('retail_mart_connections', []))
     query_options = _query_options(registry, config.get('query_connections', []), mask_rules)
+    if query_options and any(query_options['query_targets'](target) for target in retail_targets):
+        raise ValueError('Retail mart connections cannot enable the SQL query pane')
     mail = config.get('mail')
     if not mail:
         yield AuthAPI()
@@ -176,7 +189,8 @@ def configured_auth(config_path, state_path, *, connector=None, mail_relay=None,
                 raise ValueError('source loads require a private directory')
             source_admin = SourceAdmin(registry, collection_connector, store=version_store, load_root=load_root)
             current_scope = version_store.operational_scope
-        reader = build_reader(registry, mask_rules, provider, ddl_history=history, current_scope=current_scope)
+        reader = build_reader(registry, mask_rules, provider, ddl_history=history, current_scope=current_scope,
+                              retail_targets=retail_targets)
         admission = (Admission(store, registry, connector, reader, current_scope=current_scope, **query_options)
                      if connector is not None else None)
         api = AuthAPI(store, enqueue, registry.admin_connections(), admission, slack_users=slack_users,

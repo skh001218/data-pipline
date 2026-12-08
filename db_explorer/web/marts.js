@@ -67,6 +67,8 @@
     ["silver_receipt_integrity", "Silver 실행 영수증을 검증할 수 없습니다."],
     ["query_failed", "실시간 창 조회에 실패했습니다."],
     ["invalid_window_data", "실시간 창 데이터가 유효하지 않습니다."],
+    ["count_query_failed", "실시간 마트의 행 수 조회에 실패했습니다."],
+    ["invalid_count_data", "실시간 마트의 행 수가 유효하지 않습니다."],
     ["masked_window_metadata", "설치 설정에서 창 상태 또는 시각을 가렸습니다."],
     ["unknown_mart", "등록된 실시간 마트를 찾을 수 없습니다."],
   ]);
@@ -588,17 +590,6 @@
     let page = { ...key, offset: 0, search: "" };
     let attempt = page;
     let pageSize = previewDefault;
-    if (!expert && kind === "rt") {
-      read(context, "rt.latest", key, signal).then((data) => {
-        const states = data.latest?.map((window) => windowStates.get(window.status));
-        publication.textContent = states?.length
-          ? `${states.join(" / ")} · 기준 시각 ${timestamp(data.latest_window_start)}`
-          : `기준 시각 · ${outcome(data)}`;
-      }).catch((error) => {
-        if (!signal.aborted) showReadError(context, publication, error);
-      });
-    }
-
     function updateControls() {
       previewOptions(sort, visible, "지정 안 함");
       for (const select of filters.querySelectorAll("select")) previewOptions(select, visible, "열 선택");
@@ -710,7 +701,26 @@
       }
     }
 
-    return load(page);
+    const firstPage = load(page);
+    if (!expert && kind === "rt") {
+      // Preview and metadata use the same exclusive database lease.
+      firstPage.then(() => {
+        if (signal.aborted) return null;
+        return read(context, "rt.latest", key, signal);
+      }).then((data) => {
+        if (!data || signal.aborted) return;
+        const states = data.latest?.map((window) => windowStates.get(window.status));
+        const windowSummary = states?.length
+          ? `${states.join(" / ")} · 기준 시각 ${timestamp(data.latest_window_start)}`
+          : `기준 시각 · ${outcome(data)}`;
+        publication.textContent = data.row_count
+          ? `정확한 행 수 ${realtimeRowCount(data.row_count)} · ${windowSummary}`
+          : windowSummary;
+      }).catch((error) => {
+        if (!signal.aborted) showReadError(context, publication, error);
+      });
+    }
+    return firstPage;
   }
 
   function codeBlock(text, sql = false) {
@@ -874,7 +884,15 @@
 
   const windowStates = new Map([["provisional", "잠정"], ["final", "확정"]]);
 
+  function realtimeRowCount(count) {
+    if (count?.status === "ok" && typeof count.value === "string" && /^[0-9]{1,20}$/.test(count.value)) {
+      return `${countFormat.format(BigInt(count.value))}행`;
+    }
+    return outcome(count);
+  }
+
   function showRealtime(root, data) {
+    if (data.row_count) root.append(fields([["정확한 행 수", realtimeRowCount(data.row_count)]]));
     const rules = data.rules;
     if (rules) {
       root.append(element("h4", "집계 규칙"), fields([

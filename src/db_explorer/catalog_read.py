@@ -85,7 +85,8 @@ def _scoped_object(pg, connection, op, object_id, tables):
         raise PostgresConnectionError(_failure_reason(error, opening=False)) from None
 
 
-def build_reader(registry, configured_masks, artifacts=None, *, ddl_history=None, current_scope=None):
+def build_reader(registry, configured_masks, artifacts=None, *, ddl_history=None, current_scope=None,
+                 retail_targets=frozenset()):
     """Apply the same live source callback as admission when source-only mode is enabled."""
     masks = build_masks(registry, configured_masks)
 
@@ -161,6 +162,19 @@ def build_reader(registry, configured_masks, artifacts=None, *, ddl_history=None
                 options = _PREVIEW_OPTIONS if op == 'batch.preview' else set()
             if not minimum <= args.keys() <= minimum | options or not _valid_strings({key: args[key] for key in required}):
                 raise Rejected('invalid_request')
+            if target in retail_targets:
+                from db_explorer.retail_mart_catalog import RETAIL_SERVING_SCHEMA, RetailMartCatalog
+
+                if op not in {'batch.list', 'batch.overview', 'batch.simple_preview'}:
+                    return {'status': 'unsupported'}
+                catalog = RetailMartCatalog(handle.connection)
+                if op == 'batch.simple_preview':
+                    relation = (RETAIL_SERVING_SCHEMA, args['mart_id'])
+                    args = {**args, 'masked_columns': masks.get(target.id, {}).get(relation, ())}
+                try:
+                    return getattr(catalog, _BATCH[op])(**args)
+                except CatalogRequestError as error:
+                    raise Rejected(error.reason) from None
             catalog = BatchMartCatalog(handle.connection)
             if op == 'batch.method' and artifacts is not None:
                 return catalog.method(**args, **artifacts(target.id, args['binding_id'], args['mart_id']))

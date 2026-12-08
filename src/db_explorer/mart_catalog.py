@@ -6,12 +6,13 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import re
+from time import monotonic
 
 import psycopg
 from psycopg import sql
 from psycopg.rows import dict_row
 
-from .clickhouse import ClickHouseClient, ClickHouseConnectionError
+from .clickhouse import ClickHouseClient, ClickHouseConnectionError, _QueryTimeout
 from .custom_mart_sql_evidence import CustomMartPublication, custom_mart_build_sql
 from .mart_build_sql import BuildSqlArtifacts, PublicationHead, b5_incremental_build_sql
 from .pg_catalog import DEFAULT_ROWS, MAX_ROWS, CatalogRequestError
@@ -661,6 +662,8 @@ FROM {name}
 ORDER BY window_start DESC, updated_at DESC, dimension ASC
 LIMIT 1 BY status LIMIT 3
 """ for name in REALTIME_MARTS}
+_REALTIME_COUNT_QUERIES = {name: f"SELECT count() AS row_count FROM {name}" for name in REALTIME_MARTS}
+_REALTIME_COUNT_TIMEOUT_SECONDS = 5
 _WINDOW_FIELDS = ("window_start", "window_end", "status", "updated_at", "job_version")
 _RT_COLUMNS = ("window_start", "window_end", "dimension", "result", "status",
                "updated_at", "job_version", "revision")
@@ -696,6 +699,31 @@ def _window(row):
             or status not in ("provisional", "final") or type(version) is not str):
         raise ValueError
     return dict(zip(_WINDOW_FIELDS, (start, end, status, updated, version)))
+
+
+def _realtime_row_count(client, name):
+    # Reading the serving view applies its FINAL revision selection to the count.
+    try:
+        document = client._query(_REALTIME_COUNT_QUERIES[name], monotonic() + _REALTIME_COUNT_TIMEOUT_SECONDS)
+    except _QueryTimeout:
+        return {"status": "unavailable", "reason": "timeout"}
+    except ClickHouseConnectionError:
+        return {"status": "unavailable", "reason": "count_query_failed"}
+    try:
+        if document["meta"] != [{"name": "row_count", "type": "UInt64"}]:
+            raise ValueError
+        [row] = document["data"]
+        [count] = row
+        if type(row) is not list:
+            raise ValueError
+        if type(count) is str and re.fullmatch(r"[0-9]{1,20}", count):
+            count = int(count)
+        if type(count) is not int or not 0 <= count < 2**64:
+            raise ValueError
+    except (KeyError, TypeError, ValueError):
+        return {"status": "unavailable", "reason": "invalid_count_data"}
+    # A decimal string preserves the full UInt64 range through browser JSON parsing.
+    return {"status": "ok", "value": str(count)}
 
 
 class RealtimeMartCatalog:
@@ -768,6 +796,7 @@ class RealtimeMartCatalog:
         if name == "rt.top_products_5m":
             rules["ranking"] = ("purchase_count DESC", "product_id ASC")
         return {"status": "ok" if windows else "missing", "rules": rules,
+                "row_count": _realtime_row_count(self._client, name),
                 "latest_window_start": latest,
                 "latest": [window for window in windows if window["window_start"] == latest],
                 "provisional": by_status.get("provisional"), "final": by_status.get("final")}
