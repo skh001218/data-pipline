@@ -2,6 +2,8 @@
 
 `gateway-authority.template.json` is an inert draft pinned to merged #426 at `53b61a7c3ea7941188a48e3d3ee362ce2030d8cd`. Both approval flags are `false`, the expiry is past, and the binding values are placeholders. Keep the example out of `ELP_STAGE2_AUTHORITY`.
 
+This is an opt-in historical reproduction, not a general regression or a release gate. An ordinary checkout does not include Dev's sealed overlay or the supplied source SQL. Do not bypass either input or read from production to run the test. The default test run skips this harness.
+
 ## Operating authority and preflight
 
 The authorized Dev release owner supplies the separate `stage2-snapshot-gold-preflight/gateway-authority.json` after verifying the exact registered v1 first-load receipt, approving the HTTPS Explorer reference, and obtaining independent verification of the Gold endpoint and service binding from the Gold service owner. The operating authority carries explicit approval to supersede the revoked Phase 2 and a future ISO 8601 expiry with a timezone.
@@ -24,8 +26,8 @@ Set `COMBINED_RELEASE` to the absolute path of a separate copy of the sealed Dev
 ```bash
 (
   cd -- "$COMBINED_RELEASE" &&
-  sha256sum -c SHA256SUMS &&
-  /usr/bin/python3 -IB verify.py
+  /usr/bin/python3 -IB verify.py &&
+  ./smoke.sh
 )
 ```
 
