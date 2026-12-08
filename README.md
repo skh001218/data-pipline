@@ -1,10 +1,35 @@
-# 이커머스 로그 데이터 플랫폼
+# Data-Pipline
 
-Online Retail II 거래와 REES46 앱 로그를 배치·실시간으로 처리하고, Slack에서 마트를 설계·조회하며 웹에서 게시 결과를 탐색하는 학습·포트폴리오 프로젝트입니다.
+**내 DB를 연결하면, Slack에 자연어로 요청해서 데이터 마트를 만들고 조회하는 범용 데이터 마트 서비스**입니다. 학습·포트폴리오 프로젝트로 만들고 있습니다.
+
+- 이용자는 웹에서 **자기 DB를 읽기 전용 계정으로 연결**합니다.
+- Slack에서 "카테고리별 일 매출 마트 만들어 줘"처럼 요청하면 LLM이 마트를 설계하고, 필요한 정의를 되묻고, 자동 검증한 뒤 **사람이 승인해야** 만들어 게시합니다.
+- 게시된 마트는 Slack에서 자연어로 조회(꺾은선·막대·누적 막대·히트맵·표와 요약)하고, 웹 DB Explorer에서 데이터·계보·생성 SQL을 확인합니다.
+- 특정 업종에 묶이지 않습니다. Online Retail II, REES46, 게임 예제 데이터는 **시연·검증용 예제 원천**입니다.
+
+## 누가 무엇을 하나요
+
+| 역할 | 하는 일 |
+|---|---|
+| 관리자(서비스 제공자) | 서비스를 쓸 이용자 이메일을 등록·해제합니다. DB 연결이나 이용자 데이터 열람은 하지 않습니다 |
+| 이용자(서비스를 쓰는 회사의 사람) | 이메일 인증 번호로 로그인 → 자기 DB 연결 추가 → Slack 사용자 등록 → Slack에서 마트 요청·승인·조회 → 웹에서 마트 확인 |
+
+```mermaid
+flowchart LR
+    admin["관리자 · 이용자 이메일 등록"] --> login["이용자 · 인증 번호 로그인"]
+    login --> connect["웹 · 내 DB 연결 (읽기 전용)"]
+    connect --> ingest["원천 등록 · 수집"]
+    ingest --> ask["Slack · 자연어로 마트 요청"]
+    ask --> design["LLM 설계 · 재질문 · 자동 검증"]
+    design --> approve["사람 승인 [만들기]"]
+    approve --> publish["마트 게시"]
+    publish --> query["Slack · 자연어 조회 · 차트"]
+    publish --> explore["웹 · 데이터·계보·생성 SQL"]
+```
 
 ## 현재 상태
 
-기획 v21.14와 `a18a38e` 이후 main의 변경을 기준으로 합니다. **main 반영은 운영 배포나 단계 통과를 뜻하지 않습니다.**
+기획 v22 기준입니다. **main 반영은 운영 배포나 단계 통과를 뜻하지 않습니다.**
 
 | 기능 | 반영·검증 상태 | 남은 확인 |
 |---|---|---|
@@ -17,16 +42,16 @@ Online Retail II 거래와 REES46 앱 로그를 배치·실시간으로 처리�
 
 ## 아키텍처
 
-아래는 v21.14의 통합 목표 구성입니다. 배치와 실시간 Bronze는 각자의 Iceberg 카탈로그에 저장하고, 테이블마다 쓰는 쪽을 하나로 고정합니다. 다음 날 마감 배치는 실시간 Bronze를 읽기 전용으로 읽어 확정값을 계산합니다.
+아래는 내부 데이터 처리 구성입니다(기획 v22). 그림의 운영 DB·앱 로그 자리에 이용자가 연결한 원천이 들어갑니다. 배치와 실시간 Bronze는 각자의 Iceberg 카탈로그에 저장하고, 테이블마다 쓰는 쪽을 하나로 고정합니다. 다음 날 마감 배치는 실시간 Bronze를 읽기 전용으로 읽어 확정값을 계산합니다.
 
 ```mermaid
 flowchart LR
-    ops["운영 PostgreSQL · Online Retail II"] --> ingest["Airflow · 증분 추출 / CDC"]
+    ops["이용자 운영 DB · 예: Online Retail II"] --> ingest["Airflow · 증분 추출 / CDC"]
     ingest --> batch["배치 Bronze · Iceberg SqlCatalog"]
     batch --> silver["Silver · 정제"]
     silver --> publish["dbt · 품질 검사 · 원자 게시"]
     publish --> gold["마트 PostgreSQL · Gold"]
-    logs["REES46 앱 로그"] --> bit["Fluent Bit"]
+    logs["앱 로그 · 예: REES46"] --> bit["Fluent Bit"]
     bit --> kafka["Kafka · Schema Registry"]
     kafka --> flink["Flink · 워터마크 / 체크포인트"]
     kafka --> dlq["DLQ · 거부 레코드"]
@@ -46,7 +71,7 @@ flowchart LR
     rt --> explorer
 ```
 
-2단계 최소 범용 시연은 격리 PostgreSQL 원천 → Iceberg Bronze → SQLite Silver → PostgreSQL Gold와 가짜 Slack 전송기를 사용했습니다. 합성 게임 데이터는 연결 시험용이고, 통합 MVP 원천은 Online Retail II와 REES46입니다. [통합 설치 상세](docs/plan-detail/integration.md) · [2단계 격리 시연](docs/stage2-minimal-generic-demo.md)
+2단계 최소 범용 시연은 격리 PostgreSQL 원천 → Iceberg Bronze → SQLite Silver → PostgreSQL Gold와 가짜 Slack 전송기를 사용했습니다. 예제 원천으로 Online Retail II, REES46, 게임 예제를 씁니다. [통합 설치 상세](docs/plan-detail/integration.md) · [2단계 격리 시연](docs/stage2-minimal-generic-demo.md)
 
 ## 디렉터리 안내
 
@@ -77,7 +102,7 @@ flowchart LR
 
 ## DB Explorer
 
-1. **서비스 제공자**는 발송 도메인과 Resend 키를 설정하고 `approved_user_emails`를 관리합니다. 설치 관리자는 **이용자 관리**에서 승인된 이메일을 추가하거나 삭제합니다. 설치 관리자와 등록된 승인 이용자만 이메일 인증 번호를 받을 수 있습니다. 이용자별 연결 모드의 관리자 화면은 이메일 관리용입니다.
+1. **관리자(서비스 제공자)**는 발송 도메인과 Resend 키를 설정하고, 관리자 화면의 **이용자 관리**에서 이용자 이메일을 추가하거나 삭제합니다. 관리자와 등록된 이용자만 이메일 인증 번호를 받을 수 있습니다. 관리자 화면에는 DB 연결 기능이 없습니다.
 2. **이용자**는 등록된 본인 이메일(예: `reader@example.invalid`)을 입력하고 **인증 번호 받기**를 누른 뒤, 본인 메일함의 6자리 번호로 로그인합니다. 외부 접근 게이트가 있는 설치라면 게이트 로그인과 탐색기 로그인은 별도입니다.
 3. **운영 DB** 또는 **데이터 마트 DB → 연결 추가**에서 자기 PostgreSQL을 등록합니다. 허용된 대상을 선택하거나 호스트(예: `db.example.invalid`)·포트·DB 이름을 입력하고 **접속 주소 확인 → 이 주소로 계속**을 누릅니다. 외부 주소는 인증서와 호스트 이름을 검증하는 TLS `verify-full`을 사용합니다. 사설 CA가 필요하면 PEM 파일을 선택합니다. TLS 없이 연결할 수 있는 범위는 설치에서 사전 허용한 사설 경로로 제한됩니다.
 4. 자기 읽기 전용 DB 계정과 비밀번호를 입력하고 **연결 등록**을 누릅니다. 연결은 이용자별로 저장되며 비밀번호는 서버에서 암호화합니다. 연결 등록으로 수집·첫 적재·마트 게시가 시작되거나 Slack 권한이 추가되지는 않습니다.
@@ -104,7 +129,7 @@ ORDER BY sample_id
 LIMIT 20;
 ```
 
-[이용자별 PostgreSQL 연결 설치](docs/proposals/db-explorer/user-owned-connection-install.md) · [Resend 인증 설치](docs/proposals/db-explorer/resend-otp-install.md) · [DB Explorer 기획 v3.5](docs/proposals/db-explorer/plan.md)
+[이용자별 PostgreSQL 연결 설치](docs/proposals/db-explorer/user-owned-connection-install.md) · [Resend 인증 설치](docs/proposals/db-explorer/resend-otp-install.md) · [DB Explorer 기획 v3.6](docs/proposals/db-explorer/plan.md)
 
 ## 로컬 확인
 
@@ -146,8 +171,8 @@ DB Explorer 설치와 배치·실시간 통합 기동은 각각 [탐색기 설�
 
 ## 기획과 이력
 
-- [기획 v21.14](docs/plan.md) · [상세 기획](docs/plan-detail/) · [단계와 통과 조건](docs/plan.md#5-단계와-통과-조건-요약)
+- [기획 v22](docs/plan.md) · [상세 기획](docs/plan-detail/) · [단계와 통과 조건](docs/plan.md#5-단계와-통과-조건-요약)
 - [0단계 결과](docs/stage0/report.md) · [1단계 게이트](docs/stage1/gate-result.md) · [2단계 격리 시연](docs/stage2-minimal-generic-demo.md) · [통합 설치 I1~I3](docs/plan-detail/integration.md)
 - [기획 이력](docs/history/) · [Retail 연결 예제](examples/i1-retail/README.md) · [실시간 구성](realtime/README.md)
 
-공개 원천은 **Online Retail II**와 REES46 Marketing Platform의 **eCommerce behavior data from multi category store**입니다. 원본 데이터는 별도로 확보합니다.
+예제 공개 원천은 **Online Retail II**와 REES46 Marketing Platform의 **eCommerce behavior data from multi category store**입니다. 원본 데이터는 별도로 확보합니다. 저장소 이름은 `data-pipline`입니다(옛 이름 `ecommerce-log-data-platform`).
