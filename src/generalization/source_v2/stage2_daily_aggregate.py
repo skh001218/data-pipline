@@ -1,4 +1,4 @@
-"""Build an offline daily SUM candidate from caller-verified Silver rows."""
+"""Build offline daily aggregates from caller-verified Silver rows."""
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
@@ -19,6 +19,7 @@ _INTEGER_TYPES = frozenset({"smallint", "integer", "bigint"})
 _NUMERIC_TYPE = re.compile(r"numeric(?:\([1-9][0-9]*,-?[0-9]+\))?")
 _TIMESTAMPTZ_TYPE = re.compile(r"timestamp(?:\([0-6]\))? with time zone")
 _TEXT_TYPE = re.compile(r"text|(?:character varying|varchar)(?:\([1-9][0-9]*\))?")
+_MEASURE_NAME = re.compile(r"[a-z][a-z0-9_]{0,62}", re.ASCII)
 _OFFSET_TIMESTAMP = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?"
     r"(?:Z|[+-](?:[01][0-9]|2[0-3])(?::[0-5][0-9](?::[0-5][0-9])?)?)"
@@ -27,6 +28,13 @@ _OFFSET_TIMESTAMP = re.compile(
 
 class DailyAggregateClarification(ValueError):
     """The upstream caller must resolve the aggregate bindings."""
+
+
+@dataclass(frozen=True)
+class Stage2Measure:
+    name: str
+    operation: Literal["count", "count_distinct"]
+    column: str | None = None
 
 
 @dataclass(frozen=True)
@@ -198,3 +206,119 @@ def prepare_stage2_daily_aggregate(
     if isinstance(verdict, FailedMartCandidate):
         raise ValueError(verdict.reason)
     return verdict
+
+
+def validate_stage2_count_measures(
+    columns: Mapping[str, str], measures: tuple[Stage2Measure, ...],
+) -> None:
+    """Raise DailyAggregateClarification for unresolved count measure bindings."""
+    if not isinstance(measures, tuple) or not measures:
+        raise DailyAggregateClarification("count_measures_required")
+
+    names: set[str] = set()
+    for measure in measures:
+        if (not isinstance(measure, Stage2Measure) or type(measure.name) is not str
+                or not _MEASURE_NAME.fullmatch(measure.name) or measure.name == "day"):
+            raise DailyAggregateClarification("invalid_count_measure")
+        if measure.name in names:
+            raise DailyAggregateClarification("duplicate_count_measure_name")
+        names.add(measure.name)
+
+        if type(measure.operation) is not str:
+            raise DailyAggregateClarification("unsupported_count_operation")
+        if measure.operation == "count":
+            if measure.column is not None:
+                raise DailyAggregateClarification("count_column_not_allowed")
+        elif measure.operation == "count_distinct":
+            column = measure.column
+            column_type = columns.get(column) if column is not None and _identifier(column) else None
+            if not isinstance(column_type, str) or not (
+                column_type in _INTEGER_TYPES or column_type == "date"
+                or _NUMERIC_TYPE.fullmatch(column_type) or _TEXT_TYPE.fullmatch(column_type)
+            ):
+                raise DailyAggregateClarification("registered_scalar_distinct_column_required")
+        else:
+            raise DailyAggregateClarification("unsupported_count_operation")
+
+
+def _distinct_key(value: object, column_type: str, row_number: int) -> int | Decimal | str:
+    if column_type in _INTEGER_TYPES:
+        if type(value) is int:
+            return value
+    elif column_type == "date":
+        return _iso_day(value, row_number)
+    elif _NUMERIC_TYPE.fullmatch(column_type):
+        if type(value) is int or (type(value) is Decimal and value.is_finite()):
+            return value
+    elif type(value) is str and "\x00" not in value:
+        return value
+    raise ValueError(f"row {row_number}: invalid_distinct_value")
+
+
+def prepare_stage2_daily_counts(
+    registry: RegisteredColumns,
+    relation: Relation,
+    silver_rows: Iterable[Mapping[str, object]],
+    *,
+    date_column: str,
+    measures: tuple[Stage2Measure, ...],
+    timezone: str | None = None,
+    filter_column: str | None = None,
+    filter_value: str | None = None,
+) -> tuple[tuple[str, dict[str, int]], ...]:
+    """Count filtered Silver rows by observed calendar day in ascending order.
+
+    Bindings are validated before reading rows. Each matching row requires a
+    valid non-null day. COUNT(*) counts every matching row, and COUNT(DISTINCT
+    column) omits nulls and reports zero for an observed day with only nulls.
+    """
+    columns = _registered_columns(registry, relation)
+    zone = _day_timezone(columns, date_column, timezone)
+    validate_stage2_count_measures(columns, measures)
+    _validate_filter(columns, filter_column, filter_value)
+    distinct_columns = {
+        measure.column: columns[measure.column] for measure in measures if measure.column is not None
+    }
+    if (not isinstance(silver_rows, Iterable)
+            or isinstance(silver_rows, (Mapping, str, bytes, bytearray))):
+        raise ValueError("silver_rows_iterable_required")
+
+    row_counts: dict[str, int] = {}
+    distinct_values: dict[tuple[str, str], set[int | Decimal | str]] = {}
+    for row_number, row in enumerate(silver_rows, start=1):
+        if not isinstance(row, Mapping):
+            raise ValueError(f"row {row_number}: silver_row_mapping_required")
+        if filter_column is not None:
+            if filter_column not in row:
+                raise ValueError(f"row {row_number}: filter_column_missing")
+            actual = row[filter_column]
+            if actual is None:
+                continue
+            if type(actual) is not str or "\x00" in actual:
+                raise ValueError(f"row {row_number}: invalid_text_filter_value")
+            if actual != filter_value:
+                continue
+        if date_column not in row:
+            raise ValueError(f"row {row_number}: selected_column_missing")
+        day_value = row[date_column]
+        if day_value is None:
+            raise ValueError(f"row {row_number}: selected_value_null")
+        day = _iso_day(day_value, row_number) if zone is None else _local_day(day_value, zone, row_number)
+        row_counts[day] = row_counts.get(day, 0) + 1
+        for column, column_type in distinct_columns.items():
+            if column not in row:
+                raise ValueError(f"row {row_number}: selected_column_missing")
+            value = row[column]
+            if value is not None:
+                key = _distinct_key(value, column_type, row_number)
+                distinct_values.setdefault((day, column), set()).add(key)
+
+    return tuple(
+        (day, {
+            measure.name: (
+                row_counts[day] if measure.column is None else len(distinct_values.get((day, measure.column), ()))
+            )
+            for measure in measures
+        })
+        for day in sorted(row_counts)
+    )

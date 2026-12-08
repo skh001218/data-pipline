@@ -126,13 +126,9 @@ def _filter_value(fields: dict[str, object], filter_column: str) -> str | None:
     raise Stage2SilverError("silver_payload_invalid")
 
 
-def _project(
-    fields: dict[str, object], day_column: str, amount_column: str, filter_column: str | None,
-    date_is_timestamptz: bool,
-) -> dict[str, str | int | Decimal | None]:
-    day, amount = fields.get(day_column), fields.get(amount_column)
-    if (type(day) is str
-            and (type(amount) is int or type(amount) is Decimal and amount.is_finite())):
+def _day_value(fields: dict[str, object], day_column: str, date_is_timestamptz: bool) -> str:
+    day = fields.get(day_column)
+    if type(day) is str:
         try:
             if date_is_timestamptz:
                 valid_day = (_OFFSET_TIMESTAMP.fullmatch(day) is not None
@@ -142,10 +138,30 @@ def _project(
         except ValueError:
             valid_day = False
         if valid_day:
-            row: dict[str, str | int | Decimal | None] = {day_column: day, amount_column: amount}
-            if filter_column is not None:
-                row[filter_column] = _filter_value(fields, filter_column)
-            return row
+            return day
+    raise Stage2SilverError("silver_payload_invalid")
+
+
+def _project(
+    fields: dict[str, object], day_column: str, amount_column: str, filter_column: str | None,
+    date_is_timestamptz: bool,
+) -> dict[str, str | int | Decimal | None]:
+    amount = fields.get(amount_column)
+    if not (type(amount) is int or type(amount) is Decimal and amount.is_finite()):
+        raise Stage2SilverError("silver_payload_invalid")
+    row: dict[str, str | int | Decimal | None] = {
+        day_column: _day_value(fields, day_column, date_is_timestamptz), amount_column: amount,
+    }
+    if filter_column is not None:
+        row[filter_column] = _filter_value(fields, filter_column)
+    return row
+
+
+def _distinct_value(fields: dict[str, object], column: str) -> str | int | Decimal | None:
+    value = fields.get(column)
+    if (type(value) is str or type(value) is int or type(value) is Decimal and value.is_finite()
+            or value is None and column in fields):
+        return value
     raise Stage2SilverError("silver_payload_invalid")
 
 
@@ -180,6 +196,11 @@ def _read_payloads(
         raise Stage2SilverError("silver_count_mismatch")
 
 
+def _valid_columns(columns: tuple[str, ...]) -> bool:
+    return (all(type(name) is str and name and "\x00" not in name for name in columns)
+            and len(set(columns)) == len(columns))
+
+
 def _verified_payloads(
     artifacts: FirstLoadArtifacts,
     *,
@@ -196,8 +217,7 @@ def _verified_payloads(
     if (any(type(count) is not int or not 0 <= count <= _MAX_ROWS for count in counts)
             or len(set(counts)) != 1):
         raise Stage2SilverError("silver_expected_counts_invalid")
-    if (any(type(name) is not str or not name or "\x00" in name for name in columns)
-            or len(set(columns)) != len(columns)):
+    if not _valid_columns(columns):
         raise Stage2SilverError("silver_projection_invalid")
     table = artifacts.silver_table
     match = _TABLE.fullmatch(table) if type(table) is str else None
@@ -262,6 +282,50 @@ def read_stage2_silver(
             _project(_payload_fields(payload), day_column, amount_column, filter_column, date_is_timestamptz)
             for payload in payloads
         )
+
+
+def read_stage2_silver_counts(
+    artifacts: FirstLoadArtifacts,
+    *,
+    expected_sha256: str,
+    expected_source_count: int,
+    expected_bronze_count: int,
+    expected_silver_count: int,
+    day_column: str,
+    distinct_columns: tuple[str, ...],
+    filter_column: str | None = None,
+    date_is_timestamptz: bool = False,
+) -> tuple[dict[str, str | int | Decimal | None], ...]:
+    """Read the day, optional filter and approved distinct fields in first-load order.
+
+    Pass an empty distinct tuple for count(*). A distinct field shared with the
+    day or filter retains that field's validation. Distinct nulls are preserved.
+    """
+    if (type(date_is_timestamptz) is not bool or type(distinct_columns) is not tuple
+            or not _valid_columns(distinct_columns)):
+        raise Stage2SilverError("silver_projection_invalid")
+    columns = (day_column,) if filter_column is None else (day_column, filter_column)
+    extra_columns = tuple(column for column in distinct_columns if column not in columns)
+    rows: list[dict[str, str | int | Decimal | None]] = []
+    with closing(_verified_payloads(
+        artifacts,
+        expected_sha256=expected_sha256,
+        expected_source_count=expected_source_count,
+        expected_bronze_count=expected_bronze_count,
+        expected_silver_count=expected_silver_count,
+        columns=columns + extra_columns,
+    )) as payloads:
+        for payload in payloads:
+            fields = _payload_fields(payload)
+            row: dict[str, str | int | Decimal | None] = {
+                day_column: _day_value(fields, day_column, date_is_timestamptz),
+            }
+            if filter_column is not None:
+                row[filter_column] = _filter_value(fields, filter_column)
+            for column in extra_columns:
+                row[column] = _distinct_value(fields, column)
+            rows.append(row)
+    return tuple(rows)
 
 
 def read_stage2_filter_choices(
