@@ -51,11 +51,14 @@ class PendingConfirmations[T]:
             token: entry for token, entry in self._pending.items() if now < entry.expires_at
         }
 
-    def issue(self, context: tuple[str, str], value: T) -> str:
+    def issue(self, context: tuple[str, str], value: T, *, replace_context: bool = False) -> str:
         token = token_urlsafe(24)
         with self._lock:
             now = self._clock()
             self._prune(now)
+            if replace_context:
+                # A revised human preview supersedes unconsumed cards in this context only.
+                self._pending = {key: entry for key, entry in self._pending.items() if entry.context != context}
             if len(self._pending) >= self._max_pending:
                 self._pending.pop(next(iter(self._pending)))
             self._pending[token] = Pending(context, now + self._ttl, value)
