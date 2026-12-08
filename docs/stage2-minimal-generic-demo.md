@@ -43,4 +43,9 @@
 - 독립 정답 SQL: `SELECT (purchased_at AT TIME ZONE 'Asia/Seoul')::date AS day, SUM(paid_amount) FROM game_demo.purchases WHERE payment_status = 'COMPLETED' GROUP BY 1 ORDER BY 1;`. 취소·환불은 제외하고, 합계는 47,300이다.
 - 제공 원본을 재현하려면 격리 테스트 환경에서 `STAGE2_GAME_SOURCE_SQL=/absolute/path/game_source_tables-postgres.sql .venv/bin/python -m pytest -q tests/test_stage2_game_source_e2e.py`를 사용한다. 이 SQL을 운영 DB에 쓰는 주체는 사용자이며, 시연 시험 코드는 운영 DB에 연결하지 않는다.
 - 격리 PostgreSQL 18.7에서 제공 SQL의 원천 정답 시험과 등록 → Bronze/Silver → 승인 → Gold/등록 → [보기] 종단 시험이 통과했다. 일별 값은 11/01 6,600, 11/02 11,000, 11/03 2,200, 11/08 5,500, 11/09 11,000, 11/10 11,000으로 원천 독립 SQL·Gold·격리 Slack 전송값이 모두 같았다. 기존 714건을 포함해 관련 회귀 795건이 통과했다.
-- 사용자 수 `COUNT(DISTINCT ...)`와 추가 마트는 첫 시연을 막지 않도록 후속 범위로 둔다.
+
+## 후속 범용 일별 카운트
+
+- `Stage2Measure(name, "count")`는 행 전체를 세며 열을 받지 않는다(`COUNT(*)`). `Stage2Measure(name, "count_distinct", column)`은 등록되고 승인된 열에서 날짜별 `NULL`을 빼고 중복을 제거한다. `COUNT(DISTINCT)`는 날짜별 원래 행에서 계산하며 다른 날짜의 값과 더해 기간 순 사용자를 만들지 않는다.
+- 카드에 이름·방식·실행 열을 표시하도록 `Stage2CreateCard.measures`를 제공한다. 승인된 열만 검증된 Silver에서 읽고, Gold에는 날짜별 카운트만 저장한다. 모델에는 실제 식별자와 집계 결과를 보내지 않는다.
+- 카운트용 신규 Gold의 `measure_names`는 `Stage2Service`의 측정값과 순서가 같아야 한다. 기존 SUM 스키마를 변경하거나 자동 이관하지 않는다. 같은 기존 `gold_<source_id>`에 카운트 계약으로 재프로비저닝하지 않는다. 합계와 결제자 수는 이 수락 시험에서 별도의 격리 게시 대상으로 검증한다. 운영 후보 #426은 이 기능으로 자동 교체하지 않는다.

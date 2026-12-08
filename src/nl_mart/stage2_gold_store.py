@@ -1,4 +1,4 @@
-"""Service-only PostgreSQL publication and explicit registration for one daily SUM mart."""
+"""Service-only PostgreSQL publication and registration for a daily mart."""
 
 import json
 import re
@@ -11,6 +11,7 @@ from hashlib import sha256
 from uuid import uuid4
 
 from psycopg import Connection, IsolationLevel, sql
+from psycopg.errors import UndefinedColumn
 from psycopg.pq import TransactionStatus
 from psycopg.rows import tuple_row
 
@@ -20,6 +21,8 @@ from .stage2_publication_binding import PublicationEnrollment
 
 type Connect = Callable[[], Connection]
 type BeforeCommit = Callable[[], bool | None]
+type TotalRow = tuple[str | date, int | Decimal]
+type CountRow = tuple[str, dict[str, int]]
 
 _METRIC_ID = re.compile(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -49,6 +52,7 @@ class _Destination:
     enrollment: PublicationEnrollment
     target: MartTarget
     metric_id: str
+    measure_names: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if (type(self.enrollment) is not PublicationEnrollment or type(self.target) is not MartTarget
@@ -56,22 +60,42 @@ class _Destination:
                 or not _exact_text(self.target.name)
                 or type(self.metric_id) is not str or not _METRIC_ID.fullmatch(self.metric_id)):
             raise ValueError("Expected a trusted enrollment and its fixed mart and metric.")
+        names = self.measure_names
+        if (type(names) is not tuple or any(not _exact_text(name) or name == "day" for name in names)
+                or len(set(names)) != len(names)):
+            raise ValueError("Expected distinct measurement names that do not collide with day.")
 
     @property
     def binding(self) -> tuple[str, str, str]:
         return self.target.source_id, self.target.name, self.metric_id
 
     @property
+    def scope(self) -> str:
+        scope = "s.singleton AND s.source_id = %s AND s.mart_name = %s AND s.metric_id = %s"
+        if self.measure_names:
+            return scope + " AND s.measure_names = %s::text[]"
+        # The legacy table has no contract column. Reject a count binding
+        # even when an operation only reads or updates the release pointers.
+        return scope + " AND (pg_catalog.to_jsonb(s) -> 'measure_names') IS NULL"
+
+    @property
+    def scope_params(self) -> tuple[str | list[str], ...]:
+        if self.measure_names:
+            return (*self.binding, list(self.measure_names))
+        return self.binding
+
+    @property
     def source_stamp(self) -> str:
         source = self.enrollment.source
         return json.dumps((source.version, source.relation, source.silver_identity))
 
-    def sql(self, statement: str) -> sql.Composed:
+    def sql(self, statement: str, **parts: sql.Composable) -> sql.Composed:
         schema = self.enrollment.gold_target
         return sql.SQL(statement).format(
             state=sql.Identifier(schema, "stage2_state"),
             versions=sql.Identifier(schema, "stage2_versions"),
             daily=sql.Identifier(schema, "stage2_daily"),
+            **parts,
         )
 
 
@@ -98,6 +122,7 @@ def provision_stage2_gold_store(
     target: MartTarget,
     metric_id: str,
     connect: Connect,
+    measure_names: tuple[str, ...] = (),
 ) -> None:
     """Install the storage contract once, through a trusted provisioning connection.
 
@@ -106,8 +131,10 @@ def provision_stage2_gold_store(
     installs three tables and their constraints and seeds the singleton binding.
     A collision at any table name fails the whole installation. The operator
     can run the same DDL and binding insert as part of server provisioning.
+    Nonempty measure_names provisions an ordered count contract in a fresh
+    schema dedicated to the enrolled source.
     """
-    dest = _Destination(enrollment, target, metric_id)
+    dest = _Destination(enrollment, target, metric_id, measure_names)
     with _transaction(connect, read_only=False) as conn:
         conn.execute(dest.sql("""
             CREATE TABLE {versions} (
@@ -118,6 +145,9 @@ def provision_stage2_gold_store(
                 source_stamp text NOT NULL
             )
         """))
+        if measure_names:
+            _provision_counts(conn, dest)
+            return
         conn.execute(dest.sql("""
             CREATE TABLE {daily} (
                 version bigint NOT NULL REFERENCES {versions} (version),
@@ -141,6 +171,40 @@ def provision_stage2_gold_store(
         """), dest.binding)
 
 
+def _provision_counts(conn: Connection, dest: _Destination) -> None:
+    whole_counts = sql.SQL(", ").join(
+        sql.SQL("trunc(counts[{}])").format(sql.Literal(index))
+        for index in range(1, len(dest.measure_names) + 1)
+    )
+    conn.execute(dest.sql("""
+        CREATE TABLE {daily} (
+            version bigint NOT NULL REFERENCES {versions} (version),
+            day date NOT NULL,
+            counts numeric[] NOT NULL CHECK (
+                counts = ARRAY[{whole_counts}]
+                AND (0 <= ALL (counts) AND 'Infinity'::numeric > ALL (counts)) IS TRUE
+            ),
+            PRIMARY KEY (version, day)
+        )
+    """, whole_counts=whole_counts))
+    conn.execute(dest.sql("""
+        CREATE TABLE {state} (
+            singleton boolean PRIMARY KEY DEFAULT TRUE CHECK (singleton),
+            source_id text NOT NULL,
+            mart_name text NOT NULL,
+            metric_id text NOT NULL,
+            measure_names text[] COLLATE pg_catalog."C" NOT NULL
+                CHECK (measure_names = {contract}::text[]),
+            committed_version bigint REFERENCES {versions} (version),
+            registered_version bigint REFERENCES {versions} (version)
+        )
+    """, contract=sql.Literal(list(dest.measure_names))))
+    conn.execute(dest.sql("""
+        INSERT INTO {state} (source_id, mart_name, metric_id, measure_names)
+        VALUES (%s, %s, %s, %s)
+    """), dest.scope_params)
+
+
 def create_stage2_gold_store(
     enrollment: PublicationEnrollment,
     *,
@@ -148,6 +212,7 @@ def create_stage2_gold_store(
     metric_id: str,
     connect_read: Connect,
     connect_write: Connect,
+    measure_names: tuple[str, ...] = (),
 ) -> "Stage2GoldStore":
     """Bind a service instance to one server-provisioned mart and metric.
 
@@ -158,23 +223,53 @@ def create_stage2_gold_store(
     pointer columns. Keep ownership and schema CREATE with provisioning and
     keep these connections inside the service. The service callers check
     actor authorization and only supply reviewed and validated daily rows.
+    Count clients must supply the same ordered measure_names used to provision
+    the enrolled schema.
     """
-    return Stage2GoldStore(_Destination(enrollment, target, metric_id), connect_read, connect_write)
+    return Stage2GoldStore(_Destination(enrollment, target, metric_id, measure_names), connect_read, connect_write)
 
 
-def _daily_rows(rows: Iterable[tuple[str | date, int | Decimal]]) -> list[tuple[date, Decimal]]:
+def _calendar_day(day: str | date) -> date:
+    if type(day) is str:
+        canonical_day = date.fromisoformat(day)
+        if canonical_day.isoformat() != day:
+            raise ValueError("Expected a canonical ISO day.")
+        return canonical_day
+    if type(day) is not date:
+        raise ValueError("Expected one row per calendar day.")
+    return day
+
+
+def _daily_rows(rows: Iterable[TotalRow | CountRow]) -> list[tuple[date, Decimal]]:
     daily: dict[date, Decimal] = {}
     for day, total in rows:
-        if type(day) is str:
-            canonical_day = date.fromisoformat(day)
-            if canonical_day.isoformat() != day:
-                raise ValueError("Expected a canonical ISO day.")
-            day = canonical_day
-        if type(day) is not date or day in daily:
+        day = _calendar_day(day)
+        if day in daily:
             raise ValueError("Expected one row per calendar day.")
         if type(total) not in (int, Decimal) or not Decimal(total).is_finite():
             raise ValueError("Expected a finite, exact daily total.")
         daily[day] = Decimal(total)
+    return sorted(daily.items())
+
+
+def _count_rows(
+    rows: Iterable[TotalRow | CountRow], measure_names: tuple[str, ...],
+) -> list[tuple[date, list[Decimal]]]:
+    expected = set(measure_names)
+    daily: dict[date, list[Decimal]] = {}
+    for day, measures in rows:
+        if type(day) is not str:
+            raise ValueError("Expected a canonical ISO day.")
+        day = _calendar_day(day)
+        if day in daily:
+            raise ValueError("Expected one row per calendar day.")
+        if (type(measures) is not dict or any(type(name) is not str for name in measures)
+                or measures.keys() != expected):
+            raise ValueError("Expected exactly the configured measurement names.")
+        values = [measures[name] for name in measure_names]
+        if any(type(value) is not int or value < 0 for value in values):
+            raise ValueError("Expected nonnegative integer counts.")
+        daily[day] = [Decimal(value) for value in values]
     return sorted(daily.items())
 
 
@@ -185,7 +280,11 @@ def _recheck(before_commit: BeforeCommit) -> None:
         raise PermissionError("Stage 2 commit authorization denied.")
 
 
-_SCOPE = "s.singleton AND s.source_id = %s AND s.mart_name = %s AND s.metric_id = %s"
+def _execute_scoped(conn: Connection, query: sql.Composed, params: tuple):
+    try:
+        return conn.execute(query, params)
+    except UndefinedColumn as exc:
+        raise PublicationConflict("Stage 2 storage uses a different measurement mode.") from exc
 
 
 class Stage2GoldStore:
@@ -206,17 +305,17 @@ class Stage2GoldStore:
         if lock:
             # After waiting for another writer, read its receipt in a fresh
             # statement snapshot, which includes the newly inserted version.
-            locked = conn.execute(self._dest.sql("""
-                SELECT 1 FROM {state} AS s WHERE """ + _SCOPE + " FOR UPDATE"
-            ), self._dest.binding).fetchone()
+            locked = _execute_scoped(conn, self._dest.sql("""
+                SELECT 1 FROM {state} AS s WHERE """ + self._dest.scope + " FOR UPDATE"
+            ), self._dest.scope_params).fetchone()
             if locked is None:
                 raise PublicationConflict("Stage 2 destination binding is missing or differs.")
         query = self._dest.sql("""
             SELECT v.version, v.ref, v.checksum, s.registered_version, v.source_stamp
             FROM {state} AS s
             LEFT JOIN {versions} AS v ON v.version = s.committed_version
-            WHERE """ + _SCOPE)
-        row = conn.execute(query, self._dest.binding).fetchone()
+            WHERE """ + self._dest.scope)
+        row = _execute_scoped(conn, query, self._dest.scope_params).fetchone()
         if row is None:
             raise PublicationConflict("Stage 2 destination binding is missing or differs.")
         version, ref, checksum, registered, source_stamp = row
@@ -227,7 +326,7 @@ class Stage2GoldStore:
     def publish(
         self,
         target: MartTarget,
-        rows: Iterable[tuple[str | date, int | Decimal]],
+        rows: Iterable[TotalRow],
         *,
         before_commit: BeforeCommit,
         idempotency_key: str,
@@ -241,6 +340,8 @@ class Stage2GoldStore:
         may raise on denial or return False. Success is None or True. Retry
         an uncertain commit with the same key and authorization recheck.
         """
+        if self._dest.measure_names:
+            raise ValueError("Count stores require publish_and_register.")
         return self._publish(
             target, rows, before_commit=before_commit, idempotency_key=idempotency_key, register_release=False,
         )
@@ -248,7 +349,7 @@ class Stage2GoldStore:
     def publish_and_register(
         self,
         target: MartTarget,
-        rows: Iterable[tuple[str | date, int | Decimal]],
+        rows: Iterable[TotalRow | CountRow],
         *,
         before_commit: BeforeCommit,
         idempotency_key: str,
@@ -260,6 +361,7 @@ class Stage2GoldStore:
         A retry returns the original receipt. If that release is still the
         head, it completes registration when needed. A superseded receipt
         leaves both pointers as they were.
+        Count rows pair a canonical ISO day with a dict of configured counts.
         """
         return self._publish(
             target, rows, before_commit=before_commit, idempotency_key=idempotency_key, register_release=True,
@@ -268,7 +370,7 @@ class Stage2GoldStore:
     def _publish(
         self,
         target: MartTarget,
-        rows: Iterable[tuple[str | date, int | Decimal]],
+        rows: Iterable[TotalRow | CountRow],
         *,
         before_commit: BeforeCommit,
         idempotency_key: str,
@@ -277,9 +379,16 @@ class Stage2GoldStore:
         self._check_target(target)
         if not _exact_text(idempotency_key):
             raise ValueError("Expected a server idempotency key.")
-        daily = _daily_rows(rows)
-        # Use sorted date and exact decimal text to preserve the checked numeric scale.
-        payload = [(day.isoformat(), str(total)) for day, total in daily]
+        measure_names = self._dest.measure_names
+        if measure_names:
+            daily = _count_rows(rows, measure_names)
+            payload = ("counts", measure_names, [(day.isoformat(), list(map(str, counts))) for day, counts in daily])
+            column = "counts"
+        else:
+            daily = _daily_rows(rows)
+            # Use sorted date and exact decimal text to preserve the checked numeric scale.
+            payload = [(day.isoformat(), str(total)) for day, total in daily]
+            column = "total"
         checksum = sha256(json.dumps(payload, separators=(",", ":")).encode()).hexdigest()
         source_stamp = self._dest.source_stamp
 
@@ -299,8 +408,8 @@ class Stage2GoldStore:
                 """), (release.version, release.ref, release.checksum, idempotency_key, source_stamp))
                 with conn.cursor() as cursor:
                     cursor.executemany(self._dest.sql("""
-                        INSERT INTO {daily} (version, day, total) VALUES (%s, %s, %s)
-                    """), ((release.version, day, total) for day, total in daily))
+                        INSERT INTO {daily} (version, day, {value}) VALUES (%s, %s, %s)
+                    """, value=sql.Identifier(column)), ((release.version, day, value) for day, value in daily))
                 conn.execute(self._dest.sql("""
                     UPDATE {state} SET committed_version = %s WHERE singleton
                 """), (release.version,))
@@ -351,7 +460,9 @@ class Stage2GoldStore:
                 return committed
             return None
 
-    def read_rows(self, version: PublicationVersion, start: date, end: date) -> list[dict[str, date | Decimal]]:
+    def read_rows(
+        self, version: PublicationVersion, start: date, end: date,
+    ) -> list[dict[str, date | Decimal | int]]:
         """Read exact registered daily rows in the inclusive range, ordered by day.
 
         The receipt and matching pointers are checked in the same snapshot as
@@ -362,16 +473,23 @@ class Stage2GoldStore:
         if type(start) is not date or type(end) is not date or start > end:
             raise ValueError("Expected an ordered range of calendar dates.")
         with _transaction(self._connect_read, read_only=True) as conn:
-            rows = conn.execute(self._dest.sql("""
-                SELECT d.day, d.total FROM {state} AS s
+            measure_names = self._dest.measure_names
+            rows = _execute_scoped(conn, self._dest.sql("""
+                SELECT d.day, d.{value} FROM {state} AS s
                 JOIN {versions} AS v ON v.version = s.committed_version AND v.version = s.registered_version
                 LEFT JOIN {daily} AS d ON d.version = v.version AND d.day BETWEEN %s AND %s
-                WHERE """ + _SCOPE + """
+                WHERE """ + self._dest.scope + """
                 AND v.version = %s AND v.ref = %s AND v.checksum = %s
                 AND v.source_stamp COLLATE pg_catalog."C" = %s
                 ORDER BY d.day
-            """), (start, end, *self._dest.binding, version.version, version.ref, version.checksum,
-                  self._dest.source_stamp)).fetchall()
+            """, value=sql.Identifier("counts" if measure_names else "total")),
+                (start, end, *self._dest.scope_params, version.version, version.ref, version.checksum,
+                 self._dest.source_stamp)).fetchall()
             if not rows:
                 raise PublicationConflict("Requested release is unavailable or no longer registered.")
+            if measure_names:
+                return [
+                    {"day": day, **dict(zip(measure_names, map(int, counts), strict=True))}
+                    for day, counts in rows if day is not None
+                ]
             return [{"day": day, "total": total} for day, total in rows if day is not None]

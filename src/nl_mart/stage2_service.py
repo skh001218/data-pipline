@@ -15,6 +15,7 @@ from db_explorer import stage2_silver
 from db_explorer.source_jobs import SourceJobs
 from db_explorer.stage2_silver import read_stage2_silver
 from db_explorer.stage2_source import FirstLoadEvidence, Stage2Source, resolve_stage2_source
+from generalization.source_v2 import stage2_daily_aggregate as daily
 from generalization.source_v2.stage2_daily_aggregate import prepare_stage2_daily_aggregate
 
 from .adapters import CliAdapter
@@ -48,7 +49,7 @@ class Stage2CreateCard:
     gold_schema: str
     mart_name: str
     date_column: str
-    measure_column: str
+    measure_column: str | None
     draft_digest: str
     interpretation: str
     synthetic_examples: tuple[str, ...]
@@ -57,6 +58,7 @@ class Stage2CreateCard:
     filter_column: str | None = None
     filter_value: str | None = None
     filter_choices: tuple[str, ...] = ()
+    measures: tuple[daily.Stage2Measure, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -97,15 +99,19 @@ class Stage2Service:
 
     def __init__(
         self, *, jobs: SourceJobs, gate: SlackUserGate, target: MartTarget,
-        metric_id: str, relation: str, date_column: str, measure_column: str,
+        metric_id: str, relation: str, date_column: str, measure_column: str | None = None,
         gold_schema: str, open_gold: Callable[[PublicationEnrollment], Stage2GoldStore],
         model: ScriptedAdapter | CliAdapter, send_rows: Callable[[SlackQueryContext, Rows], None],
         explorer_url: str = '', metric_label: str | None = None,
         timezone: str | None = None, filter_column: str | None = None, filter_value: str | None = None,
+        measures: tuple[daily.Stage2Measure, ...] = (),
     ) -> None:
         self._jobs, self._gate, self._target = jobs, gate, target
         self._metric_id, self._metric_label = metric_id, metric_label or metric_id
         self._relation, self._date_column, self._measure_column = relation, date_column, measure_column
+        if type(measures) is not tuple or bool(measures) == (measure_column is not None):
+            raise ValueError('configure_sum_or_count_measures')
+        self._measures = measures
         if (filter_column is None) != (filter_value is None):
             raise ValueError('filter_column_and_default_value_required')
         self._timezone, self._filter_column, self._filter_value = timezone, filter_column, filter_value
@@ -148,6 +154,7 @@ class Stage2Service:
             current.source, date_column=self._date_column, measure_column=self._measure_column,
             mart_name=self._target.name, timezone=self._timezone, filter_column=self._filter_column,
             filter_value=self._filter_value if filter_value is None else filter_value,
+            measures=self._measures,
         )
 
     def _planning_scope(self, connected):
@@ -249,7 +256,7 @@ class Stage2Service:
                                plan.provenance.relation, review.binding.enrollment.gold_target, plan.mart_name,
                                plan.date_column, plan.measure_column, plan.draft_digest,
                                turn.detail.interpretation, turn.detail.example_rows, self._model_notice,
-                               plan.timezone, plan.filter_column, plan.filter_value, choices)
+                               plan.timezone, plan.filter_column, plan.filter_value, choices, plan.measures)
 
     def _publish(self, context: PublicationContext, binding: PublicationBinding) -> Outcome:
         try:
@@ -261,22 +268,12 @@ class Stage2Service:
                     or not self._allowed_to_create(context)):
                 return Outcome(Status.CHANGED)
             plan = review.plan
-            projection = {} if plan.filter_column is None else {'filter_column': plan.filter_column}
-            day_type = {} if plan.timezone is None else {'date_is_timestamptz': True}
-            rows = read_stage2_silver(
-                current.source.artifacts, day_column=plan.date_column, amount_column=plan.measure_column,
-                **_counts(current), **projection, **day_type,
-            )
             schema, table = plan.provenance.relation.split('.')
             types = {name: field['type_name'] for name, field in current.source.metadata.tables[table]['columns'].items()}
-            candidate = prepare_stage2_daily_aggregate(
-                {(schema, table): types}, (schema, table), rows,
-                date_column=plan.date_column, measure_column=plan.measure_column,
-                timezone=plan.timezone, filter_column=plan.filter_column, filter_value=plan.filter_value,
-            )
+            published_rows = _prepare_rows(current, plan, (schema, table), types)
             store = self._open_gold(binding.enrollment)
             version = store.publish_and_register(
-                self._target, candidate.rows, idempotency_key=binding.draft.draft_id,
+                self._target, published_rows, idempotency_key=binding.draft.draft_id,
                 before_commit=lambda: self._current_binding(context, binding.draft.draft_id) == binding,
             )
             # A successful SQL call is not proof that the registered head can be served.
@@ -343,3 +340,29 @@ def _counts(current: _Input) -> dict:
     return dict(expected_sha256=current.enrollment.source.silver_identity,
                 expected_source_count=relation.source_count, expected_bronze_count=relation.bronze_count,
                 expected_silver_count=relation.silver_count)
+
+
+def _prepare_rows(current: _Input, plan: Stage2ApprovedPlan, relation: tuple[str, str], types: dict[str, str]):
+    # This function is called only from the approved publication callback.
+    if plan.measures:
+        columns = tuple(dict.fromkeys(m.column for m in plan.measures if m.column is not None))
+        rows = stage2_silver.read_stage2_silver_counts(
+            current.source.artifacts, day_column=plan.date_column, distinct_columns=columns,
+            filter_column=plan.filter_column, date_is_timestamptz=plan.timezone is not None, **_counts(current),
+        )
+        return daily.prepare_stage2_daily_counts(
+            {relation: types}, relation, rows, date_column=plan.date_column, measures=plan.measures,
+            timezone=plan.timezone, filter_column=plan.filter_column, filter_value=plan.filter_value,
+        )
+    if plan.measure_column is None:
+        raise ValueError('sum_measure_column_required')
+    projection = {} if plan.filter_column is None else {'filter_column': plan.filter_column}
+    day_type = {} if plan.timezone is None else {'date_is_timestamptz': True}
+    rows = read_stage2_silver(
+        current.source.artifacts, day_column=plan.date_column, amount_column=plan.measure_column,
+        **_counts(current), **projection, **day_type,
+    )
+    return prepare_stage2_daily_aggregate(
+        {relation: types}, relation, rows, date_column=plan.date_column, measure_column=plan.measure_column,
+        timezone=plan.timezone, filter_column=plan.filter_column, filter_value=plan.filter_value,
+    ).rows
