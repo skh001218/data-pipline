@@ -20,6 +20,7 @@ from .stage2_source import FirstLoadArtifacts
 
 # Allow for SQLite page and schema overhead beyond the loader's JSON budget.
 _MAX_DATABASE_BYTES = 4 * _MAX_BYTES
+_MAX_GROUPED_COLUMNS = 256
 _MAX_FILTER_CHOICES = 100
 _MAX_FILTER_VALUE_LENGTH = 256
 _TABLE = re.compile(r"relation_([1-9][0-9]{0,2})")
@@ -325,6 +326,39 @@ def read_stage2_silver_counts(
             for column in extra_columns:
                 row[column] = _distinct_value(fields, column)
             rows.append(row)
+    return tuple(rows)
+
+
+def read_stage2_silver_grouped(
+    artifacts: FirstLoadArtifacts,
+    *,
+    expected_sha256: str,
+    expected_source_count: int,
+    expected_bronze_count: int,
+    expected_silver_count: int,
+    columns: tuple[str, ...],
+) -> tuple[dict[str, str | int | Decimal | None], ...]:
+    """Read exact scalar fields for the trusted grouped publication caller.
+
+    Pass only the selected scalar columns from the registered publication plan.
+    The caller must authorize the projection against that plan before reading
+    and must never forward tool or model input as column names. Rows retain
+    first-load order and explicit nulls.
+    """
+    if type(columns) is not tuple or not 1 <= len(columns) <= _MAX_GROUPED_COLUMNS:
+        raise Stage2SilverError("silver_projection_invalid")
+    rows: list[dict[str, str | int | Decimal | None]] = []
+    with closing(_verified_payloads(
+        artifacts,
+        expected_sha256=expected_sha256,
+        expected_source_count=expected_source_count,
+        expected_bronze_count=expected_bronze_count,
+        expected_silver_count=expected_silver_count,
+        columns=columns,
+    )) as payloads:
+        for payload in payloads:
+            fields = _payload_fields(payload)
+            rows.append({column: _distinct_value(fields, column) for column in columns})
     return tuple(rows)
 
 
