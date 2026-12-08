@@ -1,0 +1,23 @@
+{
+  "timezone": "Asia/Seoul",
+  "source": "game_demo",
+  "tables": {
+    "players": {"player_id":"bigint", "joined_at":"timestamp with time zone"},
+    "play_sessions": {"session_id":"bigint", "player_id":"bigint", "started_at":"timestamp with time zone", "ended_at":"timestamp with time zone"},
+    "purchases": {"purchase_id":"bigint", "player_id":"bigint", "purchased_at":"timestamp with time zone", "paid_amount":"numeric(12,2)", "payment_status":"character varying(20)"}
+  },
+  "cases": [
+    {"id":"completed-sales", "text":"한국 시간으로 일별 완료 결제액 마트 만들어 줘", "table":"purchases", "day":"purchased_at", "op":"sum", "column":"paid_amount", "filter":["payment_status","COMPLETED"]},
+    {"id":"completed-sales-paraphrase", "text":"KST 날짜마다 성공한 결제의 원화 총액을 저장할 마트를 만들어 주세요", "table":"purchases", "day":"purchased_at", "op":"sum", "column":"paid_amount", "filter":["payment_status","COMPLETED"]},
+    {"id":"dau", "text":"서울 시간 기준 플레이 시작일별 DAU 마트를 만들어 줘", "table":"play_sessions", "day":"started_at", "op":"count_distinct", "column":"player_id"},
+    {"id":"daily-sessions", "text":"한국 시간 플레이 시작일별 전체 세션 건수 마트가 필요해", "table":"play_sessions", "day":"started_at", "op":"count"},
+    {"id":"daily-buyers", "text":"한국 시간 결제일별 완료 결제 고유 구매자 수 마트를 만들어 줘", "table":"purchases", "day":"purchased_at", "op":"count_distinct", "column":"player_id", "filter":["payment_status","COMPLETED"]},
+    {"id":"signups", "text":"가입일의 한국 현지 날짜마다 신규 가입 건수 마트를 만들어 줘", "table":"players", "day":"joined_at", "op":"count"},
+    {"id":"ambiguous-sales", "text":"일별 매출 마트 만들어 줘", "ask":"payment_status", "question":"완료된 결제만 합산할까요, 취소·환불도 포함할까요?"},
+    {"id":"ambiguous-date", "text":"날짜별 DAU", "ask":"activity_timestamp", "question":"플레이 시작일 기준인가요, 종료일 기준인가요?"},
+    {"id":"ambiguous-buyer", "text":"결제자 수 마트 만들어 줘", "ask":"payment_status", "question":"완료 결제의 고유 결제자만 셀까요?"},
+    {"id":"ambiguous-zone", "text":"플레이 시작일별로 고유 플레이어 수 마트 만들어 줘", "ask":"timezone", "question":"어느 시간대의 날짜로 집계할까요?"},
+    {"id":"query-not-create", "text":"11월 1~10일 결제액 보여줘", "ask":"query_scope", "question":"어느 연도의 어느 시간대이며, 완료 결제만 조회할까요?"},
+    {"id":"unsupported-join", "text":"가입 국가별로 완료 결제액을 날짜마다 합산해 줘", "ask":"single_source_alternative", "question":"이번에는 결제 테이블 하나로 일별 완료 결제액만 설계할까요?"}
+  ]
+}
