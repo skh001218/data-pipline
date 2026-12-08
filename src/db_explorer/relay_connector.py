@@ -6,9 +6,10 @@ from db_explorer.admission import Rejected
 
 
 class _PostgresLease:
-    def __init__(self, connection, resources):
+    def __init__(self, connection, resources, *, warnings=()):
         self.connection = connection
         self._resources = resources
+        self.warnings = warnings
 
     def close(self):
         self._resources.close()

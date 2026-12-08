@@ -222,7 +222,7 @@ test('registers PostgreSQL with per-table collection settings, relations and def
   const entries = [
     ['', 'GET', { sources: [] }],
     ['/probe', 'POST', { message: 'fixture-password' }, undefined, 502],
-    ['/probe', 'POST', { probeId: 'probe-1', cdcCapability: 'supported' }, payload => {
+    ['/probe', 'POST', { probeId: 'probe-1', cdcCapability: 'supported', warnings: ['public_temp_inherited'] }, payload => {
       assert.deepEqual(payload, { connection: {
         engine: 'postgres', name: 'Warehouse', host: 'warehouse.test', port: 5432, database: 'warehouse',
         username: 'fixture-user', password: 'fixture-password', tls: 'require',
@@ -272,6 +272,7 @@ test('registers PostgreSQL with per-table collection settings, relations and def
   click(view, '테이블 다시 검색');
   await until(() => view.textContent.includes('public.refunds'));
   assert.match(view.textContent, /CDC 지원 여부: 지원/);
+  assert.match(view.textContent, /PUBLIC에서 TEMP 권한을 상속/);
   click(view, '선택한 테이블 검사');
   assert.match(view.textContent, /테이블을 하나 이상/);
   chooseTables(view, 0, 1);

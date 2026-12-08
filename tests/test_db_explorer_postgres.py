@@ -259,6 +259,45 @@ def test_real_writable_or_privileged_roles_are_denied(target, cluster, roles, us
         connect(target, username, roles)
 
 
+def test_public_temp_only_admitted_but_temp_creation_stays_blocked(target, cluster, roles):
+    from db_explorer.select_policy import SelectRejected, parse_select
+
+    admin, port, _ = cluster
+    target = replace(target, host="127.0.0.1", port=port, tls="disable")
+    large_objects = admin.execute("SELECT count(*) FROM pg_largeobject_metadata").fetchone()
+    admin.execute("GRANT TEMP ON DATABASE postgres TO PUBLIC")
+    admin.execute("GRANT TEMP ON DATABASE postgres TO read_group")
+    try:
+        with pytest.raises(PostgresConnectionError, match="^read_only_required$"):
+            connect(target, "reader", roles)
+        with pytest.raises(PostgresConnectionError, match="^read_only_required$"):
+            connect(target, "temp_creator", roles)
+        admin.execute("REVOKE TEMP ON DATABASE postgres FROM read_group")
+        admin.execute("GRANT EXECUTE ON FUNCTION pg_catalog.lo_create(oid) TO read_group")
+        try:
+            with pytest.raises(PostgresConnectionError, match="^read_only_required$"):
+                connect(target, "reader", roles)
+        finally:
+            admin.execute("REVOKE EXECUTE ON FUNCTION pg_catalog.lo_create(oid) FROM read_group")
+        with closing(connect(target, "reader", roles)) as connection:
+            assert connection.execute("SHOW transaction_read_only").fetchone() == ("on",)
+            assert connection.execute("SELECT id FROM public.items").fetchone() == (42,)
+            with pytest.raises(errors.ReadOnlySqlTransaction):
+                connection.execute("CREATE TEMP TABLE read_only_probe (id integer)")
+            connection.rollback()
+            # No new LO exception: the read-only transaction and SQL pane both block creation.
+            with pytest.raises(errors.ReadOnlySqlTransaction):
+                connection.execute("SELECT pg_catalog.lo_create(0)")
+            connection.rollback()
+        with pytest.raises(SelectRejected):
+            parse_select("CREATE TEMP TABLE read_only_probe (id integer)", {})
+        with pytest.raises(SelectRejected):
+            parse_select("SELECT pg_catalog.lo_create(0)", {})
+        assert admin.execute("SELECT count(*) FROM pg_largeobject_metadata").fetchone() == large_objects
+    finally:
+        admin.execute("REVOKE TEMP ON DATABASE postgres FROM PUBLIC, read_group")
+
+
 def test_real_public_write_grant_applies_to_reader(target, cluster, roles):
     admin, port, _ = cluster
     target = replace(target, host="127.0.0.1", port=port, tls="disable")

@@ -12,23 +12,24 @@ from db_explorer.relay_connector import _PostgresLease
 from db_explorer.targets import Target
 
 
-# Keep the strict explorer checks, with an exception for the login role's own
-# REPLICATION attribute. Roles reachable through SET ROLE are still checked.
-_SOURCE_PRIVILEGES = postgres._PRIVILEGES.replace(
-    " OR r.rolreplication OR ",
-    " OR (r.rolreplication AND r.rolname <> session_user) OR ",
-    1,
-)
+# Browser registration uses the same privilege boundary as Explorer leases.
+_SOURCE_PRIVILEGES = postgres._PRIVILEGES
 
 
-# Diagnose only a rejected session; never make a privilege exception here.
-_PUBLIC_TEMP = """
+# Observe only PUBLIC grants; report them separately from admission.
+_PUBLIC_WARNINGS = f"""
 SELECT EXISTS (
     SELECT 1 FROM pg_catalog.pg_database d
     CROSS JOIN LATERAL pg_catalog.aclexplode(
         COALESCE(d.datacl, pg_catalog.acldefault('d', d.datdba))) AS a
     WHERE d.datname = current_database() AND a.grantee = 0
       AND a.privilege_type = 'TEMPORARY'
+), EXISTS (
+    SELECT 1 FROM pg_catalog.pg_proc p
+    CROSS JOIN LATERAL pg_catalog.aclexplode(
+        COALESCE(p.proacl, pg_catalog.acldefault('f', p.proowner))) AS a
+    WHERE p.pronamespace = 'pg_catalog'::regnamespace AND p.proname IN ({postgres._LO_CREATORS})
+      AND a.grantee = 0 AND a.privilege_type = 'EXECUTE'
 )
 """
 
@@ -82,14 +83,21 @@ def source_connector(directory):
                 with connection.cursor() as cursor:
                     cursor.execute(_SOURCE_PRIVILEGES, (username,))
                     checks = cursor.fetchone()
-                    if checks == (True, True):
-                        cursor.execute(_PUBLIC_TEMP)
-                        if cursor.fetchone() == (True,):
-                            raise Rejected("public_temp_required_revoke")
+                    warnings = ()
+                    if checks == (True, False):
+                        cursor.execute(_PUBLIC_WARNINGS)
+                        public_grants = cursor.fetchone()
+                        if public_grants is None:
+                            raise Rejected("connection_failed")
+                        public_temp, public_lo = public_grants
+                        warnings = tuple(code for flag, code in (
+                            (public_temp, "public_temp_inherited"),
+                            (public_lo, "public_large_object_inherited"),
+                        ) if flag)
 
                 if checks == (True, False):
                     connection.rollback()
-                    return _PostgresLease(connection, resources.pop_all())
+                    return _PostgresLease(connection, resources.pop_all(), warnings=warnings)
                 reason = "read_only_required" if checks == (True, True) else "connection_failed"
         except postgres.psycopg.Error as error:
             reason = postgres._failure_reason(error, opening=connection is None)

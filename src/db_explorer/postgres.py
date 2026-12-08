@@ -37,9 +37,11 @@ _STARTUP_PERMISSION = re.compile(
     r"role \"[^\n]*\" (?:does not exist|is not permitted to log in)|"
     r"permission denied for database )"
 )
-_PRIVILEGES = """
+# Built-in creators normally have PUBLIC EXECUTE; user-specific grants are not an exception.
+_LO_CREATORS = "'lo_creat', 'lo_create', 'lo_from_bytea', 'lo_import'"
+_PRIVILEGES = f"""
 WITH database AS (
-    SELECT oid FROM pg_database WHERE datname = current_database()
+    SELECT oid, datacl, datdba FROM pg_database WHERE datname = current_database()
 ), roles AS (
     SELECT r.* FROM pg_roles AS r
     WHERE r.rolname = session_user
@@ -55,7 +57,15 @@ SELECT
     EXISTS (
         SELECT FROM roles AS r CROSS JOIN database AS db
         WHERE r.rolsuper OR r.rolcreaterole OR r.rolcreatedb OR r.rolreplication OR r.rolbypassrls
-           OR has_database_privilege(r.oid, db.oid, 'CREATE, TEMPORARY')
+           OR has_database_privilege(r.oid, db.oid, 'CREATE')
+           -- ACL entries are additive. PUBLIC is the only permitted TEMP source;
+           -- separately reject direct, inherited and SET ROLE grants even when PUBLIC also grants it.
+           OR EXISTS (
+               SELECT FROM aclexplode(COALESCE(db.datacl, acldefault('d', db.datdba))) AS a
+               WHERE a.privilege_type = 'TEMPORARY' AND a.grantee <> 0
+                 AND CASE WHEN a.grantee = 0 THEN false ELSE
+                     a.grantee = r.oid OR pg_has_role(r.oid, a.grantee, 'USAGE') END
+           )
            OR EXISTS (
                SELECT FROM pg_roles AS elevated
                WHERE elevated.rolname IN (
@@ -91,6 +101,13 @@ SELECT
                SELECT FROM pg_largeobject_metadata AS l CROSS JOIN LATERAL aclexplode(l.lomacl) AS a
                WHERE a.privilege_type = 'UPDATE'
                  AND CASE WHEN a.grantee = 0 THEN true ELSE pg_has_role(r.oid, a.grantee, 'USAGE') END
+           )
+           OR EXISTS (
+               SELECT FROM pg_proc AS p CROSS JOIN LATERAL aclexplode(p.proacl) AS a
+               WHERE p.pronamespace = 'pg_catalog'::regnamespace AND p.proname IN ({_LO_CREATORS})
+                 AND a.privilege_type = 'EXECUTE'
+                 AND CASE WHEN a.grantee = 0 THEN false ELSE
+                     a.grantee = r.oid OR pg_has_role(r.oid, a.grantee, 'USAGE') END
            )
            OR EXISTS (
                SELECT FROM pg_class AS c

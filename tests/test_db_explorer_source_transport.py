@@ -52,21 +52,11 @@ def relay(monkeypatch):
     return events
 
 
-def test_source_startup_and_direct_replication_exception(tmp_path, target, driver, relay):
+def test_source_startup_and_replication_boundary(tmp_path, target, driver, relay):
     dial, connection, cursor = driver
     original = postgres._PRIVILEGES
-    source_sql = original.replace(
-        " OR r.rolreplication OR ", " OR (r.rolreplication AND r.rolname <> session_user) OR ",
-    )
-    assert source_sql != original
-
-    def check_replication_login(query, params):
-        assert connection.read_only is True
-        assert params == ("collector",)
-        assert query in (original, source_sql)
-        cursor.fetchone.return_value = (True, query == original)
-
-    cursor.execute.side_effect = check_replication_login
+    assert "r.rolreplication" in original
+    cursor.fetchone.side_effect = [(True, False), (False, False), (True, True), (True, True)]
     connection.close.side_effect = lambda: relay.append("connection closed")
     resource = source_connector(tmp_path)(target, "collector", "fake password host=elsewhere")
     try:
@@ -79,7 +69,8 @@ def test_source_startup_and_direct_replication_exception(tmp_path, target, drive
             replication="false", options="-c default_transaction_read_only=on -c statement_timeout=10000 "
             "-c search_path=pg_catalog -c role=none",
         )
-        cursor.execute.assert_called_once_with(source_sql, ("collector",))
+        assert cursor.execute.call_args_list[0].args == (original, ("collector",))
+        assert connection.read_only is True
         connection.rollback.assert_called_once_with()
         assert relay == [tmp_path / "db-source.sock"]
     finally:
@@ -87,8 +78,9 @@ def test_source_startup_and_direct_replication_exception(tmp_path, target, drive
     resource.close()
     assert relay == [tmp_path / "db-source.sock", "connection closed", "bridge closed"]
 
-    with pytest.raises(Rejected, match="^read_only_required$"):
-        relay_connector(tmp_path)(target, "collector", "fake password")
+    for connector in (source_connector, relay_connector):
+        with pytest.raises(Rejected, match="^read_only_required$"):
+            connector(tmp_path)(target, "collector", "fake password")
     cursor.execute.assert_called_with(original, ("collector",))
 
 
@@ -137,12 +129,15 @@ def test_startup_failures_are_sanitized(tmp_path, target, driver, relay, caplog,
     assert "driver logging resumed" in caplog.text
 
 
-def test_public_temp_is_diagnosed_but_never_admitted(tmp_path, target, driver, relay):
+def test_public_temp_warns_after_admission(tmp_path, target, driver, relay):
     _, connection, cursor = driver
-    cursor.fetchone.side_effect = [(True, True), (True,)]
-    with pytest.raises(Rejected, match='^public_temp_required_revoke$'):
-        source_connector(tmp_path)(target, 'collector', 'disposable credential')
-    cursor.execute.assert_called_with(source_transport._PUBLIC_TEMP)
+    cursor.fetchone.side_effect = [(True, False), (True, True)]
+    lease = source_connector(tmp_path)(target, 'collector', 'disposable credential')
+    try:
+        assert lease.warnings == ('public_temp_inherited', 'public_large_object_inherited')
+    finally:
+        lease.close()
+    cursor.execute.assert_called_with(source_transport._PUBLIC_WARNINGS)
     connection.close.assert_called_once()
     assert relay[-1] == 'bridge closed'
 

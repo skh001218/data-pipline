@@ -64,15 +64,7 @@ def verify(fixture, cert):
             'engine': 'postgres', 'host': 'pg', 'port': 5432, 'database': 'postgres', 'tls': 'require',
             'username': 'fixture_collector', 'password': fixture['password'],
         }})
-        assert status == 200
-        assert (cdc_probe['walLevel'], cdc_probe['replication'], cdc_probe['cdcCapability']) == (
-            fixture['wal'], True, 'supported',
-        )
-        status, cdc_tables = api(page, '/api/admin/sources/discover', {'probeId': cdc_probe['probeId']})
-        assert status == 200
-        assert sorted(table['name'] for table in cdc_tables['objects'] if table['schema'] == 'u4c' and table['cdc']) == (
-            fixture['published']
-        )
+        assert status == 422 and cdc_probe.get('error') == 'read_only_required'
         panel = page.locator('#admin-source-panel')
         panel.locator('summary').click()
         panel.get_by_role('button', name='연결 추가').click()
@@ -88,6 +80,9 @@ def verify(fixture, cert):
         assert probed.value.status == 200
         probe = probed.value.json()
         assert probe['walLevel'] == fixture['wal'] and probe['replication'] == fixture['reader_replication']
+        assert probe['warnings'] == ['public_temp_inherited', 'public_large_object_inherited']
+        expect(panel.get_by_text(re.compile('PUBLIC에서 TEMP 권한을 상속'))).to_be_visible()
+        expect(panel.get_by_text(re.compile('PUBLIC에서 대형 객체 생성 함수'))).to_be_visible()
         expect(panel.get_by_text('접속 성공 · 쓰기 권한 없음', exact=True)).to_be_visible()
         expect(panel.get_by_text('CDC 지원 여부: 미지원', exact=True)).to_be_visible()
         panel.get_by_role('checkbox', name=re.compile(r'u4c.*orders')).check()
@@ -197,7 +192,7 @@ def verify(fixture, cert):
         assert resumed['sources'][0]['lastVerifiedCollectionAt'] == current['lastVerifiedCollectionAt']
         print('PASS U4c collection status: verified snapshot time persists across configuration updates; unknown lag is explicit.',
               flush=True)
-        print('PASS U4c CDC preflight: direct role/WAL/publication oracle and denied ordinary replication-role login.',
+        print('PASS U4c: PUBLIC TEMP warned; replication-role login denied in both Explorer paths.',
               flush=True)
         panel.get_by_role('button', name='버전 이력').click()
         actions = ('연결 등록', '테이블 추가', '테이블 제거', '수집 모드 변경', '일시 중지', '다시 시작')

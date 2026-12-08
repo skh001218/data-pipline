@@ -63,7 +63,7 @@
     permission_denied: '데이터베이스 권한을 확인해 주세요.',
     connection_failed: 'PostgreSQL 연결에 실패했습니다.',
     read_only_required: '쓰기 권한이 있는 계정은 연결할 수 없습니다.',
-    public_temp_required_revoke: '이 DB는 PUBLIC에 TEMP 권한을 부여해 모든 계정이 상속합니다. 개별 계정에서 TEMP를 회수해도 해결되지 않습니다. DB 소유자에게 기존 이용자 영향 검토 또는 별도 읽기 전용 DB를 요청해 주세요.',
+
     writer_role: '쓰기 권한이 있는 계정은 연결할 수 없습니다.',
     unregistered_target: '설치에 등록되지 않은 접속 대상입니다.',
     no_readable_tables: '이 계정이 읽을 수 있는 테이블이 없습니다.',
@@ -466,6 +466,8 @@
           pathId(data.probeId);
           draft.probeId = data.probeId;
           draft.cdcCapability = data.cdcCapability;
+          draft.publicTemp = Array.isArray(data.warnings) && data.warnings.includes('public_temp_inherited');
+          draft.publicLargeObject = Array.isArray(data.warnings) && data.warnings.includes('public_large_object_inherited');
           draft.objects = [];
           draft.selected.clear();
           draft.columns.clear();
@@ -485,7 +487,11 @@
         draft.objects = data.objects.filter(item => !existing.has(item.id));
         const available = new Set(draft.objects.map(item => item.id));
         draft.selected = new Set([...draft.selected].filter(id => available.has(id)));
-        message = draft.objects.length ? '' : '선택할 수 있는 테이블이 없습니다.';
+        message = [
+          draft.publicTemp && '주의: 이 로그인은 PUBLIC에서 TEMP 권한을 상속합니다. 탐색기는 임시 테이블을 만들지 않습니다.',
+          draft.publicLargeObject && '주의: 이 로그인은 PUBLIC에서 대형 객체 생성 함수 실행 권한을 상속합니다. 탐색기는 이 함수를 실행하지 않습니다.',
+          !draft.objects.length && '선택할 수 있는 테이블이 없습니다.',
+        ].filter(Boolean).join(' ');
       }, '테이블을 검색하지 못했습니다. 다시 시도해 주세요.');
     }
 
