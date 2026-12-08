@@ -1,0 +1,436 @@
+--- a/gateway/elp_host_bootstrap.py
++++ b/gateway/elp_host_bootstrap.py
+@@ -11,2 +11,4 @@
+ 
++from gateway import __file__ as gateway_package_file
++
+ PROFILE = "data-pipline"
+@@ -17,5 +19,6 @@
+ MODEL_PROVIDER = "openai-codex"
+-ROOT = Path(__file__).resolve().parents[1]
++# Product files and approval are part of the sealed package.
++ROOT = Path(gateway_package_file).resolve().parents[1]
+ logger = logging.getLogger(__name__)
+ 
+ 
+@@ -153,6 +156,27 @@
+         return False
+ 
+ 
++def standalone_home(config) -> Path | None:
++    """The exact profile can be the launch writer in standalone mode."""
++    from gateway.elp_exact_vault_source import PROFILE_HOME
++    from hermes_constants import get_process_hermes_home
++
++    if not getattr(config, "multiplex_profiles", False) and get_process_hermes_home().resolve() == PROFILE_HOME:
++        return PROFILE_HOME
++    return None
++
++
++def native_slack_adapter(config):
++    """Select the bundled ELP-capable adapter for the standalone writer."""
++    from plugins.platforms.slack.adapter import SlackAdapter, slack_deps_present
++
++    if not slack_deps_present():
++        return None
++    adapter = SlackAdapter(config)
++    adapter._hermes_profile_name = PROFILE
++    return adapter
++
++
+ async def slack_attempt(runner, home, platform_config):
+     """Load one exact pair for one adapter construction, without changing the profile snapshot."""
+     from gateway.elp_exact_vault_source import PROFILE_HOME, VaultUnavailable, load_for_attempt
+@@ -194,16 +218,19 @@
+     from hermes_cli.env_loader import hydrate_profile_secret_sources
+     from hermes_constants import get_hermes_home
+ 
+-    homes = [Path(path) for name, path in runner.config._runtime_profile_homes if name == PROFILE]
++    homes = [Path(path) for name, path in getattr(runner.config, "_runtime_profile_homes", ())
++             if name == PROFILE]
+     if len(homes) != 1:
+         return
+     home = homes[0].resolve()
+     try:
+-        require(home == get_hermes_home().resolve() / "profiles" / PROFILE
++        approved_home = (get_hermes_home().resolve() / "profiles" / PROFILE if runner._multiplex_on()
++                         else standalone_home(runner.config))
++        require(home == approved_home
+                 and process_ownership.owns(home) and authority_for_home(runner, home) is not None,
+                 "profile_writer_unavailable")
+         slack, data, model = approval(ROOT / "gateway" / "elp-standing.json")
+-        require(Path(__file__).with_name("elp_standing_inputs.py").is_file(), "data_backend_missing")
++        require((ROOT / "gateway" / "elp_standing_inputs.py").is_file(), "data_backend_missing")
+         release_imports()
+         await asyncio.to_thread(hydrate_profile_secret_sources, home)
+         values = build_profile_secret_scope(home)
+--- a/gateway/elp_multiplex.py
++++ b/gateway/elp_multiplex.py
+@@ -73,12 +73,17 @@
+ 
+     homes = [Path(path).resolve() for name, path in (getattr(runner.config, "_runtime_profile_homes", ()) or ())
+              if name == PROFILE]
+-    if (not runner._multiplex_on() or len(homes) != 1
++    from gateway.elp_host_bootstrap import standalone_home
++
++    primary_home = standalone_home(runner.config)
++    standalone = primary_home is not None
++    if (len(homes) != 1 or (not runner._multiplex_on() and primary_home != homes[0])
+             or not process_ownership.owns(homes[0])
+             or authority_for_home(runner, homes[0]) is None
+             or getattr(runner, "_elp_binding", None) is not None):
+-        raise RuntimeError("Data-Pipline multiplex writer unavailable")
+-    if (runner._profile_adapters.get(PROFILE, {}).get(Platform.SLACK) is not None
++        raise RuntimeError("Data-Pipline writer unavailable")
++    adapters = runner.adapters if standalone else runner._profile_adapters.get(PROFILE, {})
++    if (adapters.get(Platform.SLACK) is not None
+             or getattr(process, "lifecycle", None) is not None):
+         raise RuntimeError("Data-Pipline receiver or source composition rejected")
+     home = homes[0]
+@@ -86,18 +91,19 @@
+         raise RuntimeError("Retail country daily Slack scope rejected")
+ 
+     def authorize(workspace, channel, user, *, thread=None, adapter=None):
+-        current = runner._profile_adapters.get(PROFILE, {}).get(Platform.SLACK)
++        current = (runner.adapters if standalone else
++                   runner._profile_adapters.get(PROFILE, {})).get(Platform.SLACK)
+         if (current is None or not current._running or (adapter is not None and adapter is not current)
+                 or (workspace, channel, user) != (scope.workspace, scope.channel, scope.user)):
+             return False
+         with _runtime_scope(home):
+             if channel not in current._slack_allowed_channels() or current._is_ignored_channel(channel):
+                 return False
+-        source = current.build_source(chat_id=channel, chat_type="group", user_id=user,
+-                                      scope_id=workspace, thread_id=thread)
+-        identity = runner._canonicalize(source, transport_profile=PROFILE)
+-        return bool(identity_matches(identity, home) and
+-                    runner._is_user_authorized_for_source(source, allow_adapter_delegation=False))
++            source = current.build_source(chat_id=channel, chat_type="group", user_id=user,
++                                          scope_id=workspace, thread_id=thread)
++            identity = runner._canonicalize(source, transport_profile=None if standalone else PROFILE)
++            return bool(identity_matches(identity, home, standalone=standalone) and
++                        runner._is_user_authorized_for_source(source, allow_adapter_delegation=False))
+ 
+     bridge = Bridge(process, workspace=scope.workspace, app=scope.app, owner=scope.user,
+                     channel=scope.channel, profile=PROFILE, authorize_click=authorize)
+@@ -182,8 +188,8 @@
+                 root = thread or ts
+                 source = adapter.build_source(chat_id=channel, chat_type="group", user_id=user,
+                                               scope_id=scope.workspace, thread_id=root, message_id=ts)
+-                runner._canonicalize(source, transport_profile=PROFILE)
+-                if not identity_matches(identity_of(source), home):
++                runner._canonicalize(source, transport_profile=None if standalone else PROFILE)
++                if not identity_matches(identity_of(source), home, standalone=standalone):
+                     return
+                 threads[root] = None
+                 threads.move_to_end(root)
+@@ -238,15 +244,23 @@
+     return _profile_runtime_scope(home)
+ 
+ 
+-def identity_matches(identity, home):
+-    return (identity is not None and identity.multiplexed
++def identity_matches(identity, home, *, standalone=False):
++    return (identity is not None and identity.multiplexed is not standalone
+             and identity.transport_profile == identity.runtime_profile == PROFILE
+             and identity.authorization_home.resolve() == identity.runtime_home.resolve() == home)
+ 
+ 
+ def protected(runner, source):
+-    if (runner is None or getattr(source, "platform", None) != Platform.SLACK
+-            or not getattr(getattr(runner, "config", None), "multiplex_profiles", False)):
++    if runner is None or getattr(source, "platform", None) != Platform.SLACK:
++        return False
++    from gateway.elp_host_bootstrap import standalone_home
++
++    config = getattr(runner, "config", None)
++    if config is None:
++        return False
++    if standalone_home(config) is not None:
++        return True
++    if not getattr(config, "multiplex_profiles", False):
+         return False
+     identity = identity_of(source)
+     return (getattr(source, "profile", None) == PROFILE or
+--- a/gateway/elp_turn_boundary.py
++++ b/gateway/elp_turn_boundary.py
+@@ -132,16 +132,21 @@
+ 
+ 
+ def _bound_source(runner, source):
++    from gateway.elp_host_bootstrap import standalone_home
+     from gateway.elp_multiplex import identity_matches
+ 
+     binding = getattr(runner, '_elp_binding', None)
+-    if (binding is None or source is None or source.platform != Platform.SLACK
++    if binding is None:
++        return None
++    standalone = standalone_home(runner.config) is not None
++    if (source is None or source.platform != Platform.SLACK
+             or source.profile_route_rejected or source.delivered_via_upstream_relay
+             or (source.scope_id, source.chat_id) != (binding.workspace, binding.channel)
+-            or not identity_matches(identity_of(source), binding.home)):
++            or (standalone and source.profile is not None)
++            or not identity_matches(identity_of(source), binding.home, standalone=standalone)):
+         return None
+     owner = runner._transport_owner(source)
+-    if owner is None or owner[1] != binding.transport_profile:
++    if owner is None or owner[1] != (None if standalone else binding.transport_profile):
+         return None
+     return binding, owner[0]
+ 
+@@ -317,6 +322,13 @@
+         _stamp(runner, event, raw)
+ 
+ 
++def _authorized_bound_user(runner, proof):
++    from gateway.run import _profile_runtime_scope
++
++    with _profile_runtime_scope(proof.binding.home, hydrate_secrets=False):
++        return runner._is_user_authorized_for_source(proof.event.source, allow_adapter_delegation=False)
++
++
+ def _proof(runner, event):
+     if event is None:
+         return None
+@@ -325,7 +337,7 @@
+             and _origin(runner, event) == (proof.binding, proof.receiver)
+             and event.message_id == proof.route[5]
+             and (event.source.thread_id or event.message_id) == (proof.route[6] or proof.route[5])
+-            and runner._is_user_authorized_for_source(event.source, allow_adapter_delegation=False)):
++            and _authorized_bound_user(runner, proof)):
+         return proof
+     return None
+ 
+--- a/gateway/run_adapters.py
++++ b/gateway/run_adapters.py
+@@ -195,10 +195,19 @@
+         return ok
+ 
+     async def _connect_adapter_bounded(self, adapter, platform, *, is_reconnect: bool, initial: bool) -> bool:
++        async def connect():
++            home = self._standalone_elp_slack_home(platform)
++            if home is not None:
++                from gateway.run import _profile_runtime_scope
++
++                with _profile_runtime_scope(home, hydrate_secrets=False):
++                    return await adapter.connect(is_reconnect=is_reconnect)
++            return await adapter.connect(is_reconnect=is_reconnect)
++
+         timeout = self._platform_connect_timeout_secs(platform, initial=initial)
+         if timeout <= 0:
+-            return await adapter.connect(is_reconnect=is_reconnect)
+-        task = asyncio.ensure_future(adapter.connect(is_reconnect=is_reconnect))
++            return await connect()
++        task = asyncio.ensure_future(connect())
+         if await self._wait_or_detach(task, timeout):
+             return bool(await task)
+         raise TimeoutError(f"{platform.value} connect timed out after {timeout:g}s")
+@@ -837,7 +846,28 @@
+         # Empty-token primary configs can never reconnect; drop them so multiplex setups
+         # where a secondary profile owns the bot do not spin forever.
+         # See #64674.
+-        if not _platform_has_bot_credential(platform, platform_config):
++        elp_home = self._standalone_elp_slack_home(platform)
++        app_token = None
++        if elp_home is not None:
++            from gateway.elp_exact_vault_source import VaultUnavailable
++            from gateway.elp_host_bootstrap import slack_attempt, slack_explicitly_enabled
++
++            if not slack_explicitly_enabled(elp_home):
++                self._update_platform_runtime_status(platform.value, platform_state="disabled")
++                self._drop_from_reconnect_queue(platform, "disabled in profile config")
++                return
++            try:
++                exact_pair = await slack_attempt(self, elp_home, platform_config)
++            except VaultUnavailable:
++                self._bump_reconnect_backoff(platform, info, attempt, "elp_slack_vault_unavailable", None)
++                return
++            if exact_pair is None:
++                self._update_platform_runtime_status(platform.value, platform_state="fatal",
++                                                     error_code="elp_slack_policy_unavailable")
++                self._drop_from_reconnect_queue(platform, "Data-Pipline Slack policy unavailable")
++                return
++            platform_config, app_token = exact_pair
++        elif not _platform_has_bot_credential(platform, platform_config):
+             self._drop_from_reconnect_queue(platform, "no bot credential on queued config")
+             return
+         logger.info("Reconnecting %s (attempt %d)...", platform.value, attempt)
+@@ -845,10 +875,11 @@
+         try:
+             from gateway.platform_registry import platform_registry
+             # A re-armed plugin import + register() joins its load deadline: run it off the event loop.
+-            await self._run_in_executor_with_context(platform_registry.get, platform.value)
++            if elp_home is None:
++                await self._run_in_executor_with_context(platform_registry.get, platform.value)
+             adapter = await self._create_adapter_off_loop_deps(platform, platform_config)
+             if not adapter:
+-                if not self._adapter_may_heal(platform, platform_config):
++                if elp_home is not None or not self._adapter_may_heal(platform, platform_config):
+                     # Became builtin/registered-but-None: a config change is needed, so stop retrying.
+                     self._mark_adapter_unavailable(platform.value, platform, retrying=False, needs_attention=True)
+                     self._drop_from_reconnect_queue(platform, "adapter creation returned None")
+@@ -862,6 +893,8 @@
+                 return
+             carry_inbound_dedup(info.get("predecessor"), adapter)
+             self._wire_adapter_handlers(adapter)
++            if elp_home is not None:
++                adapter._elp_app_for_attempt = app_token
+             # is_reconnect keeps the server-side update queue so offline-period messages are delivered.
+             success = await self._connect_adapter_with_timeout(adapter, platform, is_reconnect=True)
+             if success:
+@@ -1438,6 +1471,8 @@
+         adapter.set_message_handler(message_handler or self._primary_message_handler())
+         adapter.set_fatal_error_handler(fatal_error_handler or self._handle_adapter_fatal_error)
+         adapter.set_session_store(self.session_store)
++        if busy_session_handler is None and self._standalone_elp_slack_home(adapter.platform) is not None:
++            busy_session_handler = self._make_default_profile_busy_session_handler(native_elp=True)
+         adapter.set_busy_session_handler(busy_session_handler or self._primary_busy_session_handler())
+         _set_reaction = getattr(adapter, "set_reaction_handler", None)
+         if callable(_set_reaction):
+@@ -1680,7 +1715,7 @@
+ 
+         return _handler.__get__(self)
+ 
+-    def _make_default_profile_busy_session_handler(self):
++    def _make_default_profile_busy_session_handler(self, *, native_elp=False):
+         """Busy-path twin of ``_make_default_profile_message_handler``: busy callbacks bypass the message
+         handler, so the routed scope and transport-home authorization must be re-established here or the
+         follow-up is authorized in whatever scope is ambient (#103717)."""
+@@ -1692,10 +1727,14 @@
+             profile_home = self._admit_primary_source(source, default_home)
+             if profile_home is None:
+                 return True  # rejected route: swallow, same disposition as the ingress gate
+-            async with _async_profile_runtime_scope(profile_home):
+-                return await self._handle_active_session_busy_message(
+-                    event, self._session_key_for_source(source)
+-                )
++            from gateway.session_ingress_context import native_callback
++
++            callback = native_callback(self, event, default_home) if native_elp else contextlib.nullcontext()
++            with callback:
++                async with _async_profile_runtime_scope(profile_home):
++                    return await self._handle_active_session_busy_message(
++                        event, self._session_key_for_source(source)
++                    )
+ 
+         return _handler
+ 
+@@ -1819,6 +1858,11 @@
+                 return hashlib.sha256(("hermes-mux:" + val.strip()).encode("utf-8", "surrogatepass")).hexdigest()[:16]
+         return None
+ 
++    def _standalone_elp_slack_home(self, platform) -> Path | None:
++        from gateway.elp_host_bootstrap import standalone_home
++
++        return standalone_home(self.config) if platform == Platform.SLACK else None
++
+     def _create_adapter(self, platform: Platform, config: Any) -> Optional[BasePlatformAdapter]:
+         """Create an adapter bound to this runner (every lifecycle path goes through here so
+         adapters can resolve inbound profile routes before handlers or connect())."""
+@@ -1834,6 +1878,8 @@
+         liveness watchdog killed the gateway (exit 75)."""
+         from gateway.platform_registry import platform_registry
+         # None (no registered entry) leaves create_adapter / the built-in path to decide as before.
++        if self._standalone_elp_slack_home(platform) is not None:
++            return self._create_adapter(platform, config)
+         deps_ok = await self._run_in_executor_with_context(platform_registry.ensure_deps, platform.value)
+         with platform_registry.deps_resolved_off_loop(deps_ok):
+             return self._create_adapter(platform, config)
+@@ -1846,6 +1892,10 @@
+             config.extra.setdefault(
+                 "thread_sessions_per_user", getattr(self.config, "thread_sessions_per_user", False)
+             )
++        if self._standalone_elp_slack_home(platform) is not None:
++            from gateway.elp_host_bootstrap import native_slack_adapter
++
++            return native_slack_adapter(config)
+         with _log_suppressed(logging.DEBUG, "Platform registry lookup for '%s' failed: %s", platform.value):
+             from gateway.platform_registry import platform_registry
+             if platform_registry.is_registered(platform.value):
+--- a/gateway/run_bootstrap.py
++++ b/gateway/run_bootstrap.py
+@@ -800,6 +800,13 @@
+         if config is None:  # the first load read the default root's platforms under its scope
+             resolved_config = _reload_config_keeping_multiplex_verdict(resolved_config)
+ 
++    from gateway.elp_host_bootstrap import standalone_home
++    elp_home = standalone_home(resolved_config)
++    if elp_home is not None:
++        # Pin cron and every consumer of the reserved roster to this writer.
++        from gateway.elp_host_bootstrap import PROFILE
++        resolved_config._runtime_profile_homes = ((PROFILE, elp_home),)
++
+     # Multiplex-only: the ONE host gateway decides first. Attach to it, make it serve this profile,
+     # replace it (--replace) or refuse — before anything below binds a port or claims a PID file.
+     _host_decision = await _host_attach_or_none(replace, force)
+@@ -844,7 +851,7 @@
+         finally:
+             unpin_launch_store(_launch_store_pin)
+         await initialize_gateway_runtime(runner)
+-        if elp_standing is not None and runner._multiplex_on():
++        if elp_standing is not None and (runner._multiplex_on() or elp_home is not None):
+             try:
+                 from inspect import isawaitable
+                 composition = elp_standing(runner)
+--- a/gateway/run_startup.py
++++ b/gateway/run_startup.py
+@@ -1228,6 +1228,8 @@
+     async def _start_prefilter_platforms(self) -> tuple[bool, int, list, list]:
+         """Create + wire an adapter per enabled platform (no connects). Returns
+         (aborted, enabled_platform_count, multiplex_skipped_platforms, pending_connects)."""
++        from gateway.elp_exact_vault_source import VaultUnavailable
++        from gateway.elp_host_bootstrap import slack_attempt, slack_explicitly_enabled
+         from gateway.run import _platform_has_bot_credential
+         enabled_platform_count = 0
+         _multiplex_on = self._multiplex_on()
+@@ -1252,8 +1254,29 @@
+                 )
+                 _multiplex_skipped_platforms.append(platform)
+                 continue
+-            enabled_platform_count += 1
+-            adapter = await self._create_adapter_off_loop_deps(platform, platform_config)
++            elp_home = self._standalone_elp_slack_home(platform)
++            attempt_config, app_token = platform_config, None
++            if elp_home is not None:
++                if not slack_explicitly_enabled(elp_home):
++                    self._update_platform_runtime_status(platform.value, platform_state="disabled")
++                    continue
++                enabled_platform_count += 1
++                try:
++                    exact_pair = await slack_attempt(self, elp_home, platform_config)
++                except VaultUnavailable:
++                    self._update_platform_runtime_status(platform.value, platform_state="retrying",
++                                                         error_code="elp_slack_vault_unavailable")
++                    self._failed_platforms[platform] = self._startup_retry_entry(platform, None, platform_config)
++                    continue
++                if exact_pair is None:
++                    self._startup_parked_platforms = True
++                    self._update_platform_runtime_status(platform.value, platform_state="fatal",
++                                                         error_code="elp_slack_policy_unavailable")
++                    continue
++                attempt_config, app_token = exact_pair
++            else:
++                enabled_platform_count += 1
++            adapter = await self._create_adapter_off_loop_deps(platform, attempt_config)
+             if not adapter:
+                 # Distinguish between missing builtin deps and missing plugin
+                 if platform.value in {m.value for m in Platform.__members__.values()}:
+@@ -1265,7 +1288,7 @@
+                     )
+                 # Only a platform that can heal on its own is queued for the reconnect watcher; either way
+                 # flag it so the unserved enabled platform is visible.
+-                heals = self._adapter_may_heal(platform, platform_config)
++                heals = elp_home is None and self._adapter_may_heal(platform, platform_config)
+                 self._mark_adapter_unavailable(platform.value, platform, retrying=heals, needs_attention=True)
+                 if heals:
+                     self._failed_platforms[platform] = self._startup_retry_entry(platform, None, platform_config)
+@@ -1273,6 +1296,8 @@
+             # Under multiplexing the default profile needs the same whole-handler runtime scope as a
+             # secondary (authorization and prompt rendering run before the agent-turn scope).
+             self._wire_adapter_handlers(adapter)
++            if elp_home is not None:
++                adapter._elp_app_for_attempt = app_token
+             _pending_connects.append((platform, platform_config, adapter))
+         return False, enabled_platform_count, _multiplex_skipped_platforms, _pending_connects
+ 
