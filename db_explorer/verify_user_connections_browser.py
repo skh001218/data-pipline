@@ -306,12 +306,14 @@ def verify_country_simple(page, identifier, fixture):
     print('PASS owned Country simple Chromium: saved reconnect, first and second pages, masked search', flush=True)
 
 
-def batch_response(page, operation, action):
+def batch_response(page, operation, action, *, connection_id=None):
     with page.expect_response(lambda response: response.url.endswith(EXPLORER + 'read')
                               and response.request.method == 'POST'
                               and response.request.post_data_json.get('op') == operation) as received:
         value = action()
     response = received.value
+    if connection_id is not None:
+        assert response.request.post_data_json['id'] == connection_id, operation
     body = response.json()
     assert response.status == 200 and 'data' in body, (operation, response.status, body)
     return value, body['data']
@@ -323,6 +325,7 @@ def await_stage2_receipt(stage2):
     release = directory / 'receipt.json'
     deadline = monotonic() + 40
     while not release.is_file():
+        assert not (directory / 'failed').exists(), 'Stage2 fixture publication failed'
         assert monotonic() < deadline, 'Stage2 PostgreSQL writer did not return a verified receipt'
         sleep(0.1)
     return json.loads(release.read_text())
@@ -445,47 +448,68 @@ def verify_stage2_current(page, fixture):
     [destination] = api(page, EXPLORER + 'connections')['allowedDestinations']
     page.get_by_role('tab', name='데이터 마트 DB', exact=True).click()
     mode = page.get_by_role('switch', name='전문가 모드')
-    if mode.get_attribute('aria-checked') == 'false':
-        mode.click()
+    expect(mode).to_have_attribute('aria-checked', 'false')
     panel = page.locator('#explorer-mart-panel')
     tree = panel.get_by_role('region', name='개체 탐색')
     mart = tree.get_by_role('button', name=re.compile(r'^' + re.escape(smoke['mart']) + r'\b'))
     refresh = tree.get_by_role('button', name='새로 고침', exact=True)
 
-    _, initial = batch_response(page, 'batch.list', lambda: register_installed(
+    saved, initial = batch_response(page, 'batch.list', lambda: register_installed(
         page, destination, 'Owned Stage2 current', 'fixture_reader', fixture['password']))
     assert initial['status'] == 'ok' and initial['marts'] == [] and initial['stage2_unpublished'] is True, initial
+    [connection] = connections(page)
+    assert connection['id'] == saved['id']
     expect(tree.get_by_text('아직 게시본이 없는 Stage2 마트가 있습니다.', exact=True)).to_be_visible()
     expect(mart).to_have_count(0)
+    expect(refresh).to_be_visible()
+    expect(refresh).to_be_enabled()
+
+    unexpected = []
+
+    def watch_request(request):
+        path = urlsplit(request.url).path
+        if request.is_navigation_request() or path in {EXPLORER + action for action in ('connect', 'register', 'resolve')}:
+            unexpected.append(path)
+
+    page.on('request', watch_request)
     rows = await_stage2_receipt(smoke)
 
-    _, listing = batch_response(page, 'batch.list', refresh.click)
-    assert listing['status'] == 'ok', listing
+    _, listing = batch_response(page, 'batch.list', refresh.click, connection_id=saved['id'])
+    assert listing['status'] == 'ok' and listing['stage2_unpublished'] is False, listing
     [published] = listing['marts']
     assert published['mart_id'] == smoke['mart'] and published['published_version'] == 1
-    assert published['source_table'] == 'game_demo.purchases'
-    for label in ('배치 마트 (1)', published['source_id'] + ' · 마트 (1)'):
-        branch = tree.locator('summary').filter(has_text=label)
-        expect(branch).to_be_visible()
-        if not branch.evaluate('(node) => node.parentElement.open'):
-            branch.click()
+    assert published['source_id'] == smoke['source_id'] and published['source_table'] == 'game_demo.purchases'
+    expect(mart).to_be_visible()
+    expect(tree.get_by_text('아직 게시본이 없는 Stage2 마트가 있습니다.', exact=True)).to_have_count(0)
+    expect(mode).to_have_attribute('aria-checked', 'false')
+    expect(refresh).to_be_visible()
+    expect(refresh).to_be_enabled()
 
-    _, overview = batch_response(page, 'batch.overview', mart.click)
-    assert overview['row_count'] == {'status': 'ok', 'value': 7}
     detail = panel.get_by_role('region', name='개체 상세')
-    _, preview = batch_response(page, 'batch.preview', detail.get_by_role('button', name='데이터', exact=True).click)
+    _, preview = batch_response(page, 'batch.simple_preview', mart.click,
+                                connection_id=saved['id'])
     columns = ['day', 'category', 'total']
     assert preview['status'] == 'ok' and preview['columns'] == columns
     assert preview['rows'] == [dict(zip(columns, row, strict=True)) for row in rows]
     table = detail.get_by_role('region', name='마트 데이터 미리보기')
     expect(table.get_by_role('columnheader')).to_have_text(columns)
     expect(table.locator('tbody tr')).to_have_count(7)
+    expect(table.locator('tbody td')).to_have_text([value for row in rows for value in row])
+    expect(refresh).to_be_visible()
+    expect(mode).to_have_attribute('aria-checked', 'false')
+
+    _, overview = batch_response(page, 'batch.overview', mode.click, connection_id=saved['id'])
+    assert overview['row_count'] == {'status': 'ok', 'value': 7}
     _, lineage = batch_response(page, 'batch.lineage',
-                                detail.get_by_role('button', name='원천 계보', exact=True).click)
+                                detail.get_by_role('button', name='원천 계보', exact=True).click,
+                                connection_id=saved['id'])
     assert lineage['status'] == 'ok'
     assert lineage['edges'] == [{'kind': 'lineage', 'from': 'game_demo.purchases', 'to': smoke['mart']}]
     expect(detail.get_by_text(f'game_demo.purchases → {smoke["mart"]}', exact=True)).to_be_visible()
-    print('PASS Stage2 current registry browser: empty before approval, one mart and seven rows after refresh', flush=True)
+    assert connections(page) == [connection]
+    assert not unexpected, unexpected
+    print('PASS Chromium OTP and simple-mode refresh: same saved connection, first mart v1 and seven verified rows',
+          flush=True)
 
 
 def verify_dynamic(page, csrf, fixture, installed):

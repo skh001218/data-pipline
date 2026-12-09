@@ -63,7 +63,6 @@ STAGE2_CATEGORY_ROWS = [
 ]
 
 STAGE2_CURRENT_DATABASE = 'stage2_current_fixture'
-STAGE2_CURRENT_WRITER = 'stage2_current_writer'
 
 
 def ctl_schema():
@@ -520,80 +519,31 @@ def publish_stage2_category_fixture(compose):
 
 
 def verify_stage2_current_deployment(compose, browser, stage, cert, url, secret):
-    schema = STAGE2_SCHEMA
-    mart = STAGE2_CATEGORY_MART
-    writer = STAGE2_CURRENT_WRITER
-
-    def pg(statement):
-        return stage2_pg(compose, statement, database=STAGE2_CURRENT_DATABASE)
+    from stage2_current_fixture import current_publication
 
     stage2_pg(compose, f"""
         CREATE ROLE fixture_reader LOGIN PASSWORD '{secret}';
         CREATE DATABASE {STAGE2_CURRENT_DATABASE};
     """, database='postgres')
-    pg(f"""
-        BEGIN;
-        CREATE ROLE {schema}_owner NOLOGIN;
-        CREATE ROLE {writer} NOLOGIN;
-        CREATE SCHEMA {schema} AUTHORIZATION {schema}_owner;
-        SET LOCAL ROLE {schema}_owner;
-        CREATE TABLE {schema}.mart_registry (
-            mart_name text PRIMARY KEY,
-            table_name text NOT NULL,
-            time_column text NOT NULL,
-            category_column text,
-            metric_column text NOT NULL,
-            metric_unit text NOT NULL,
-            source_ref text NOT NULL,
-            current_version int NOT NULL,
-            published_at timestamptz NOT NULL
-        );
-        RESET ROLE;
-        GRANT USAGE, CREATE ON SCHEMA {schema} TO {writer};
-        GRANT INSERT ON {schema}.mart_registry TO {writer};
-        GRANT USAGE ON SCHEMA {schema} TO fixture_reader;
-        GRANT SELECT ON {schema}.mart_registry TO fixture_reader;
-        ALTER DEFAULT PRIVILEGES FOR ROLE {writer} IN SCHEMA {schema} GRANT SELECT ON TABLES TO fixture_reader;
-        COMMIT;
-    """)
-    assert pg(f"""
-        SET ROLE fixture_reader;
-        SELECT count(*), to_regclass('{schema}.{mart}') IS NULL FROM {schema}.mart_registry;
-    """) == '0|t'
-
-    def publish():
-        values = ', '.join(f"(1, '{day}', '{category}', {total})" for day, category, total in STAGE2_CATEGORY_ROWS)
-        pg(f"""
-            BEGIN;
-            SET LOCAL ROLE {writer};
-            CREATE TABLE {schema}.{mart} (
-                version int NOT NULL, day date NOT NULL, category text NOT NULL, total numeric NOT NULL,
-                PRIMARY KEY (version, day, category)
-            );
-            INSERT INTO {schema}.{mart} VALUES {values};
-            INSERT INTO {schema}.mart_registry
-                (mart_name, table_name, time_column, category_column, metric_column, metric_unit,
-                 source_ref, current_version, published_at)
-            VALUES ('{mart}', '{mart}', 'day', 'category', 'total', 'KRW', '{STAGE2_RELATION}', 1, now());
-            COMMIT;
-        """)
-        assert pg(f"""
-            SET ROLE fixture_reader;
-            SELECT count(*) FROM {schema}.mart_registry;
-            SELECT count(*), sum(total)::numeric(12,2) FROM {schema}.{mart} WHERE version = 1;
-        """).splitlines() == ['1', '7|47300.00']
-        return STAGE2_CATEGORY_ROWS
-
     admin, _ = https_fixture_client(url, cert)()
     assert retry(lambda: admin('/healthz')) == (200, {'status': 'ok'})
     csrf = login_fixture_user(stage, admin, ADMIN)
     assert admin('/api/admin/users', {'email': READER, 'action': 'add'}, csrf)[0] == 200
     rendezvous = stage / 'stage2-current'
     rendezvous.mkdir(mode=0o700)
-    payload = {'url': url, 'password': secret, 'viewer': READER, 'capture': str(stage / 'capture'),
-               'stage2_current': {'mart': mart, 'directory': str(rendezvous)}}
-    run_owned_browser([browser, '-B', str(ROOT / 'db_explorer/verify_user_connections_browser.py'), str(cert)],
-                      payload, compose=compose, rendezvous=rendezvous, publish=publish)
+    with current_publication(compose, stage, STAGE2_CURRENT_DATABASE, url) as (source_id, approve):
+        def publish():
+            rows = approve()
+            assert rows == STAGE2_CATEGORY_ROWS, rows
+            print('PASS approved Stage2 filming Gold: writer-owned mart, registry v1 and seven source SQL aggregates',
+                  flush=True)
+            return rows
+
+        payload = {'url': url, 'password': secret, 'viewer': READER, 'capture': str(stage / 'capture'),
+                   'stage2_current': {'mart': STAGE2_CATEGORY_MART, 'source_id': source_id,
+                                      'directory': str(rendezvous)}}
+        run_owned_browser([browser, '-B', str(ROOT / 'db_explorer/verify_user_connections_browser.py'), str(cert)],
+                          payload, compose=compose, rendezvous=rendezvous, publish=publish)
 
 
 def run_owned_browser(command, payload, *, compose, rendezvous, publish=None):
@@ -621,7 +571,11 @@ def run_owned_browser(command, payload, *, compose, rendezvous, publish=None):
             assert daily['ref'] != category['ref'] and daily['checksum'] != category['checksum']
             receipts = {STAGE2_MART: daily, STAGE2_CATEGORY_MART: category}
         else:
-            receipts = publish()
+            try:
+                receipts = publish()
+            except Exception:
+                (rendezvous / 'failed').touch()
+                raise
         pending = rendezvous / 'receipt.tmp'
         pending.write_text(json.dumps(receipts))
         pending.replace(rendezvous / 'receipt.json')
@@ -873,6 +827,9 @@ marts:
     if stage2_image:
         overlay['services']['db-explorer'].update(image=stage2_image, pull_policy='never')
     if verify_current:
+        socket_dir = stage / 'pg-socket'
+        socket_dir.mkdir()
+        overlay['services']['pg']['volumes'].append(f'{socket_dir}:/var/run/postgresql')
         # The Explorer image also contains the ingress and egress entry points.
         for service in ('ingress', 'egress'):
             overlay['services'][service] = {'image': stage2_image, 'pull_policy': 'never'}
