@@ -8,8 +8,6 @@ import psycopg
 from psycopg import sql
 from psycopg.rows import dict_row
 
-from nl_mart.stage2_dynamic_gold import _identifier
-
 from .mart_catalog import _pg_unavailable, _preview_options, _preview_page
 from .pg_catalog import CatalogRequestError, DEFAULT_ROWS, MAX_ROWS
 from .retail_mart_catalog import _browser_integer
@@ -62,6 +60,17 @@ _BINDING_ID = re.compile(r"stage2:[0-9a-f]{64}")
 _CHECKSUM = re.compile(r"[0-9a-f]{64}")
 _METRIC_ID = re.compile(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*")
 _SOURCE_RELATION = re.compile(r"[a-z_][a-z0-9_]{0,62}\.[a-z_][a-z0-9_]{0,62}")
+_SQL_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,62}")
+_SYSTEM_COLUMNS = frozenset({"tableoid", "xmin", "cmin", "xmax", "cmax", "ctid", "oid"})
+
+
+def _identifier(value, *, reserved=()):
+    # Keep the same identifier boundary without importing the publisher into the read-only image.
+    if type(value) is not str or not _SQL_IDENTIFIER.fullmatch(value):
+        raise ValueError("Invalid Stage 2 identifier")
+    folded = value.lower()
+    if folded.startswith(("stage2_", "pg_")) or folded in _SYSTEM_COLUMNS or folded in reserved:
+        raise ValueError("Reserved Stage 2 identifier")
 
 _DISCOVER = sql.SQL("""
 SELECT n.nspname AS schema_name, c.relname AS table_name, c.oid AS table_oid, a.attname AS column_name,

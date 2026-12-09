@@ -62,6 +62,9 @@ STAGE2_CATEGORY_ROWS = [
     ['2026-11-10', 'CURRENCY', '11000.00'],
 ]
 
+STAGE2_CURRENT_DATABASE = 'stage2_current_fixture'
+STAGE2_CURRENT_WRITER = 'stage2_current_writer'
+
 
 def ctl_schema():
     tree = ast.parse((ROOT / 'src/generalization/b5_batch_ctl.py').read_text())
@@ -516,7 +519,84 @@ def publish_stage2_category_fixture(compose):
     return receipt
 
 
-def run_owned_browser(command, payload, *, compose, rendezvous):
+def verify_stage2_current_deployment(compose, browser, stage, cert, url, secret):
+    schema = STAGE2_SCHEMA
+    mart = STAGE2_CATEGORY_MART
+    writer = STAGE2_CURRENT_WRITER
+
+    def pg(statement):
+        return stage2_pg(compose, statement, database=STAGE2_CURRENT_DATABASE)
+
+    stage2_pg(compose, f"""
+        CREATE ROLE fixture_reader LOGIN PASSWORD '{secret}';
+        CREATE DATABASE {STAGE2_CURRENT_DATABASE};
+    """, database='postgres')
+    pg(f"""
+        BEGIN;
+        CREATE ROLE {schema}_owner NOLOGIN;
+        CREATE ROLE {writer} NOLOGIN;
+        CREATE SCHEMA {schema} AUTHORIZATION {schema}_owner;
+        SET LOCAL ROLE {schema}_owner;
+        CREATE TABLE {schema}.mart_registry (
+            mart_name text PRIMARY KEY,
+            table_name text NOT NULL,
+            time_column text NOT NULL,
+            category_column text,
+            metric_column text NOT NULL,
+            metric_unit text NOT NULL,
+            source_ref text NOT NULL,
+            current_version int NOT NULL,
+            published_at timestamptz NOT NULL
+        );
+        RESET ROLE;
+        GRANT USAGE, CREATE ON SCHEMA {schema} TO {writer};
+        GRANT INSERT ON {schema}.mart_registry TO {writer};
+        GRANT USAGE ON SCHEMA {schema} TO fixture_reader;
+        GRANT SELECT ON {schema}.mart_registry TO fixture_reader;
+        ALTER DEFAULT PRIVILEGES FOR ROLE {writer} IN SCHEMA {schema} GRANT SELECT ON TABLES TO fixture_reader;
+        COMMIT;
+    """)
+    assert pg(f"""
+        SET ROLE fixture_reader;
+        SELECT count(*), to_regclass('{schema}.{mart}') IS NULL FROM {schema}.mart_registry;
+    """) == '0|t'
+
+    def publish():
+        values = ', '.join(f"(1, '{day}', '{category}', {total})" for day, category, total in STAGE2_CATEGORY_ROWS)
+        pg(f"""
+            BEGIN;
+            SET LOCAL ROLE {writer};
+            CREATE TABLE {schema}.{mart} (
+                version int NOT NULL, day date NOT NULL, category text NOT NULL, total numeric NOT NULL,
+                PRIMARY KEY (version, day, category)
+            );
+            INSERT INTO {schema}.{mart} VALUES {values};
+            INSERT INTO {schema}.mart_registry
+                (mart_name, table_name, time_column, category_column, metric_column, metric_unit,
+                 source_ref, current_version, published_at)
+            VALUES ('{mart}', '{mart}', 'day', 'category', 'total', 'KRW', '{STAGE2_RELATION}', 1, now());
+            COMMIT;
+        """)
+        assert pg(f"""
+            SET ROLE fixture_reader;
+            SELECT count(*) FROM {schema}.mart_registry;
+            SELECT count(*), sum(total)::numeric(12,2) FROM {schema}.{mart} WHERE version = 1;
+        """).splitlines() == ['1', '7|47300.00']
+        return STAGE2_CATEGORY_ROWS
+
+    admin, _ = https_fixture_client(url, cert)()
+    assert retry(lambda: admin('/healthz')) == (200, {'status': 'ok'})
+    csrf = login_fixture_user(stage, admin, ADMIN)
+    assert admin('/api/admin/users', {'email': READER, 'action': 'add'}, csrf)[0] == 200
+    rendezvous = stage / 'stage2-current'
+    rendezvous.mkdir(mode=0o700)
+    payload = {'url': url, 'password': secret, 'viewer': READER, 'capture': str(stage / 'capture'),
+               'stage2_current': {'mart': mart, 'directory': str(rendezvous)}}
+    run_owned_browser([browser, '-B', str(ROOT / 'db_explorer/verify_user_connections_browser.py'), str(cert)],
+                      payload, compose=compose, rendezvous=rendezvous, publish=publish)
+
+
+def run_owned_browser(command, payload, *, compose, rendezvous, publish=None):
     def run_browser():
         subprocess.run(command, input=json.dumps(payload), text=True, check=True,
                        timeout=160 if rendezvous else 120)
@@ -535,10 +615,13 @@ def run_owned_browser(command, payload, *, compose, rendezvous):
                     continue
                 raise AssertionError('Stage2 browser did not reach the pre-publication checkpoint') from None
             raise AssertionError('Stage2 browser exited before requesting publication')
-        daily = publish_stage2_fixture(compose)
-        category = publish_stage2_category_fixture(compose)
-        assert daily['ref'] != category['ref'] and daily['checksum'] != category['checksum']
-        receipts = {STAGE2_MART: daily, STAGE2_CATEGORY_MART: category}
+        if publish is None:
+            daily = publish_stage2_fixture(compose)
+            category = publish_stage2_category_fixture(compose)
+            assert daily['ref'] != category['ref'] and daily['checksum'] != category['checksum']
+            receipts = {STAGE2_MART: daily, STAGE2_CATEGORY_MART: category}
+        else:
+            receipts = publish()
         pending = rendezvous / 'receipt.tmp'
         pending.write_text(json.dumps(receipts))
         pending.replace(rendezvous / 'receipt.json')
@@ -611,29 +694,36 @@ def verify(stage, *, realtime):
     from custom_sql_fixture import APPROVED_SQL as SAMPLE_SQL, CROSS_SQL, build_custom_sql_fixture  # pyright: ignore[reportMissingImports]
 
     primary = SAMPLE_SQL.replace(b'\r\n', b'\n')
-    verify_source = os.environ.get('DBX_VERIFY_SOURCE_WIZARD') == '1'
-    verify_ddl = os.environ.get('DBX_VERIFY_TABLE_DDL') == '1'
-    verify_query = os.environ.get('DBX_VERIFY_BATCH_QUERY') == '1'
-    verify_rt_query = realtime and os.environ.get('DBX_VERIFY_REALTIME_QUERY') == '1'
-    verify_owned = os.environ.get('DBX_VERIFY_USER_CONNECTIONS') == '1'
-    verify_stage2 = os.environ.get('DBX_VERIFY_STAGE2_WEB') == '1'
+    verify_current = os.environ.get('DBX_VERIFY_STAGE2_CURRENT') == '1'
+    verify_source = not verify_current and os.environ.get('DBX_VERIFY_SOURCE_WIZARD') == '1'
+    verify_ddl = not verify_current and os.environ.get('DBX_VERIFY_TABLE_DDL') == '1'
+    verify_query = not verify_current and os.environ.get('DBX_VERIFY_BATCH_QUERY') == '1'
+    verify_rt_query = not verify_current and realtime and os.environ.get('DBX_VERIFY_REALTIME_QUERY') == '1'
+    verify_owned = not verify_current and os.environ.get('DBX_VERIFY_USER_CONNECTIONS') == '1'
+    verify_stage2 = not verify_current and os.environ.get('DBX_VERIFY_STAGE2_WEB') == '1'
     stage2_image = os.environ.get('DBX_VERIFY_STAGE2_IMAGE')
-    verify_country = verify_owned or os.environ.get('DBX_VERIFY_COUNTRY') == '1'
+    verify_country = not verify_current and (verify_owned or os.environ.get('DBX_VERIFY_COUNTRY') == '1')
     if verify_stage2 and not verify_owned:
         raise SystemExit('DBX_VERIFY_STAGE2_WEB=1 requires DBX_VERIFY_USER_CONNECTIONS=1 in basic mode')
-    if stage2_image and not verify_stage2:
-        raise SystemExit('DBX_VERIFY_STAGE2_IMAGE requires DBX_VERIFY_STAGE2_WEB=1')
-    if verify_owned:
-        if (realtime or verify_source or verify_ddl or verify_query
-                or os.environ.get('DBX_VERIFY_REALTIME_QUERY') == '1'):
-            raise SystemExit('DBX_VERIFY_USER_CONNECTIONS=1 requires basic mode with no legacy add-ons except Country')
+    if stage2_image and not (verify_stage2 or verify_current):
+        raise SystemExit('DBX_VERIFY_STAGE2_IMAGE requires DBX_VERIFY_STAGE2_WEB=1 or DBX_VERIFY_STAGE2_CURRENT=1')
+    if verify_current and realtime:
+        raise SystemExit('DBX_VERIFY_STAGE2_CURRENT=1 requires basic mode')
+    if verify_current and not stage2_image:
+        raise SystemExit('DBX_VERIFY_STAGE2_CURRENT=1 requires a local DBX_VERIFY_STAGE2_IMAGE')
+    if verify_owned and (realtime or verify_source or verify_ddl or verify_query
+                         or os.environ.get('DBX_VERIFY_REALTIME_QUERY') == '1'):
+        raise SystemExit('DBX_VERIFY_USER_CONNECTIONS=1 requires basic mode with no legacy add-ons except Country')
+    if verify_owned or verify_current:
         browser = os.environ.get('DBX_VERIFY_BROWSER_PYTHON')
         if not browser or not os.access(browser, os.X_OK):
-            raise SystemExit('DBX_VERIFY_USER_CONNECTIONS=1 requires an executable DBX_VERIFY_BROWSER_PYTHON with Chromium')
+            mode = 'DBX_VERIFY_STAGE2_CURRENT' if verify_current else 'DBX_VERIFY_USER_CONNECTIONS'
+            raise SystemExit(f'{mode}=1 requires an executable DBX_VERIFY_BROWSER_PYTHON with Chromium')
     cert, key = tls_fixture(stage, 'pg')
     artifacts = stage / 'artifacts'
     artifacts.mkdir(mode=0o755)
-    source = f'''source_id: fixture-source
+    if not verify_current:
+        source = f'''source_id: fixture-source
 definitions:
   meaning: Each row is one stored item.
 marts:
@@ -648,12 +738,12 @@ marts:
     approved_by: fixture-reviewer
     approved_at: "2026-12-01T00:00:00Z"
 '''
-    (artifacts / 'source.yaml').write_text(source)
-    (artifacts / 'approved.sql').write_text(APPROVED_SQL)
-    (artifacts / 'published-custom.sql').write_bytes(primary)
-    custom = build_custom_sql_fixture(connection_id='batch', binding_id='published-binding', mart_id='published-custom',
-        adapter_revision='verification', context={'run_id': 'synthetic-custom'}, candidate_ref='custom-candidate',
-        source_config=source.encode(), approved_sql=primary, approved_sql_sha256=sha256(primary).hexdigest(), cross_sql=CROSS_SQL)
+        (artifacts / 'source.yaml').write_text(source)
+        (artifacts / 'approved.sql').write_text(APPROVED_SQL)
+        (artifacts / 'published-custom.sql').write_bytes(primary)
+        custom = build_custom_sql_fixture(connection_id='batch', binding_id='published-binding', mart_id='published-custom',
+            adapter_revision='verification', context={'run_id': 'synthetic-custom'}, candidate_ref='custom-candidate',
+            source_config=source.encode(), approved_sql=primary, approved_sql_sha256=sha256(primary).hexdigest(), cross_sql=CROSS_SQL)
     ddl_bindings = []
     ddl = stage / 'ddl'
     if verify_ddl:
@@ -729,6 +819,15 @@ marts:
                             'source_config': 'source.yaml', 'approved_sql': 'approved.sql'},
                            {'connection': 'batch', 'binding_id': 'published-binding', 'mart_id': 'published-custom',
                             'source_config': 'source.yaml', 'approved_sql': 'published-custom.sql'}]}
+    if verify_current:
+        install.update(
+            connections=[dict(id='stage2-current', name='Stage2 current fixture', engine='postgresql',
+                              tab='mart', host='pg', port=5432, database=STAGE2_CURRENT_DATABASE, tls='verify-full')],
+            user_connections={'installed_destinations': ['stage2-current']},
+            user_egress={'enabled': True, 'allow_private': True, 'private_cidrs': [subnet]},
+            masks=[], mart_artifacts=[],
+        )
+        pins = {'db-stage2-current': pins['db-source'], 'mail': pins['mail']}
     if verify_owned:
         installed = ['source', 'country']
         if verify_stage2:
@@ -759,7 +858,7 @@ marts:
         'db-explorer': {'environment': {'PGSSLROOTCERT': '/tls/tls.crt', 'SSL_CERT_FILE': '/tls/tls.crt'}},
         'clickhouse-fixture': {'pull_policy': 'never', 'environment': {'CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT': '1',
                                 'CLICKHOUSE_PASSWORD': ch_admin}},
-        'pg': postgres_fixture(stage, pins['db-source'], logical=verify_source),
+        'pg': postgres_fixture(stage, network + '.51', logical=verify_source),
         'sink': {'image': 'python:3.13.13-slim', 'pull_policy': 'never',
                  'networks': {'databases': {'ipv4_address': pins['mail']}},
                  'volumes': [fixture_mount, f'{stage / "capture"}:/capture', f'{__file__}:/fixture_sink.py:ro'],
@@ -773,6 +872,10 @@ marts:
         overlay['services'][dynamic_host] = postgres_fixture(dynamic_tls, dynamic_ip)
     if stage2_image:
         overlay['services']['db-explorer'].update(image=stage2_image, pull_policy='never')
+    if verify_current:
+        # The Explorer image also contains the ingress and egress entry points.
+        for service in ('ingress', 'egress'):
+            overlay['services'][service] = {'image': stage2_image, 'pull_policy': 'never'}
     override = stage / 'fixture.json'
     override.write_text(json.dumps(overlay))
     project = ('dbx-owned-' if verify_owned else 'dbx-deployed-') + uuid4().hex[:12]
@@ -791,14 +894,17 @@ marts:
 
     secret = token_hex(24)
     note = token_hex(16)
-    b5_rows, b5_head, b5_statement = b5_fixture_rows()
-    if verify_owned:
+    if not verify_current:
+        b5_rows, b5_head, b5_statement = b5_fixture_rows()
+    if verify_owned or verify_current:
         check_owned_subnet(subnet)
     if stage2_image:
         expected_image = subprocess.check_output(
             ['docker', 'image', 'inspect', '--format', '{{.Id}}', stage2_image], text=True, timeout=10).strip()
     try:
-        if stage2_image:
+        if verify_current:
+            build = compose('up', '-d', '--no-build', '--pull', 'never', timeout=100, checked=False)
+        elif stage2_image:
             compose('build', 'ingress', 'egress', timeout=100)
             build = compose('up', '-d', '--no-build', '--pull', 'never', timeout=100, checked=False)
         else:
@@ -811,6 +917,10 @@ marts:
                 ['docker', 'inspect', '--format', '{{.Image}}', container], text=True, timeout=10).strip()
             assert actual_image == expected_image
         retry(lambda: compose('exec', '-T', 'pg', 'pg_isready', '-h', '127.0.0.1'))
+        if verify_current:
+            url = 'https://' + compose('port', 'ingress', '8443').stdout.strip()
+            verify_stage2_current_deployment(compose, browser, stage, cert, url, secret)
+            return
         compose('exec', '-T', 'pg', 'psql', '-U', 'postgres', '-v', 'ON_ERROR_STOP=1', payload=f"""
             {'GRANT' if verify_owned else 'REVOKE'} TEMP ON DATABASE postgres {'TO' if verify_owned else 'FROM'} PUBLIC;
             {ORIGINAL_DDL}

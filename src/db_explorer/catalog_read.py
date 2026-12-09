@@ -237,9 +237,9 @@ def build_reader(registry, configured_masks, artifacts=None, *, ddl_history=None
         if op != 'batch.list' and not pending_detail:
             return read(target, handle, op, args)
         from db_explorer.pg_catalog import CatalogRequestError
-        from db_explorer.stage2_mart_catalog import Stage2MartCatalog
+        from db_explorer.stage2_current_registry import CurrentRegistryCatalog
 
-        catalog = Stage2MartCatalog(handle.connection, masks=masks.get(target.id, {}))
+        catalog = CurrentRegistryCatalog(handle.connection, masks=masks.get(target.id, {}))
         if op == 'batch.list':
             # Preserve legacy/Country output when the reader has no enrolled Stage2 schema.
             previous = read(target, handle, op, args)
