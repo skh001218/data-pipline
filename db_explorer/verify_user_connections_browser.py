@@ -306,6 +306,108 @@ def verify_country_simple(page, identifier, fixture):
     print('PASS owned Country simple Chromium: saved reconnect, first and second pages, masked search', flush=True)
 
 
+def verify_stage2(page, csrf, destination, fixture):
+    stage2 = fixture['stage2']
+    mart_id = stage2['mart']
+    panel = page.locator('#explorer-mart-panel')
+    tree = panel.get_by_role('region', name='개체 탐색')
+    mart_button = tree.get_by_role('button', name=re.compile(r'^' + re.escape(mart_id) + r'\b'))
+    refresh = tree.get_by_role('button', name='새로 고침', exact=True)
+
+    def response_for(operation, action):
+        with page.expect_response(lambda response: response.url.endswith(EXPLORER + 'read')
+                                  and response.request.method == 'POST'
+                                  and response.request.post_data_json.get('op') == operation) as received:
+            value = action()
+        response = received.value
+        body = response.json()
+        assert response.status == 200 and 'data' in body, (operation, response.status, body)
+        return value, body['data']
+
+    def assert_empty(result):
+        assert result.get('marts', []) == [], result
+        expect(refresh).to_be_enabled()
+        expect(mart_button).to_have_count(0)
+        if result.get('stage2_unpublished') is True:
+            assert result['status'] == 'ok', result
+            expect(tree.get_by_text('아직 게시본이 없는 Stage2 마트가 있습니다.', exact=True)).to_be_visible()
+        else:
+            assert stage2['allow_missing'] and result == {
+                'status': 'unavailable', 'reason': 'schema_unavailable',
+            }, result
+            expect(tree.get_by_text('조회할 수 없음 · 카탈로그 스키마를 사용할 수 없습니다.', exact=True)).to_be_visible()
+
+    registered, initial = response_for('batch.list', lambda: register_installed(
+        page, destination, 'Owned Stage2', 'fixture_reader', fixture['password']))
+    identifier = registered['id']
+    assert identifier in {row['id'] for row in connections(page)}
+    assert_empty(initial)
+    assert_empty(read(page, csrf, identifier, 'batch.list'))
+    print('PASS owned Stage2 HTTPS and Chromium before publication: no published mart', flush=True)
+
+    directory = Path(stage2['directory'])
+    (directory / 'before').touch(exist_ok=False)
+    release = directory / 'receipt.json'
+    deadline = monotonic() + 40
+    while not release.is_file():
+        assert monotonic() < deadline, 'Stage2 PostgreSQL writer did not return a verified receipt'
+        sleep(0.1)
+    receipt = json.loads(release.read_text())
+
+    _, listing = response_for('batch.list', refresh.click)
+    if not listing.get('marts') and stage2['allow_missing']:
+        assert listing.get('stage2_unpublished') is not True, listing
+        assert_empty(listing)
+        print('PASS operating-image compatibility: committed Stage2 receipt exists in PostgreSQL and the image reports the catalog missing',
+              flush=True)
+        return
+    assert listing['status'] == 'ok' and listing.get('stage2_unpublished') is False, listing
+    [mart] = listing['marts']
+    _, source_relation, _ = json.loads(receipt['source_stamp'])
+    identity = json.dumps((stage2['schema'], 'stage2_daily', mart_id, receipt['version'],
+                           receipt['ref'], receipt['checksum']), separators=(',', ':'))
+    assert mart['binding_id'] == 'stage2:' + sha256(identity.encode()).hexdigest()
+    assert mart['mart_id'] == mart_id and mart['state'] == 'published' and mart['has_publication'] is True
+    assert mart['published_version'] == receipt['version'] and mart['source_table'] == source_relation
+    expect(tree.get_by_text('아직 게시본이 없는 Stage2 마트가 있습니다.', exact=True)).to_have_count(0)
+    for label in ('배치 마트 (1)', mart['source_id'] + ' · 마트 (1)'):
+        branch = tree.locator('summary').filter(has_text=label)
+        expect(branch).to_be_visible()
+        if not branch.evaluate('(node) => node.parentElement.open'):
+            branch.click()
+
+    _, overview = response_for('batch.overview', mart_button.click)
+    assert overview['status'] == 'ok' and overview['mart'] == mart
+    assert overview['row_count'] == {'status': 'ok', 'value': receipt['count']}
+    detail = panel.get_by_role('region', name='개체 상세')
+    for label, value in (('게시 버전', receipt['version']), ('행 수', receipt['count'])):
+        term = detail.locator('dt').filter(has_text=re.compile(f'^{label}$'))
+        expect(term.locator('xpath=following-sibling::*[1][self::dd]')).to_have_text(str(value))
+
+    def open_detail(label, operation):
+        return response_for(operation, detail.get_by_role('button', name=label, exact=True).click)[1]
+
+    preview = open_detail('데이터', 'batch.preview')
+    assert preview['status'] == 'ok' and preview['columns'] == ['day', 'total']
+    assert preview['rows'] == receipt['rows'] and preview['masked_columns'] == []
+    table = detail.get_by_role('region', name='마트 데이터 미리보기')
+    expect(table.get_by_role('columnheader')).to_have_text(['day', 'total'])
+    expect(table.locator('tbody td')).to_have_text([row[name] for row in receipt['rows'] for name in ('day', 'total')])
+
+    lineage = open_detail('원천 계보', 'batch.lineage')
+    assert lineage['status'] == 'ok'
+    assert lineage['edges'] == [{'kind': 'lineage', 'from': source_relation, 'to': mart_id}]
+    expect(detail.get_by_text(f'{source_relation} → {mart_id}', exact=True)).to_be_visible()
+    assert {'bronze_lineage_missing', 'silver_lineage_missing'} <= set(lineage['missing'])
+    sql = open_detail('생성 SQL', 'batch.build_sql')
+    assert sql == {'status': 'missing', 'reason': 'execution_receipt_missing'}
+    expect(detail.get_by_text('기록 없음', exact=True)).to_be_visible()
+    expect(detail.locator('pre code')).to_have_count(0)
+    api(page, EXPLORER + 'query', status=404, body={'id': identifier, 'sql': 'SELECT 1'}, csrf=csrf, error='not_found')
+    print(f'PASS owned Stage2 HTTPS and Chromium after refresh: {mart_id} v{receipt["version"]}, '
+          f'{receipt["count"]} PostgreSQL rows, receipt-backed source lineage and missing SQL original', flush=True)
+
+
 def verify_dynamic(page, csrf, fixture, installed):
     payload = {'name': 'Dynamic TLS fixture', 'engine': 'postgresql', 'tab': 'operational',
                'host': fixture['dynamic_host'], 'port': 5432, 'database': 'postgres', 'tls': 'verify-full'}
@@ -361,11 +463,13 @@ def verify(fixture, certificate):
                 verify_source_routes_disabled(page, token)
             print('PASS direct legacy source API absent for admin and both viewers', flush=True)
 
-            listing = api(viewer, EXPLORER + 'connections')
-            assert listing['userConnections'] is True and listing['connections'] == []
-            destinations = {row['tab']: row for row in listing['allowedDestinations']}
-            assert len(listing['allowedDestinations']) == 2 and set(destinations) == {'operational', 'mart'}
-            source = destinations['operational']
+            installed = api(viewer, EXPLORER + 'connections')
+            assert installed['userConnections'] is True and installed['connections'] == []
+            stage2 = fixture.get('stage2')
+            assert len(installed['allowedDestinations']) == (3 if stage2 else 2)
+            [source] = [row for row in installed['allowedDestinations'] if row['tab'] == 'operational']
+            [country_destination] = [row for row in installed['allowedDestinations']
+                                     if row['tab'] == 'mart' and row['database'] == 'postgres']
             tampered = {key: source[key] for key in ENDPOINT_FIELDS}
             api(viewer, EXPLORER + 'resolve', status=403, body={**tampered, 'database': 'not-installed'},
                 csrf=csrf, error='destination_denied')
@@ -418,9 +522,13 @@ def verify(fixture, certificate):
             mode = viewer.get_by_role('switch', name='전문가 모드')
             if mode.get_attribute('aria-checked') == 'false':
                 mode.click()
-            country = register_installed(viewer, destinations['mart'], 'Owned Country',
+            country = register_installed(viewer, country_destination, 'Owned Country',
                                          'fixture_reader', fixture['password'])
             verify_country(viewer, csrf, viewer.locator('#explorer-mart-panel'), country['id'], fixture)
+            if stage2:
+                [destination] = [row for row in installed['allowedDestinations']
+                                 if row['tab'] == 'mart' and row['database'] == stage2['database']]
+                verify_stage2(viewer, csrf, destination, fixture)
             verify_dynamic(viewer, csrf, fixture, source)
             verify_country_simple(viewer, country['id'], fixture)
             verify_revocation_and_logout(admin, viewer, other, fixture, certificate)
