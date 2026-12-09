@@ -37,6 +37,7 @@ from .planning import ApprovalCardInput
 from .slack_user_gate import RequestKind, SlackRequest, SlackUserGate
 from .source_scope import connected_snapshot
 from .stage2_design import Stage2ApprovedPlan, Stage2Design
+from .stage2_dynamic_gold import Stage2DynamicGoldStore
 from .stage2_gold_store import PublicationVersion, Stage2GoldStore
 from .stage2_publication_binding import (
     PublicationBinding, PublicationContext, PublicationEnrollment, PublicationSource,
@@ -54,6 +55,8 @@ from generalization.source_v2.stage2_category_sum import prepare_stage2_category
 
 
 _LOGGER = logging.getLogger(__name__)
+
+type GoldStore = Stage2DynamicGoldStore | Stage2GoldStore
 
 
 @dataclass(frozen=True)
@@ -130,13 +133,14 @@ class Stage2Service:
 
     The runtime owns the enrollment parameters and checks Slack workspace/channel
     before creating a context. Neither the model nor message text supplies those
-    parameters. Local provisioning belongs to the release owner, never this class.
+    parameters. Schema and registry provisioning belong to the release owner.
+    Dynamic stores create the physical mart only behind the approval callback.
     """
 
     def __init__(
         self, *, jobs: SourceJobs, gate: SlackUserGate, target: MartTarget,
         metric_id: str, relation: str, date_column: str, measure_column: str | None = None,
-        gold_schema: str, open_gold: Callable[[PublicationEnrollment], Stage2GoldStore],
+        gold_schema: str, open_gold: Callable[[PublicationEnrollment], GoldStore],
         model: ScriptedAdapter | CliAdapter, send_rows: Callable[[SlackQueryContext, Rows], None],
         explorer_url: str = '', metric_label: str | None = None,
         timezone: str | None = None, filter_column: str | None = None, filter_value: str | None = None,
@@ -363,9 +367,17 @@ class Stage2Service:
                     or not self._allowed_to_create(context)):
                 return Outcome(Status.CHANGED)
             plan = review.plan
+            if plan.mart_name != self._target.name:
+                return Outcome(Status.CHANGED)
             schema, table = plan.provenance.relation.split('.')
             types = {name: field['type_name'] for name, field in current.source.metadata.tables[table]['columns'].items()}
             store = self._open_gold(binding.enrollment)
+            if isinstance(store, Stage2DynamicGoldStore):
+                # DDL shape must agree with the approved plan, not merely the installer port.
+                store.assert_approved_shape(
+                    self._target, category_column=plan.category_column,
+                    measure_names=tuple(measure.name for measure in plan.measures),
+                )
             extra = {}
             if plan.category_column is None:
                 published_rows = _prepare_rows(current, plan, (schema, table), types)
@@ -408,7 +420,7 @@ class Stage2Service:
         return self._gate.run(SlackRequest(context.user_id, context.channel_id, RequestKind.QUERY),
                               execute=lambda: True) is True
 
-    def _gold(self) -> Stage2GoldStore:
+    def _gold(self) -> GoldStore:
         return self._open_gold(self._input().enrollment)
 
     def _registered(self, metric: str) -> ReleaseIdentity | None:
