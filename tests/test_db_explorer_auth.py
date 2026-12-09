@@ -54,6 +54,21 @@ def add_user(store):
     return admin
 
 
+def test_active_enrollment_uses_immutable_subject_not_email(setup):
+    store, clock, _ = setup
+    admin = add_user(store)
+    old_subject = store.connection_owner(login(store, USER))
+    assert old_subject and store.enrollment_active(old_subject)
+    assert store.set_user(admin, USER, 'suspend')
+    assert not store.enrollment_active(old_subject)
+    assert store.set_user(admin, USER, 'delete')
+    assert store.set_user(admin, USER, 'add')
+    clock.advance(70)
+    new_subject = store.connection_owner(login(store, USER))
+    assert new_subject != old_subject and store.enrollment_active(new_subject)
+    assert not store.enrollment_active(old_subject)
+
+
 def test_request_matches_database_path_and_response_for_all_account_states(setup, monkeypatch):
     store, _, _ = setup
     admin = add_user(store)

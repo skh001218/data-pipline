@@ -6,6 +6,7 @@ const { runInNewContext } = require("node:vm");
 const panePath = require.resolve("../db_explorer/web/slack_users.js");
 const { mount } = require(panePath);
 const endpoint = "/api/slack-users";
+const emailEndpoint = "/api/slack-email-users";
 const id = "U01234567";
 const coworker = "W01234567";
 const user = { role: "user", email: "reader@example.test" };
@@ -109,6 +110,10 @@ const lookup = (user_id, data, status) => ({ path: `${endpoint}/lookup`, payload
 const change = (action, permission, data = { changed: true }, status) => ({
   path: endpoint, payload: { user_id: id, action, ...(permission === undefined ? {} : { permission }) }, data, status,
 });
+const emailList = (data = { users: [] }, status) => ({ path: emailEndpoint, data, status });
+const emailChange = (action, email, data = { status: "ok" }, status) => ({
+  path: emailEndpoint, payload: { action, email }, data, status,
+});
 
 function findButton(root, label) {
   const match = root.all("button").find((node) => (node.attributes["aria-label"] ?? node.textContent) === label);
@@ -116,7 +121,7 @@ function findButton(root, label) {
   return match;
 }
 
-function enterId(root, value) {
+function enter(root, value) {
   const [input] = root.all("input");
   input.value = value;
   input.fire("input");
@@ -142,27 +147,29 @@ test("exports the browser mount hook and excludes missing, admin, and aborted se
   const request = () => assert.fail("Unauthorized mount requested data");
   const root = makeRoot();
   for (const options of [{}, { user: { role: "admin" } }, { user, signal: AbortSignal.abort() }]) {
-    assert.equal(window.DBExplorerSlackUsers.mount(root, { request, ...options }), undefined);
-    assert.deepEqual(root.children, []);
+    for (const slackEmailRegistry of [false, true]) {
+      assert.equal(window.DBExplorerSlackUsers.mount(root, { request, slackEmailRegistry, ...options }), undefined);
+      assert.deepEqual(root.children, []);
+    }
   }
 });
 
 test("validates the ID, confirms the returned display name, and registers with the selected permission", async () => {
   const routes = [list(), lookup(id, { user: { user_id: id, display_name: "<b>팀원</b>" } }),
     change("register", "query_create"), list({ ...empty, users: [registeredRow("query_create")] })];
-  const { root, calls, pane } = setup(routes);
+  const { root, calls, pane } = setup(routes, { slackEmailRegistry: false });
   await pane.ready;
   assert.match(root.text, /멤버 ID 복사/);
   assert.match(root.text, /등록된 Slack 사용자가 없습니다/);
   const [form] = root.all("form");
   const register = findButton(root, "등록");
-  enterId(root, "U123");
+  enter(root, "U123");
   await form.fire("submit");
   assert.match(root.text, /Slack 사용자 ID 형식/);
   assert.equal(register.disabled, true);
   assert.equal(calls.length, 1);
 
-  enterId(root, ` ${id} `);
+  enter(root, ` ${id} `);
   await form.fire("submit");
   assert.match(root.text, /<b>팀원<\/b> \(U01234567\)/);
   assert.equal(root.all("b").length, 0);
@@ -188,9 +195,9 @@ test("editing an ID invalidates pending and verified results, and rejected looku
   await pane.ready;
   const [form] = root.all("form");
   const register = findButton(root, "등록");
-  enterId(root, id);
+  enter(root, id);
   const first = form.fire("submit");
-  enterId(root, coworker);
+  enter(root, coworker);
   finishLookup({ user: { user_id: id, display_name: "stale identity" } });
   await first;
   assert.doesNotMatch(root.text, /stale identity/);
@@ -199,13 +206,13 @@ test("editing an ID invalidates pending and verified results, and rejected looku
   assert.match(root.text, /같은 워크스페이스의 실제 사용자/);
   assert.doesNotMatch(root.text, /private detail|untrusted error text/);
   assert.equal(register.disabled, true);
-  enterId(root, id);
+  enter(root, id);
   await form.fire("submit");
   assert.doesNotMatch(root.text, /wrong identity/);
   assert.equal(register.disabled, true);
   await form.fire("submit");
   assert.equal(register.disabled, false);
-  enterId(root, coworker);
+  enter(root, coworker);
   assert.equal(register.disabled, true);
   assert.deepEqual(routes, []);
 });
@@ -259,7 +266,7 @@ test("session rejection clears all data and disables requests", async () => {
   const routes = [list({ ...empty, users: [registeredRow()] }), lookup(id, { error: "csrf" }, 403)];
   const { root, calls, pane } = setup(routes);
   await pane.ready;
-  enterId(root, id);
+  enter(root, id);
   await root.all("form")[0].fire("submit");
   assert.match(root.text, /다시 로그인/);
   assert.doesNotMatch(root.text, /coworker@example.test/);
@@ -303,4 +310,126 @@ test("unmount aborts in-flight work and ignores a late reply", async () => {
   await pane.refresh();
   assert.equal(calls.length, 1);
   assert.deepEqual(root.children, []);
+});
+
+test("email mode registers and removes through fresh reads of the session-scoped list", async () => {
+  const email = "allowed@example.test";
+  const active = { email, status: "active", registered_at: 1_700_000_000, revoked_at: null };
+  const revoked = { ...active, status: "revoked", revoked_at: 1_700_000_100 };
+  const routes = [
+    emailList(), emailChange("register", email), emailList({ users: [active] }),
+    emailChange("revoke", email), emailList({ users: [revoked] }),
+  ];
+  let confirmed = false;
+  const prompts = [];
+  const { root, calls, pane } = setup(routes, { slackEmailRegistry: true, confirmDelete: (value) => {
+    prompts.push(value);
+    return confirmed;
+  } });
+  await pane.ready;
+  assert.match(root.text, /내 Slack 이메일 허용 목록/);
+  assert.match(root.text, /등록된 Slack 이메일이 없습니다/);
+  assert.doesNotMatch(root.text, /Slack 사용자 ID|회사 공용|변경 기록|사용 기록/);
+  const [form] = root.all("form");
+  const [input] = root.all("input");
+  assert.equal(input.attributes.type, "email");
+  assert.equal(input.attributes.autocomplete, "off");
+  assert.equal(root.all("select").length, 0);
+
+  enter(root, "missing-domain@");
+  await form.fire("submit");
+  assert.match(root.text, /이메일 주소 형식/);
+  assert.equal(calls.length, 1);
+  enter(root, ` ${email} `);
+  await form.fire("submit");
+  assert.equal(input.value, "");
+  assert.match(root.text, /이메일 등록 완료/);
+  assert.match(root.text, /allowed@example\.test.*사용.*2023-11-14 22:13:20 UTC/);
+
+  const remove = findButton(root, `${email} 제거`);
+  await remove.fire("click");
+  assert.equal(calls.length, 3);
+  confirmed = true;
+  await remove.fire("click");
+  assert.deepEqual(prompts, [email, email]);
+  assert.match(root.text, /이메일 제거 완료/);
+  assert.match(root.text, /allowed@example\.test.*제거됨.*2023-11-14 22:15:00 UTC/);
+  assert.equal(root.all("button").some((node) => node.textContent === "제거"), false);
+  await remove.fire("click");
+  assert.deepEqual(prompts, [email, email]);
+  assert.deepEqual(calls.map(({ method }) => method), ["GET", "POST", "GET", "POST", "GET"]);
+  assert.deepEqual(routes, []);
+});
+
+test("email mode renders projected data as text and clears it on CSRF rejection", async () => {
+  const email = "<img src=x>@example.test";
+  const routes = [
+    emailList({
+      users: [{ email, status: "active", registered_at: "2026-10-01T00:00:00Z",
+        code: "private-code", user_id: id, owner_subject: "private-owner", workspace_id: "private-workspace" }],
+      changes: [{ detail: "private-audit" }],
+      usage: [{ channel_id: "private-channel" }],
+    }),
+    emailChange("revoke", email, { error: "csrf", detail: "private-detail" }, 403),
+  ];
+  const { root, calls, pane } = setup(routes, { slackEmailRegistry: true, confirmDelete: () => true });
+  await pane.ready;
+  assert.ok(root.text.includes(email));
+  assert.equal(root.all("img").length, 0);
+  for (const node of root.all()) {
+    assert.doesNotMatch([node.textContent, ...Object.values(node.attributes)].join(" "), /private-|U01234567/);
+  }
+  enter(root, "unsaved@example.test");
+  await findButton(root, `${email} 제거`).fire("click");
+  assert.match(root.text, /다시 로그인/);
+  assert.doesNotMatch(root.text, /example.test|private-detail|untrusted error text/);
+  const [input] = root.all("input");
+  assert.equal(input.value, "");
+  assert.equal(input.disabled, true);
+  assert.equal(findButton(root, "새로고침").disabled, true);
+  await pane.refresh();
+  await root.all("form")[0].fire("submit");
+  assert.equal(calls.length, 2);
+  assert.deepEqual(routes, []);
+});
+
+test("email mode disables access when the owner list is forbidden", async () => {
+  const routes = [emailList({ error: "forbidden", detail: "private-list" }, 403)];
+  const { root, calls, pane } = setup(routes, { slackEmailRegistry: true });
+  await pane.ready;
+  assert.match(root.text, /이용자 계정으로 로그인/);
+  assert.doesNotMatch(root.text, /private-list|untrusted error text/);
+  assert.equal(root.all("input")[0].disabled, true);
+  assert.equal(findButton(root, "등록").disabled, true);
+  await pane.refresh();
+  assert.equal(calls.length, 1);
+  assert.deepEqual(routes, []);
+});
+
+test("email mode reports write errors and retries a failed readback without writing again", async () => {
+  const email = "allowed@example.test";
+  const invalid = "reader@-example.test";
+  const routes = [
+    emailList({ users: [{ email, status: "active" }] }),
+    emailChange("register", invalid, { error: "invalid_email", detail: "private-detail" }, 400),
+    emailChange("revoke", email), emailList({ error: "unavailable" }, 503), emailList(),
+  ];
+  const { root, calls, pane } = setup(routes, { slackEmailRegistry: true, confirmDelete: () => true });
+  await pane.ready;
+  enter(root, invalid);
+  await root.all("form")[0].fire("submit");
+  assert.match(root.text, /이메일 주소 형식/);
+  assert.doesNotMatch(root.text, /private-detail|untrusted error text/);
+  assert.equal(root.all("input")[0].value, invalid);
+
+  const remove = findButton(root, `${email} 제거`);
+  await remove.fire("click");
+  assert.match(root.text, /이메일 제거 완료/);
+  assert.match(root.text, /다시 불러올 수 없습니다/);
+  assert.equal(root.all("table").length, 0);
+  await remove.fire("click");
+  await pane.refresh();
+  assert.match(root.text, /등록된 Slack 이메일이 없습니다/);
+  assert.deepEqual(calls.map(({ method }) => method), ["GET", "POST", "POST", "GET", "GET"]);
+  assert.deepEqual(routes, []);
 });

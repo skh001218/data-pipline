@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 from db_explorer.admission import MAX_QUERY_LENGTH
-from db_explorer.http_auth import AuthAPI, SLACK_USER_ROUTES, SOURCE_POST_ROUTES
+from db_explorer.http_auth import AuthAPI, SLACK_EMAIL_ROUTE, SLACK_USER_ROUTES, SOURCE_POST_ROUTES
 from db_explorer.relay_connector import relay_connector
 from db_explorer.runtime_auth import configured_auth
 from db_explorer.user_connections import MAX_CA_BYTES, REGISTER, RESOLVE
@@ -112,7 +112,7 @@ def handler_for(web_root, auth_api: AuthAPI | None = None):
             if target.path == '/healthz':
                 self._respond(200, 'application/json', b'{"status":"ok"}\n')
                 return
-            if self.command == 'GET' and (target.path == '/api/session'
+            if self.command == 'GET' and (target.path in ('/api/session', SLACK_EMAIL_ROUTE)
                                           or target.path in SLACK_USER_ROUTES
                                           or target.path.startswith(('/api/admin/', '/api/explorer/'))):
                 self._dispatch(target.path)
@@ -133,7 +133,7 @@ def handler_for(web_root, auth_api: AuthAPI | None = None):
 
         def do_POST(self):
             self.close_connection = True
-            if self.path not in SLACK_USER_ROUTES | SOURCE_POST_ROUTES and self.path not in ('/api/auth/request', '/api/auth/verify', '/api/auth/logout',
+            if self.path not in SLACK_USER_ROUTES | SOURCE_POST_ROUTES and self.path not in (SLACK_EMAIL_ROUTE, '/api/auth/request', '/api/auth/verify', '/api/auth/logout',
                                  '/api/admin/users', '/api/explorer/connect', '/api/explorer/read', _QUERY,
                                  REGISTER, RESOLVE):
                 self._respond(405, 'application/json', b'{"error":"not_available"}\n')
