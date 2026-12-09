@@ -306,6 +306,28 @@ def verify_country_simple(page, identifier, fixture):
     print('PASS owned Country simple Chromium: saved reconnect, first and second pages, masked search', flush=True)
 
 
+def batch_response(page, operation, action):
+    with page.expect_response(lambda response: response.url.endswith(EXPLORER + 'read')
+                              and response.request.method == 'POST'
+                              and response.request.post_data_json.get('op') == operation) as received:
+        value = action()
+    response = received.value
+    body = response.json()
+    assert response.status == 200 and 'data' in body, (operation, response.status, body)
+    return value, body['data']
+
+
+def await_stage2_receipt(stage2):
+    directory = Path(stage2['directory'])
+    (directory / 'before').touch(exist_ok=False)
+    release = directory / 'receipt.json'
+    deadline = monotonic() + 40
+    while not release.is_file():
+        assert monotonic() < deadline, 'Stage2 PostgreSQL writer did not return a verified receipt'
+        sleep(0.1)
+    return json.loads(release.read_text())
+
+
 def verify_stage2(page, csrf, destination, fixture):
     stage2 = fixture['stage2']
     contracts = {
@@ -317,16 +339,6 @@ def verify_stage2(page, csrf, destination, fixture):
     mart_buttons = {name: tree.get_by_role('button', name=re.compile(r'^' + re.escape(name) + r'\b'))
                     for name in contracts}
     refresh = tree.get_by_role('button', name='새로 고침', exact=True)
-
-    def response_for(operation, action):
-        with page.expect_response(lambda response: response.url.endswith(EXPLORER + 'read')
-                                  and response.request.method == 'POST'
-                                  and response.request.post_data_json.get('op') == operation) as received:
-            value = action()
-        response = received.value
-        body = response.json()
-        assert response.status == 200 and 'data' in body, (operation, response.status, body)
-        return value, body['data']
 
     def assert_empty(result):
         assert result.get('marts', []) == [], result
@@ -342,7 +354,7 @@ def verify_stage2(page, csrf, destination, fixture):
             }, result
             expect(tree.get_by_text('조회할 수 없음 · 카탈로그 스키마를 사용할 수 없습니다.', exact=True)).to_be_visible()
 
-    registered, initial = response_for('batch.list', lambda: register_installed(
+    registered, initial = batch_response(page, 'batch.list', lambda: register_installed(
         page, destination, 'Owned Stage2', 'fixture_reader', fixture['password']))
     identifier = registered['id']
     assert identifier in {row['id'] for row in connections(page)}
@@ -350,17 +362,10 @@ def verify_stage2(page, csrf, destination, fixture):
     assert_empty(read(page, csrf, identifier, 'batch.list'))
     print('PASS owned Stage2 HTTPS and Chromium before publication: no published mart', flush=True)
 
-    directory = Path(stage2['directory'])
-    (directory / 'before').touch(exist_ok=False)
-    release = directory / 'receipt.json'
-    deadline = monotonic() + 40
-    while not release.is_file():
-        assert monotonic() < deadline, 'Stage2 PostgreSQL writer did not return a verified receipt'
-        sleep(0.1)
-    receipts = json.loads(release.read_text())
+    receipts = await_stage2_receipt(stage2)
     assert receipts.keys() == contracts.keys()
 
-    _, listing = response_for('batch.list', refresh.click)
+    _, listing = batch_response(page, 'batch.list', refresh.click)
     if not listing.get('marts') and stage2['allow_missing']:
         assert listing.get('stage2_unpublished') is not True, listing
         assert_empty(listing)
@@ -382,7 +387,7 @@ def verify_stage2(page, csrf, destination, fixture):
     detail = panel.get_by_role('region', name='개체 상세')
 
     def open_detail(label, operation):
-        return response_for(operation, detail.get_by_role('button', name=label, exact=True).click)[1]
+        return batch_response(page, operation, detail.get_by_role('button', name=label, exact=True).click)[1]
 
     for mart_id, (physical_table, columns) in contracts.items():
         receipt, mart = receipts[mart_id], marts[mart_id]
@@ -396,7 +401,7 @@ def verify_stage2(page, csrf, destination, fixture):
         assert mart['published_version'] == receipt['version']
 
         expect(mart_buttons[mart_id]).to_be_visible()
-        _, overview = response_for('batch.overview', mart_buttons[mart_id].click)
+        _, overview = batch_response(page, 'batch.overview', mart_buttons[mart_id].click)
         assert overview['status'] == 'ok' and overview['mart'] == mart
         assert overview['row_count'] == {'status': 'ok', 'value': receipt['count']}
         expect(detail.get_by_role('heading', name=mart_id, exact=True)).to_be_visible()
@@ -433,6 +438,54 @@ def verify_stage2(page, csrf, destination, fixture):
               f'{receipt["count"]} PostgreSQL rows, receipt-backed source lineage and missing SQL original', flush=True)
 
     api(page, EXPLORER + 'query', status=404, body={'id': identifier, 'sql': 'SELECT 1'}, csrf=csrf, error='not_found')
+
+
+def verify_stage2_current(page, fixture):
+    smoke = fixture['stage2_current']
+    [destination] = api(page, EXPLORER + 'connections')['allowedDestinations']
+    page.get_by_role('tab', name='데이터 마트 DB', exact=True).click()
+    mode = page.get_by_role('switch', name='전문가 모드')
+    if mode.get_attribute('aria-checked') == 'false':
+        mode.click()
+    panel = page.locator('#explorer-mart-panel')
+    tree = panel.get_by_role('region', name='개체 탐색')
+    mart = tree.get_by_role('button', name=re.compile(r'^' + re.escape(smoke['mart']) + r'\b'))
+    refresh = tree.get_by_role('button', name='새로 고침', exact=True)
+
+    _, initial = batch_response(page, 'batch.list', lambda: register_installed(
+        page, destination, 'Owned Stage2 current', 'fixture_reader', fixture['password']))
+    assert initial['status'] == 'ok' and initial['marts'] == [] and initial['stage2_unpublished'] is True, initial
+    expect(tree.get_by_text('아직 게시본이 없는 Stage2 마트가 있습니다.', exact=True)).to_be_visible()
+    expect(mart).to_have_count(0)
+    rows = await_stage2_receipt(smoke)
+
+    _, listing = batch_response(page, 'batch.list', refresh.click)
+    assert listing['status'] == 'ok', listing
+    [published] = listing['marts']
+    assert published['mart_id'] == smoke['mart'] and published['published_version'] == 1
+    assert published['source_table'] == 'game_demo.purchases'
+    for label in ('배치 마트 (1)', published['source_id'] + ' · 마트 (1)'):
+        branch = tree.locator('summary').filter(has_text=label)
+        expect(branch).to_be_visible()
+        if not branch.evaluate('(node) => node.parentElement.open'):
+            branch.click()
+
+    _, overview = batch_response(page, 'batch.overview', mart.click)
+    assert overview['row_count'] == {'status': 'ok', 'value': 7}
+    detail = panel.get_by_role('region', name='개체 상세')
+    _, preview = batch_response(page, 'batch.preview', detail.get_by_role('button', name='데이터', exact=True).click)
+    columns = ['day', 'category', 'total']
+    assert preview['status'] == 'ok' and preview['columns'] == columns
+    assert preview['rows'] == [dict(zip(columns, row, strict=True)) for row in rows]
+    table = detail.get_by_role('region', name='마트 데이터 미리보기')
+    expect(table.get_by_role('columnheader')).to_have_text(columns)
+    expect(table.locator('tbody tr')).to_have_count(7)
+    _, lineage = batch_response(page, 'batch.lineage',
+                                detail.get_by_role('button', name='원천 계보', exact=True).click)
+    assert lineage['status'] == 'ok'
+    assert lineage['edges'] == [{'kind': 'lineage', 'from': 'game_demo.purchases', 'to': smoke['mart']}]
+    expect(detail.get_by_text(f'game_demo.purchases → {smoke["mart"]}', exact=True)).to_be_visible()
+    print('PASS Stage2 current registry browser: empty before approval, one mart and seven rows after refresh', flush=True)
 
 
 def verify_dynamic(page, csrf, fixture, installed):
@@ -477,6 +530,11 @@ def verify(fixture, certificate):
             return page
 
         try:
+            if 'stage2_current' in fixture:
+                viewer = isolated_page()
+                login(viewer, fixture, fixture['viewer'], 'user')
+                verify_stage2_current(viewer, fixture)
+                return
             admin, viewer, other = (isolated_page() for _ in range(3))
             admin_csrf = login(admin, fixture, fixture['admin'], 'admin')
             verify_admin(admin, admin_csrf, fixture)
