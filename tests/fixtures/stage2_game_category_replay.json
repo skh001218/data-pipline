@@ -1,0 +1,64 @@
+{
+  "mode": "scripted_replay",
+  "description": "Hand-authored adapter responses for an offline replay of the game purchase chart flow.",
+  "design": {
+    "request": "게임의 날짜별·상품 종류별 완료 결제액 마트를 만들어 줘",
+    "response": {
+      "route": "operator",
+      "interpretation": "서울 시간 기준 일자와 상품 종류별 완료 결제액 합계를 집계합니다.",
+      "definitions": {},
+      "marts": [
+        {
+          "name": "dm_daily_payment_by_product_type",
+          "op": "aggregate",
+          "grains": ["day"],
+          "by": ["purchases.product_type"],
+          "measures": ["sum_paid_amount"]
+        }
+      ]
+    },
+    "answer": {"example_calculation": "confirm"}
+  },
+  "queries": [
+    {
+      "request": "2026-11-01부터 2026-11-10까지 일별 완료 결제액을 보여줘",
+      "response": {
+        "metric": "dm_daily_payment_by_product_type.total",
+        "start": "2026-11-01",
+        "end": "2026-11-10",
+        "dimensions": ["day"],
+        "measures": ["total"]
+      }
+    },
+    {
+      "request": "2026-11-01부터 2026-11-10까지 상품 종류별 완료 결제액 막대로 보여줘",
+      "response": {
+        "metric": "dm_daily_payment_by_product_type.total",
+        "start": "2026-11-01",
+        "end": "2026-11-10",
+        "dimensions": ["product_type"],
+        "measures": ["total"]
+      }
+    },
+    {
+      "request": "2026-11-01부터 2026-11-10까지 날짜별 상품 종류별 완료 결제액 누적 막대로 보여줘",
+      "response": {
+        "metric": "dm_daily_payment_by_product_type.total",
+        "start": "2026-11-01",
+        "end": "2026-11-10",
+        "dimensions": ["day", "product_type"],
+        "measures": ["total"]
+      }
+    },
+    {
+      "request": "2026-11-01부터 2026-11-10까지 날짜별 상품 종류별 완료 결제액 히트맵으로 보여줘",
+      "response": {
+        "metric": "dm_daily_payment_by_product_type.total",
+        "start": "2026-11-01",
+        "end": "2026-11-10",
+        "dimensions": ["day", "product_type"],
+        "measures": ["total"]
+      }
+    }
+  ]
+}

@@ -5,13 +5,13 @@ import re
 from collections.abc import Callable, Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import date
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from hashlib import sha256
 from uuid import uuid4
 
 from psycopg import Connection, IsolationLevel, sql
-from psycopg.errors import UndefinedColumn
+from psycopg.errors import UndefinedColumn, UndefinedTable
 from psycopg.pq import TransactionStatus
 from psycopg.rows import tuple_row
 
@@ -23,9 +23,12 @@ type Connect = Callable[[], Connection]
 type BeforeCommit = Callable[[], bool | None]
 type TotalRow = tuple[str | date, int | Decimal]
 type CountRow = tuple[str, dict[str, int]]
+type CategoryRow = tuple[str, str, Decimal]
 
 _METRIC_ID = re.compile(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
+_MAX_CATEGORY_LENGTH = 100
+_MAX_CATEGORY_ROWS = 20_000
 
 
 class PublicationConflict(ValueError):
@@ -53,6 +56,7 @@ class _Destination:
     target: MartTarget
     metric_id: str
     measure_names: tuple[str, ...] = ()
+    category_column: str | None = None
 
     def __post_init__(self) -> None:
         if (type(self.enrollment) is not PublicationEnrollment or type(self.target) is not MartTarget
@@ -64,6 +68,8 @@ class _Destination:
         if (type(names) is not tuple or any(not _exact_text(name) or name == "day" for name in names)
                 or len(set(names)) != len(names)):
             raise ValueError("Expected distinct measurement names that do not collide with day.")
+        if self.category_column is not None and (names or not _category_text(self.category_column)):
+            raise ValueError("Expected an exact category column in a category-only contract.")
 
     @property
     def binding(self) -> tuple[str, str, str]:
@@ -72,6 +78,8 @@ class _Destination:
     @property
     def scope(self) -> str:
         scope = "s.singleton AND s.source_id = %s AND s.mart_name = %s AND s.metric_id = %s"
+        if self.category_column is not None:
+            return scope + " AND s.category_column = %s"
         if self.measure_names:
             return scope + " AND s.measure_names = %s::text[]"
         # The legacy table has no contract column. Reject a count binding
@@ -80,6 +88,8 @@ class _Destination:
 
     @property
     def scope_params(self) -> tuple[str | list[str], ...]:
+        if self.category_column is not None:
+            return (*self.binding, self.category_column)
         if self.measure_names:
             return (*self.binding, list(self.measure_names))
         return self.binding
@@ -91,16 +101,21 @@ class _Destination:
 
     def sql(self, statement: str, **parts: sql.Composable) -> sql.Composed:
         schema = self.enrollment.gold_target
+        prefix = "stage2_category" if self.category_column is not None else "stage2"
         return sql.SQL(statement).format(
-            state=sql.Identifier(schema, "stage2_state"),
-            versions=sql.Identifier(schema, "stage2_versions"),
-            daily=sql.Identifier(schema, "stage2_daily"),
+            state=sql.Identifier(schema, f"{prefix}_state"),
+            versions=sql.Identifier(schema, f"{prefix}_versions"),
+            daily=sql.Identifier(schema, f"{prefix}_daily"),
             **parts,
         )
 
 
 def _exact_text(value: object) -> bool:
     return type(value) is str and bool(value) and value.isprintable() and value == value.strip()
+
+
+def _category_text(value: object) -> bool:
+    return type(value) is str and len(value) <= _MAX_CATEGORY_LENGTH and _exact_text(value)
 
 
 @contextmanager
@@ -123,6 +138,7 @@ def provision_stage2_gold_store(
     metric_id: str,
     connect: Connect,
     measure_names: tuple[str, ...] = (),
+    category_column: str | None = None,
 ) -> None:
     """Install the storage contract once, through a trusted provisioning connection.
 
@@ -133,18 +149,30 @@ def provision_stage2_gold_store(
     can run the same DDL and binding insert as part of server provisioning.
     Nonempty measure_names provisions an ordered count contract in a fresh
     schema dedicated to the enrolled source.
+    category_column provisions the separate daily category total tables in
+    the enrolled schema.
     """
-    dest = _Destination(enrollment, target, metric_id, measure_names)
+    dest = _Destination(enrollment, target, metric_id, measure_names, category_column)
     with _transaction(connect, read_only=False) as conn:
+        category_metadata = sql.SQL("")
+        if category_column is not None:
+            category_metadata = sql.SQL("""
+                , data_as_of timestamptz CHECK (pg_catalog.isfinite(data_as_of))
+                , category_policy_sha256 text COLLATE pg_catalog."C"
+                    CHECK (category_policy_sha256 ~ '^[0-9a-f]{64}$')
+            """)
         conn.execute(dest.sql("""
             CREATE TABLE {versions} (
                 version bigint PRIMARY KEY CHECK (version > 0),
                 ref text NOT NULL UNIQUE,
                 checksum text NOT NULL,
                 idempotency_key text NOT NULL UNIQUE,
-                source_stamp text NOT NULL
+                source_stamp text NOT NULL{category_metadata}
             )
-        """))
+        """, category_metadata=category_metadata))
+        if category_column is not None:
+            _provision_categories(conn, dest)
+            return
         if measure_names:
             _provision_counts(conn, dest)
             return
@@ -169,6 +197,36 @@ def provision_stage2_gold_store(
         conn.execute(dest.sql("""
             INSERT INTO {state} (source_id, mart_name, metric_id) VALUES (%s, %s, %s)
         """), dest.binding)
+
+
+def _provision_categories(conn: Connection, dest: _Destination) -> None:
+    conn.execute(dest.sql("""
+        CREATE TABLE {daily} (
+            version bigint NOT NULL REFERENCES {versions} (version),
+            day date NOT NULL,
+            category text COLLATE pg_catalog."C" NOT NULL CHECK (
+                char_length(category) BETWEEN 1 AND {max_length}
+                AND category = btrim(category) AND category !~ '[[:cntrl:]]'
+            ),
+            total numeric NOT NULL CHECK (total > '-Infinity'::numeric AND total < 'Infinity'::numeric),
+            PRIMARY KEY (version, day, category)
+        )
+    """, max_length=sql.Literal(_MAX_CATEGORY_LENGTH)))
+    conn.execute(dest.sql("""
+        CREATE TABLE {state} (
+            singleton boolean PRIMARY KEY DEFAULT TRUE CHECK (singleton),
+            source_id text NOT NULL,
+            mart_name text NOT NULL,
+            metric_id text NOT NULL,
+            category_column text COLLATE pg_catalog."C" NOT NULL CHECK (category_column = {contract}),
+            committed_version bigint REFERENCES {versions} (version),
+            registered_version bigint REFERENCES {versions} (version)
+        )
+    """, contract=sql.Literal(dest.category_column)))
+    conn.execute(dest.sql("""
+        INSERT INTO {state} (source_id, mart_name, metric_id, category_column)
+        VALUES (%s, %s, %s, %s)
+    """), dest.scope_params)
 
 
 def _provision_counts(conn: Connection, dest: _Destination) -> None:
@@ -213,6 +271,7 @@ def create_stage2_gold_store(
     connect_read: Connect,
     connect_write: Connect,
     measure_names: tuple[str, ...] = (),
+    category_column: str | None = None,
 ) -> "Stage2GoldStore":
     """Bind a service instance to one server-provisioned mart and metric.
 
@@ -224,9 +283,10 @@ def create_stage2_gold_store(
     keep these connections inside the service. The service callers check
     actor authorization and only supply reviewed and validated daily rows.
     Count clients must supply the same ordered measure_names used to provision
-    the enrolled schema.
+    the enrolled schema. Category clients must supply its exact category_column.
     """
-    return Stage2GoldStore(_Destination(enrollment, target, metric_id, measure_names), connect_read, connect_write)
+    dest = _Destination(enrollment, target, metric_id, measure_names, category_column)
+    return Stage2GoldStore(dest, connect_read, connect_write)
 
 
 def _calendar_day(day: str | date) -> date:
@@ -273,6 +333,25 @@ def _count_rows(
     return sorted(daily.items())
 
 
+def _category_rows(rows: Iterable[CategoryRow]) -> list[tuple[date, str, Decimal]]:
+    daily: dict[tuple[date, str], Decimal] = {}
+    for row in rows:
+        if type(row) is not tuple or len(row) != 3:
+            raise ValueError("Expected a tuple of ISO day, category and total.")
+        day, category, total = row
+        if type(day) is not str:
+            raise ValueError("Expected a canonical ISO day.")
+        if not _category_text(category):
+            raise ValueError(f"Expected an exact category of 1 to {_MAX_CATEGORY_LENGTH} characters.")
+        key = _calendar_day(day), category
+        if key in daily:
+            raise ValueError("Expected one row per calendar day and category.")
+        if type(total) is not Decimal or not total.is_finite():
+            raise ValueError("Expected a finite Decimal category total.")
+        daily[key] = total
+    return [(day, category, total) for (day, category), total in sorted(daily.items())]
+
+
 def _recheck(before_commit: BeforeCommit) -> None:
     # As in LocalMartStore, a recheck can raise to abort immediately before activation.
     result = before_commit()
@@ -283,7 +362,7 @@ def _recheck(before_commit: BeforeCommit) -> None:
 def _execute_scoped(conn: Connection, query: sql.Composed, params: tuple):
     try:
         return conn.execute(query, params)
-    except UndefinedColumn as exc:
+    except (UndefinedColumn, UndefinedTable) as exc:
         raise PublicationConflict("Stage 2 storage uses a different measurement mode.") from exc
 
 
@@ -342,6 +421,8 @@ class Stage2GoldStore:
         """
         if self._dest.measure_names:
             raise ValueError("Count stores require publish_and_register.")
+        if self._dest.category_column is not None:
+            raise ValueError("Category stores require publish_and_register.")
         return self._publish(
             target, rows, before_commit=before_commit, idempotency_key=idempotency_key, register_release=False,
         )
@@ -349,10 +430,12 @@ class Stage2GoldStore:
     def publish_and_register(
         self,
         target: MartTarget,
-        rows: Iterable[TotalRow | CountRow],
+        rows: Iterable[TotalRow | CountRow | CategoryRow],
         *,
         before_commit: BeforeCommit,
         idempotency_key: str,
+        data_as_of: datetime | None = None,
+        category_policy_sha256: str | None = None,
     ) -> PublicationVersion:
         """Commit checked rows and both pointers in one transaction.
 
@@ -362,33 +445,57 @@ class Stage2GoldStore:
         head, it completes registration when needed. A superseded receipt
         leaves both pointers as they were.
         Count rows pair a canonical ISO day with a dict of configured counts.
+        Category rows contain an ISO day, exact category text and Decimal total.
+        A category publication may record an explicit source watermark as data_as_of.
+        category_policy_sha256 attests the category policy used for the release.
         """
         return self._publish(
             target, rows, before_commit=before_commit, idempotency_key=idempotency_key, register_release=True,
+            data_as_of=data_as_of, category_policy_sha256=category_policy_sha256,
         )
 
     def _publish(
         self,
         target: MartTarget,
-        rows: Iterable[TotalRow | CountRow],
+        rows: Iterable[TotalRow | CountRow | CategoryRow],
         *,
         before_commit: BeforeCommit,
         idempotency_key: str,
         register_release: bool,
+        data_as_of: datetime | None = None,
+        category_policy_sha256: str | None = None,
     ) -> PublicationVersion:
         self._check_target(target)
         if not _exact_text(idempotency_key):
             raise ValueError("Expected a server idempotency key.")
+        category_column = self._dest.category_column
+        if category_policy_sha256 is not None and (
+            category_column is None or type(category_policy_sha256) is not str
+            or not _SHA256.fullmatch(category_policy_sha256)
+        ):
+            raise ValueError("Expected a lowercase SHA-256 policy digest for a category store.")
+        if data_as_of is not None:
+            if category_column is None or not isinstance(data_as_of, datetime) or data_as_of.utcoffset() is None:
+                raise ValueError("Expected a timezone-aware source watermark for a category store.")
+            data_as_of = data_as_of.astimezone(UTC)
         measure_names = self._dest.measure_names
-        if measure_names:
+        if category_column is not None:
+            daily = _category_rows(rows)
+            payload = (
+                "categories", category_column, category_policy_sha256,
+                data_as_of.isoformat() if data_as_of is not None else None,
+                [(day.isoformat(), category, str(total)) for day, category, total in daily],
+            )
+            columns = ("day", "category", "total")
+        elif measure_names:
             daily = _count_rows(rows, measure_names)
             payload = ("counts", measure_names, [(day.isoformat(), list(map(str, counts))) for day, counts in daily])
-            column = "counts"
+            columns = ("day", "counts")
         else:
             daily = _daily_rows(rows)
             # Use sorted date and exact decimal text to preserve the checked numeric scale.
             payload = [(day.isoformat(), str(total)) for day, total in daily]
-            column = "total"
+            columns = ("day", "total")
         checksum = sha256(json.dumps(payload, separators=(",", ":")).encode()).hexdigest()
         source_stamp = self._dest.source_stamp
 
@@ -402,14 +509,21 @@ class Stage2GoldStore:
                 _recheck(before_commit)
             if prior is None:
                 release = PublicationVersion(1 if committed is None else committed.version + 1, uuid4().hex, checksum)
+                version_columns = ("version", "ref", "checksum", "idempotency_key", "source_stamp")
+                version_values = (release.version, release.ref, release.checksum, idempotency_key, source_stamp)
+                if category_column is not None:
+                    version_columns += ("data_as_of", "category_policy_sha256")
+                    version_values += (data_as_of, category_policy_sha256)
                 conn.execute(self._dest.sql("""
-                    INSERT INTO {versions} (version, ref, checksum, idempotency_key, source_stamp)
-                    VALUES (%s, %s, %s, %s, %s)
-                """), (release.version, release.ref, release.checksum, idempotency_key, source_stamp))
+                    INSERT INTO {versions} ({columns}) VALUES ({values})
+                """, columns=sql.SQL(", ").join(map(sql.Identifier, version_columns)),
+                    values=sql.SQL(", ").join(sql.Placeholder() * len(version_columns))), version_values)
                 with conn.cursor() as cursor:
                     cursor.executemany(self._dest.sql("""
-                        INSERT INTO {daily} (version, day, {value}) VALUES (%s, %s, %s)
-                    """, value=sql.Identifier(column)), ((release.version, day, value) for day, value in daily))
+                        INSERT INTO {daily} (version, {columns}) VALUES (%s, {values})
+                    """, columns=sql.SQL(", ").join(map(sql.Identifier, columns)),
+                        values=sql.SQL(", ").join(sql.Placeholder() * len(columns))),
+                        ((release.version, *row) for row in daily))
                 conn.execute(self._dest.sql("""
                     UPDATE {state} SET committed_version = %s WHERE singleton
                 """), (release.version,))
@@ -468,28 +582,91 @@ class Stage2GoldStore:
         The receipt and matching pointers are checked in the same snapshot as
         the rows. A stale or mismatched receipt raises PublicationConflict.
         """
+        if self._dest.category_column is not None:
+            raise PublicationConflict("Category stores require read_category_rows.")
+        measure_names = self._dest.measure_names
+        value = sql.Identifier("counts" if measure_names else "total")
+        rows = self._read_release(version, sql.SQL("d.day, d.{}").format(value), period=(start, end))
+        if measure_names:
+            return [
+                {"day": day, **dict(zip(measure_names, map(int, counts), strict=True))}
+                for day, counts in rows if day is not None
+            ]
+        return [{"day": day, "total": total} for day, total in rows if day is not None]
+
+    def read_category_rows(
+        self, version: PublicationVersion, start: date, end: date, *, category_policy_sha256: str | None = None,
+    ) -> list[dict[str, date | str | Decimal]]:
+        """Read up to 20,000 category totals for the exact registered release and policy.
+
+        Both dates are inclusive. An omitted policy digest matches only a
+        release published without a policy attestation.
+        """
+        if self._dest.category_column is None:
+            raise PublicationConflict("Category rows require a category store.")
+        rows = self._read_release(
+            version, sql.SQL("d.day, d.category, d.total"), period=(start, end),
+            category_policy_sha256=category_policy_sha256,
+        )
+        if len(rows) > _MAX_CATEGORY_ROWS:
+            raise PublicationConflict("Requested release exceeds the category row limit.")
+        return [{"day": day, "category": category, "total": total} for day, category, total in rows if day is not None]
+
+    def read_data_as_of(self, version: PublicationVersion, *, category_policy_sha256: str | None = None) -> datetime:
+        """Read the explicit source watermark for the exact registered release and policy.
+
+        A missing watermark raises PublicationConflict.
+        """
+        if self._dest.category_column is None:
+            raise PublicationConflict("Source watermarks require a category store.")
+        [(data_as_of,)] = self._read_release(
+            version, sql.SQL("v.data_as_of"), category_policy_sha256=category_policy_sha256,
+        )
+        if data_as_of is None:
+            raise PublicationConflict("Requested release has no source watermark.")
+        return data_as_of
+
+    def _read_release(
+        self, version: PublicationVersion, values: sql.Composable, *, period: tuple[date, date] | None = None,
+        category_policy_sha256: str | None = None,
+    ) -> list[tuple]:
         if type(version) is not PublicationVersion:
             raise ValueError("Expected an exact Stage 2 receipt.")
-        if type(start) is not date or type(end) is not date or start > end:
-            raise ValueError("Expected an ordered range of calendar dates.")
-        with _transaction(self._connect_read, read_only=True) as conn:
-            measure_names = self._dest.measure_names
-            rows = _execute_scoped(conn, self._dest.sql("""
-                SELECT d.day, d.{value} FROM {state} AS s
-                JOIN {versions} AS v ON v.version = s.committed_version AND v.version = s.registered_version
+        date_params = ()
+        daily_join = order_by = policy_guard = sql.SQL("")
+        policy_params = ()
+        if self._dest.category_column is not None:
+            if category_policy_sha256 is not None and (
+                type(category_policy_sha256) is not str or not _SHA256.fullmatch(category_policy_sha256)
+            ):
+                raise ValueError("Expected a lowercase SHA-256 policy digest.")
+            policy_guard = sql.SQL("AND v.category_policy_sha256 IS NOT DISTINCT FROM %s")
+            policy_params = (category_policy_sha256,)
+        if period is not None:
+            start, end = period
+            if type(start) is not date or type(end) is not date or start > end:
+                raise ValueError("Expected an ordered range of calendar dates.")
+            date_params = period
+            daily_join = self._dest.sql("""
                 LEFT JOIN {daily} AS d ON d.version = v.version AND d.day BETWEEN %s AND %s
+            """)
+            order_by = sql.SQL("ORDER BY d.day")
+            if self._dest.category_column is not None:
+                order_by += sql.SQL(", d.category LIMIT {}").format(sql.Literal(_MAX_CATEGORY_ROWS + 1))
+        with _transaction(self._connect_read, read_only=True) as conn:
+            rows = _execute_scoped(conn, self._dest.sql("""
+                SELECT {values} FROM {state} AS s
+                JOIN {versions} AS v ON v.version = s.committed_version AND v.version = s.registered_version
+                {daily_join}
                 WHERE """ + self._dest.scope + """
-                AND v.version = %s AND v.ref = %s AND v.checksum = %s
+                AND v.version = %s AND v.ref COLLATE pg_catalog."C" = %s
+                AND v.checksum COLLATE pg_catalog."C" = %s
                 AND v.source_stamp COLLATE pg_catalog."C" = %s
-                ORDER BY d.day
-            """, value=sql.Identifier("counts" if measure_names else "total")),
-                (start, end, *self._dest.scope_params, version.version, version.ref, version.checksum,
-                 self._dest.source_stamp)).fetchall()
+                {policy_guard}
+                {order_by}
+            """, values=values, daily_join=daily_join, policy_guard=policy_guard, order_by=order_by),
+                (*date_params, *self._dest.scope_params, version.version, version.ref, version.checksum,
+                 self._dest.source_stamp, *policy_params)).fetchall()
             if not rows:
                 raise PublicationConflict("Requested release is unavailable or no longer registered.")
-            if measure_names:
-                return [
-                    {"day": day, **dict(zip(measure_names, map(int, counts), strict=True))}
-                    for day, counts in rows if day is not None
-                ]
-            return [{"day": day, "total": total} for day, total in rows if day is not None]
+            return rows

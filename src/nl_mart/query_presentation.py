@@ -101,6 +101,7 @@ def _chart_rows(points, plan, measure):
 def build_slack_presentation(
     plan: PresentationPlan, rows: Sequence[Mapping[str, object]], *, data_as_of: datetime, font_path: str | Path,
     filter_labels: Mapping[str, str] | None = None,
+    fixed_filters: tuple[tuple[str, str], ...] = (),
 ) -> SlackQueryPresentation:
     """Use a verified result at the exact plan grain; duplicate cells fail closed."""
     if len(rows) > 20_000 or not isinstance(data_as_of, datetime) or data_as_of.utcoffset() is None:
@@ -134,7 +135,8 @@ def build_slack_presentation(
                 rows=chart_rows, font_path=font_path, title=measure.label,
             )))
     labels = filter_labels or {}
-    filters = ', '.join(f'{_escape(labels.get(name, name))} = {_escape(value)}' for name, value in plan.filters) or '없음'
+    shown_filters = (*fixed_filters, *((labels.get(name, name), value) for name, value in plan.filters))
+    filters = ', '.join(f'{_escape(name)} = {_escape(value)}' for name, value in shown_filters) or '없음'
     period = f'{plan.start} ~ {plan.end}' if plan.start is not None else '전체 게시 범위'
     interpretation = ('지표: ' + ', '.join(_escape(m.label) for m in plan.measures)
                       + f' · 기간: {period} · 기준: ' + ' × '.join(_escape(d) for d in dimensions)
