@@ -38,6 +38,7 @@ from .slack_user_gate import RequestKind, SlackRequest, SlackUserGate
 from .source_scope import connected_snapshot
 from .stage2_design import Stage2ApprovedPlan, Stage2Design
 from .stage2_dynamic_gold import Stage2DynamicGoldStore
+from .stage2_filming_gold import Stage2FilmingGoldStore
 from .stage2_gold_store import PublicationVersion, Stage2GoldStore
 from .stage2_publication_binding import (
     PublicationBinding, PublicationContext, PublicationEnrollment, PublicationSource,
@@ -56,7 +57,7 @@ from generalization.source_v2.stage2_category_sum import prepare_stage2_category
 
 _LOGGER = logging.getLogger(__name__)
 
-type GoldStore = Stage2DynamicGoldStore | Stage2GoldStore
+type GoldStore = Stage2FilmingGoldStore | Stage2DynamicGoldStore | Stage2GoldStore
 
 
 @dataclass(frozen=True)
@@ -372,7 +373,7 @@ class Stage2Service:
             schema, table = plan.provenance.relation.split('.')
             types = {name: field['type_name'] for name, field in current.source.metadata.tables[table]['columns'].items()}
             store = self._open_gold(binding.enrollment)
-            if isinstance(store, Stage2DynamicGoldStore):
+            if isinstance(store, (Stage2DynamicGoldStore, Stage2FilmingGoldStore)):
                 # DDL shape must agree with the approved plan, not merely the installer port.
                 store.assert_approved_shape(
                     self._target, category_column=plan.category_column,
