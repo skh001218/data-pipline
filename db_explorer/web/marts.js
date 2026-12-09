@@ -332,7 +332,8 @@
       const marts = data.marts ?? [];
       const all = batch ? batchObjects(marts) : realtimeObjects(marts);
       const objects = all.filter(({ name }) => name.toLocaleLowerCase().includes(query));
-      refresh.hidden = !expert && data.status === "ok" && data.stage2_unpublished !== true;
+      // A publication can arrive after any successful batch list, even when older marts already exist.
+      refresh.hidden = !batch && !expert && data.status === "ok";
       sections.replaceChildren();
       if (data.status !== "ok") sections.append(notice(outcome(data)));
       if (batch && data.stage2_unpublished === true && !query) {
