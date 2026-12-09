@@ -2,6 +2,7 @@
 import ast
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from datetime import datetime
+from decimal import Decimal
 from hashlib import sha256
 import http.cookiejar
 from ipaddress import ip_address, ip_network
@@ -44,9 +45,22 @@ STAGE2_SOURCE = 'src_000000000000000000000001'
 STAGE2_SCHEMA = 'gold_' + STAGE2_SOURCE
 STAGE2_MART = 'dm_daily_payment'
 STAGE2_METRIC = STAGE2_MART + '.total'
+STAGE2_CATEGORY_MART = 'dm_daily_payment_by_product_type'
+STAGE2_CATEGORY_METRIC = STAGE2_CATEGORY_MART + '.total'
+STAGE2_CATEGORY_COLUMN = 'product_type'
 STAGE2_RELATION = 'game_demo.purchases'
-STAGE2_SOURCE_STAMP = json.dumps((1, STAGE2_RELATION, 'synthetic-game-silver-v1'))
+STAGE2_SOURCE_STAMP = json.dumps((1, STAGE2_RELATION, 'file:///fixture/private/synthetic-game-silver-v1'))
 STAGE2_ROWS = [['2026-11-01', '19.75'], ['2026-11-02', '100.00'], ['2026-11-03', '0.25']]
+# Fixed aggregates from the game handoff, independent of the synthetic purchase events below.
+STAGE2_CATEGORY_ROWS = [
+    ['2026-11-01', 'CURRENCY', '1100.00'],
+    ['2026-11-01', 'SKIN', '5500.00'],
+    ['2026-11-02', 'SEASON_PASS', '11000.00'],
+    ['2026-11-03', 'CURRENCY', '2200.00'],
+    ['2026-11-08', 'SKIN', '5500.00'],
+    ['2026-11-09', 'SEASON_PASS', '11000.00'],
+    ['2026-11-10', 'CURRENCY', '11000.00'],
+]
 
 
 def ctl_schema():
@@ -309,6 +323,37 @@ def provision_stage2_fixture(compose):
         );
         INSERT INTO {schema}.stage2_state (source_id, mart_name, metric_id)
         VALUES ('{STAGE2_SOURCE}', '{STAGE2_MART}', '{STAGE2_METRIC}');
+        -- Category totals use their own state, release history and rows in the same owned schema.
+        CREATE TABLE {schema}.stage2_category_versions (
+            version bigint PRIMARY KEY CHECK (version > 0),
+            ref text NOT NULL UNIQUE,
+            checksum text NOT NULL,
+            idempotency_key text NOT NULL UNIQUE,
+            source_stamp text NOT NULL,
+            data_as_of timestamptz CHECK (pg_catalog.isfinite(data_as_of)),
+            category_policy_sha256 text COLLATE pg_catalog."C" CHECK (category_policy_sha256 ~ '^[0-9a-f]{{64}}$')
+        );
+        CREATE TABLE {schema}.stage2_category_daily (
+            version bigint NOT NULL REFERENCES {schema}.stage2_category_versions (version),
+            day date NOT NULL,
+            category text COLLATE pg_catalog."C" NOT NULL CHECK (
+                char_length(category) BETWEEN 1 AND 100
+                AND category = btrim(category) AND category !~ '[[:cntrl:]]'
+            ),
+            total numeric NOT NULL CHECK (total > '-Infinity'::numeric AND total < 'Infinity'::numeric),
+            PRIMARY KEY (version, day, category)
+        );
+        CREATE TABLE {schema}.stage2_category_state (
+            singleton boolean PRIMARY KEY DEFAULT TRUE CHECK (singleton),
+            source_id text NOT NULL,
+            mart_name text NOT NULL,
+            metric_id text NOT NULL,
+            category_column text COLLATE pg_catalog."C" NOT NULL CHECK (category_column = '{STAGE2_CATEGORY_COLUMN}'),
+            committed_version bigint REFERENCES {schema}.stage2_category_versions (version),
+            registered_version bigint REFERENCES {schema}.stage2_category_versions (version)
+        );
+        INSERT INTO {schema}.stage2_category_state (source_id, mart_name, metric_id, category_column)
+        VALUES ('{STAGE2_SOURCE}', '{STAGE2_CATEGORY_MART}', '{STAGE2_CATEGORY_METRIC}', '{STAGE2_CATEGORY_COLUMN}');
         GRANT USAGE ON SCHEMA {schema} TO fixture_reader, stage2_fixture_writer;
         GRANT SELECT (singleton, source_id, mart_name, metric_id, committed_version, registered_version)
             ON {schema}.stage2_state TO fixture_reader;
@@ -317,6 +362,13 @@ def provision_stage2_fixture(compose):
         GRANT SELECT ON {schema}.stage2_state, {schema}.stage2_versions TO stage2_fixture_writer;
         GRANT INSERT ON {schema}.stage2_versions, {schema}.stage2_daily TO stage2_fixture_writer;
         GRANT UPDATE (committed_version, registered_version) ON {schema}.stage2_state TO stage2_fixture_writer;
+        GRANT SELECT (singleton, source_id, mart_name, metric_id, category_column, committed_version, registered_version)
+            ON {schema}.stage2_category_state TO fixture_reader;
+        GRANT SELECT (version, day, category, total) ON {schema}.stage2_category_daily TO fixture_reader;
+        GRANT SELECT (version, ref, checksum, source_stamp) ON {schema}.stage2_category_versions TO fixture_reader;
+        GRANT SELECT ON {schema}.stage2_category_state, {schema}.stage2_category_versions TO stage2_fixture_writer;
+        GRANT INSERT ON {schema}.stage2_category_versions, {schema}.stage2_category_daily TO stage2_fixture_writer;
+        GRANT UPDATE (committed_version, registered_version) ON {schema}.stage2_category_state TO stage2_fixture_writer;
         COMMIT;
     """)
     assert stage2_pg(compose, f"""
@@ -334,6 +386,31 @@ def provision_stage2_fixture(compose):
                (SELECT count(*) FROM {schema}.stage2_daily)
         FROM {schema}.stage2_state WHERE singleton;
     """) == f'{STAGE2_SOURCE}|{STAGE2_MART}|{STAGE2_METRIC}|t|t|0|0'
+    assert stage2_pg(compose, f"""
+        SELECT c.relname, pg_get_userbyid(c.relowner),
+               has_table_privilege('fixture_reader', c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE'),
+               has_any_column_privilege('fixture_reader', c.oid, 'INSERT,UPDATE'),
+               string_agg(a.attname, ',' ORDER BY a.attnum)
+                   FILTER (WHERE has_column_privilege('fixture_reader', c.oid, a.attnum, 'SELECT'))
+        FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+        JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+        WHERE n.nspname = '{schema}' AND c.relname IN (
+            'stage2_category_daily', 'stage2_category_state', 'stage2_category_versions'
+        )
+        GROUP BY c.oid, c.relname, c.relowner ORDER BY c.relname;
+    """).splitlines() == [
+        f'stage2_category_daily|{owner}|f|f|version,day,category,total',
+        f'stage2_category_state|{owner}|f|f|singleton,source_id,mart_name,metric_id,category_column,'
+        'committed_version,registered_version',
+        f'stage2_category_versions|{owner}|f|f|version,ref,checksum,source_stamp',
+    ]
+    assert stage2_pg(compose, f"""
+        SELECT source_id, mart_name, metric_id, category_column,
+               committed_version IS NULL, registered_version IS NULL,
+               (SELECT count(*) FROM {schema}.stage2_category_versions),
+               (SELECT count(*) FROM {schema}.stage2_category_daily)
+        FROM {schema}.stage2_category_state WHERE singleton;
+    """) == f'{STAGE2_SOURCE}|{STAGE2_CATEGORY_MART}|{STAGE2_CATEGORY_METRIC}|{STAGE2_CATEGORY_COLUMN}|t|t|0|0'
 
 
 def publish_stage2_fixture(compose):
@@ -377,6 +454,68 @@ def publish_stage2_fixture(compose):
     return receipt
 
 
+def publish_stage2_category_fixture(compose):
+    schema = STAGE2_SCHEMA
+    ref = uuid4().hex
+    payload = ('categories', STAGE2_CATEGORY_COLUMN, None, None, STAGE2_CATEGORY_ROWS)
+    checksum = sha256(json.dumps(payload, separators=(',', ':')).encode()).hexdigest()
+    stage2_pg(compose, f"""
+        BEGIN;
+        SET LOCAL ROLE stage2_fixture_writer;
+        SELECT 1 FROM {schema}.stage2_category_state
+        WHERE singleton AND committed_version IS NULL AND registered_version IS NULL FOR UPDATE;
+        INSERT INTO {schema}.stage2_category_versions (version, ref, checksum, idempotency_key, source_stamp)
+        VALUES (1, '{ref}', '{checksum}', 'synthetic-stage2-category-web-v1', '{STAGE2_SOURCE_STAMP}');
+        -- Synthetic events preserve the demo aggregates, including an early KST purchase and split payments.
+        WITH purchases (purchased_at, product_type, paid_amount, payment_status) AS (
+            VALUES
+                (TIMESTAMPTZ '2026-11-10 12:00+09', 'CURRENCY',     6500.00, 'COMPLETED'),
+                (TIMESTAMPTZ '2026-11-01 12:00+09', 'SKIN',         5500.00, 'COMPLETED'),
+                (TIMESTAMPTZ '2026-11-01 00:15+09', 'CURRENCY',     1100.00, 'COMPLETED'),
+                (TIMESTAMPTZ '2026-11-02 12:00+09', 'SEASON_PASS', 11000.00, 'COMPLETED'),
+                (TIMESTAMPTZ '2026-11-03 12:00+09', 'CURRENCY',     2200.00, 'COMPLETED'),
+                (TIMESTAMPTZ '2026-11-03 12:30+09', 'CURRENCY',      900.00, 'CANCELED'),
+                (TIMESTAMPTZ '2026-11-08 12:00+09', 'SKIN',         5500.00, 'COMPLETED'),
+                (TIMESTAMPTZ '2026-11-08 12:30+09', 'SEASON_PASS',  8000.00, 'REFUNDED'),
+                (TIMESTAMPTZ '2026-11-09 12:00+09', 'SEASON_PASS', 11000.00, 'COMPLETED'),
+                (TIMESTAMPTZ '2026-11-10 12:30+09', 'CURRENCY',     4500.00, 'COMPLETED')
+        )
+        INSERT INTO {schema}.stage2_category_daily (version, day, category, total)
+        SELECT 1, (purchased_at AT TIME ZONE 'Asia/Seoul')::date, product_type, sum(paid_amount)
+        FROM purchases WHERE payment_status = 'COMPLETED' GROUP BY 2, 3;
+        UPDATE {schema}.stage2_category_state SET committed_version = 1, registered_version = 1
+        WHERE singleton AND committed_version IS NULL AND registered_version IS NULL;
+        COMMIT;
+    """)
+    receipt = json.loads(stage2_pg(compose, f"""
+        BEGIN READ ONLY;
+        SET LOCAL ROLE fixture_reader;
+        SELECT json_build_object(
+            'version', v.version, 'ref', v.ref, 'checksum', v.checksum, 'source_stamp', v.source_stamp,
+            'count', count(*), 'rows', json_agg(
+                json_build_object('day', d.day, '{STAGE2_CATEGORY_COLUMN}', d.category, 'total', d.total::text)
+                ORDER BY d.day, d.category
+            )
+        )
+        FROM {schema}.stage2_category_state s
+        JOIN {schema}.stage2_category_versions v ON v.version = s.committed_version AND v.version = s.registered_version
+        JOIN {schema}.stage2_category_daily d ON d.version = v.version
+        WHERE s.singleton AND s.source_id = '{STAGE2_SOURCE}' AND s.mart_name = '{STAGE2_CATEGORY_MART}'
+          AND s.metric_id = '{STAGE2_CATEGORY_METRIC}' AND s.category_column = '{STAGE2_CATEGORY_COLUMN}'
+        GROUP BY v.version, v.ref, v.checksum, v.source_stamp;
+        COMMIT;
+    """) or 'null')
+    assert receipt == {
+        'version': 1, 'ref': ref, 'checksum': checksum, 'source_stamp': STAGE2_SOURCE_STAMP,
+        'count': 7, 'rows': [{'day': day, STAGE2_CATEGORY_COLUMN: category, 'total': total}
+                             for day, category, total in STAGE2_CATEGORY_ROWS],
+    }
+    assert sum(Decimal(row['total']) for row in receipt['rows']) == Decimal('47300.00')
+    print('PASS Stage2 category PostgreSQL: independent receipt and seven completed payment totals summing to 47300',
+          flush=True)
+    return receipt
+
+
 def run_owned_browser(command, payload, *, compose, rendezvous):
     def run_browser():
         subprocess.run(command, input=json.dumps(payload), text=True, check=True,
@@ -396,9 +535,12 @@ def run_owned_browser(command, payload, *, compose, rendezvous):
                     continue
                 raise AssertionError('Stage2 browser did not reach the pre-publication checkpoint') from None
             raise AssertionError('Stage2 browser exited before requesting publication')
-        receipt = publish_stage2_fixture(compose)
+        daily = publish_stage2_fixture(compose)
+        category = publish_stage2_category_fixture(compose)
+        assert daily['ref'] != category['ref'] and daily['checksum'] != category['checksum']
+        receipts = {STAGE2_MART: daily, STAGE2_CATEGORY_MART: category}
         pending = rendezvous / 'receipt.tmp'
-        pending.write_text(json.dumps(receipt))
+        pending.write_text(json.dumps(receipts))
         pending.replace(rendezvous / 'receipt.json')
         result.result()
 
@@ -433,7 +575,7 @@ def verify_owned_deployment(compose, browser, stage, cert, url, secret, note, dy
         rendezvous = stage / 'stage2-web'
         rendezvous.mkdir(mode=0o700)
         payload['stage2'] = {'database': STAGE2_DATABASE, 'directory': str(rendezvous),
-                             'mart': STAGE2_MART, 'schema': STAGE2_SCHEMA,
+                             'mart': STAGE2_MART, 'category_mart': STAGE2_CATEGORY_MART, 'schema': STAGE2_SCHEMA,
                              'allow_missing': bool(stage2_image) and
                              os.environ.get('DBX_VERIFY_STAGE2_EXPECT_MISSING') == '1'}
     run_owned_browser([browser, '-B', str(ROOT / 'db_explorer/verify_user_connections_browser.py'), str(cert)],
