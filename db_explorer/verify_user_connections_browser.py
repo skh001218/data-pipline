@@ -308,10 +308,14 @@ def verify_country_simple(page, identifier, fixture):
 
 def verify_stage2(page, csrf, destination, fixture):
     stage2 = fixture['stage2']
-    mart_id = stage2['mart']
+    contracts = {
+        stage2['mart']: ('stage2_daily', ['day', 'total']),
+        stage2['category_mart']: ('stage2_category_daily', ['day', 'product_type', 'total']),
+    }
     panel = page.locator('#explorer-mart-panel')
     tree = panel.get_by_role('region', name='개체 탐색')
-    mart_button = tree.get_by_role('button', name=re.compile(r'^' + re.escape(mart_id) + r'\b'))
+    mart_buttons = {name: tree.get_by_role('button', name=re.compile(r'^' + re.escape(name) + r'\b'))
+                    for name in contracts}
     refresh = tree.get_by_role('button', name='새로 고침', exact=True)
 
     def response_for(operation, action):
@@ -327,7 +331,8 @@ def verify_stage2(page, csrf, destination, fixture):
     def assert_empty(result):
         assert result.get('marts', []) == [], result
         expect(refresh).to_be_enabled()
-        expect(mart_button).to_have_count(0)
+        for control in mart_buttons.values():
+            expect(control).to_have_count(0)
         if result.get('stage2_unpublished') is True:
             assert result['status'] == 'ok', result
             expect(tree.get_by_text('아직 게시본이 없는 Stage2 마트가 있습니다.', exact=True)).to_be_visible()
@@ -352,60 +357,82 @@ def verify_stage2(page, csrf, destination, fixture):
     while not release.is_file():
         assert monotonic() < deadline, 'Stage2 PostgreSQL writer did not return a verified receipt'
         sleep(0.1)
-    receipt = json.loads(release.read_text())
+    receipts = json.loads(release.read_text())
+    assert receipts.keys() == contracts.keys()
 
     _, listing = response_for('batch.list', refresh.click)
     if not listing.get('marts') and stage2['allow_missing']:
         assert listing.get('stage2_unpublished') is not True, listing
         assert_empty(listing)
-        print('PASS operating-image compatibility: committed Stage2 receipt exists in PostgreSQL and the image reports the catalog missing',
+        print('PASS operating-image compatibility: committed Stage2 receipts exist in PostgreSQL and the image reports the catalog missing',
               flush=True)
         return
     assert listing['status'] == 'ok' and listing.get('stage2_unpublished') is False, listing
-    [mart] = listing['marts']
-    _, source_relation, _ = json.loads(receipt['source_stamp'])
-    identity = json.dumps((stage2['schema'], 'stage2_daily', mart_id, receipt['version'],
-                           receipt['ref'], receipt['checksum']), separators=(',', ':'))
-    assert mart['binding_id'] == 'stage2:' + sha256(identity.encode()).hexdigest()
-    assert mart['mart_id'] == mart_id and mart['state'] == 'published' and mart['has_publication'] is True
-    assert mart['published_version'] == receipt['version'] and mart['source_table'] == source_relation
+    marts = {mart['mart_id']: mart for mart in listing['marts']}
+    assert len(listing['marts']) == len(contracts) and marts.keys() == contracts.keys(), listing
+    assert len({mart['binding_id'] for mart in marts.values()}) == len(contracts)
+    source_id = stage2['schema'].removeprefix('gold_')
     expect(tree.get_by_text('아직 게시본이 없는 Stage2 마트가 있습니다.', exact=True)).to_have_count(0)
-    for label in ('배치 마트 (1)', mart['source_id'] + ' · 마트 (1)'):
+    for label in ('배치 마트 (2)', source_id + ' · 마트 (2)'):
         branch = tree.locator('summary').filter(has_text=label)
         expect(branch).to_be_visible()
         if not branch.evaluate('(node) => node.parentElement.open'):
             branch.click()
 
-    _, overview = response_for('batch.overview', mart_button.click)
-    assert overview['status'] == 'ok' and overview['mart'] == mart
-    assert overview['row_count'] == {'status': 'ok', 'value': receipt['count']}
     detail = panel.get_by_role('region', name='개체 상세')
-    for label, value in (('게시 버전', receipt['version']), ('행 수', receipt['count'])):
-        term = detail.locator('dt').filter(has_text=re.compile(f'^{label}$'))
-        expect(term.locator('xpath=following-sibling::*[1][self::dd]')).to_have_text(str(value))
 
     def open_detail(label, operation):
         return response_for(operation, detail.get_by_role('button', name=label, exact=True).click)[1]
 
-    preview = open_detail('데이터', 'batch.preview')
-    assert preview['status'] == 'ok' and preview['columns'] == ['day', 'total']
-    assert preview['rows'] == receipt['rows'] and preview['masked_columns'] == []
-    table = detail.get_by_role('region', name='마트 데이터 미리보기')
-    expect(table.get_by_role('columnheader')).to_have_text(['day', 'total'])
-    expect(table.locator('tbody td')).to_have_text([row[name] for row in receipt['rows'] for name in ('day', 'total')])
+    for mart_id, (physical_table, columns) in contracts.items():
+        receipt, mart = receipts[mart_id], marts[mart_id]
+        _, source_relation, private_path = json.loads(receipt['source_stamp'])
+        assert source_relation == 'game_demo.purchases'
+        identity = json.dumps((stage2['schema'], physical_table, mart_id, receipt['version'],
+                               receipt['ref'], receipt['checksum']), separators=(',', ':'))
+        assert mart['binding_id'] == 'stage2:' + sha256(identity.encode()).hexdigest()
+        assert mart['source_id'] == source_id and mart['source_table'] == source_relation
+        assert mart['state'] == 'published' and mart['has_publication'] is True
+        assert mart['published_version'] == receipt['version']
 
-    lineage = open_detail('원천 계보', 'batch.lineage')
-    assert lineage['status'] == 'ok'
-    assert lineage['edges'] == [{'kind': 'lineage', 'from': source_relation, 'to': mart_id}]
-    expect(detail.get_by_text(f'{source_relation} → {mart_id}', exact=True)).to_be_visible()
-    assert {'bronze_lineage_missing', 'silver_lineage_missing'} <= set(lineage['missing'])
-    sql = open_detail('생성 SQL', 'batch.build_sql')
-    assert sql == {'status': 'missing', 'reason': 'execution_receipt_missing'}
-    expect(detail.get_by_text('기록 없음', exact=True)).to_be_visible()
-    expect(detail.locator('pre code')).to_have_count(0)
+        expect(mart_buttons[mart_id]).to_be_visible()
+        _, overview = response_for('batch.overview', mart_buttons[mart_id].click)
+        assert overview['status'] == 'ok' and overview['mart'] == mart
+        assert overview['row_count'] == {'status': 'ok', 'value': receipt['count']}
+        expect(detail.get_by_role('heading', name=mart_id, exact=True)).to_be_visible()
+        for label, value in (('마트 이름', mart_id), ('게시 버전', receipt['version']), ('행 수', receipt['count'])):
+            term = detail.locator('dt').filter(has_text=re.compile(f'^{label}$'))
+            expect(term.locator('xpath=following-sibling::*[1][self::dd]')).to_have_text(str(value))
+
+        preview = open_detail('데이터', 'batch.preview')
+        assert preview['status'] == 'ok' and preview['columns'] == columns
+        assert preview['rows'] == receipt['rows'] and preview['masked_columns'] == []
+        assert preview['has_more'] is False
+        table = detail.get_by_role('region', name='마트 데이터 미리보기')
+        expect(table.get_by_role('columnheader')).to_have_text(columns)
+        expect(table.locator('tbody td')).to_have_text([row[name] for row in receipt['rows'] for name in columns])
+
+        lineage = open_detail('원천 계보', 'batch.lineage')
+        assert lineage['status'] == 'ok'
+        assert lineage['nodes'] == [{'kind': 'source_table', 'name': source_relation}, {'kind': 'mart', 'name': mart_id}]
+        assert lineage['edges'] == [{'kind': 'lineage', 'from': source_relation, 'to': mart_id}]
+        expect(detail.get_by_text(f'{source_relation} → {mart_id}', exact=True)).to_be_visible()
+        assert {'bronze_lineage_missing', 'silver_lineage_missing'} <= set(lineage['missing'])
+        public_data = json.dumps((mart, overview, preview, lineage))
+        for private in (private_path, receipt['ref'], receipt['checksum'], 'source_stamp', 'idempotency_key',
+                        'committed_version', 'registered_version', 'category_column', 'data_as_of',
+                        'category_policy_sha256'):
+            assert private not in public_data, (mart_id, private)
+        expect(detail).not_to_contain_text(private_path)
+
+        sql = open_detail('생성 SQL', 'batch.build_sql')
+        assert sql == {'status': 'missing', 'reason': 'execution_receipt_missing'}
+        expect(detail.get_by_text('기록 없음', exact=True)).to_be_visible()
+        expect(detail.locator('pre code')).to_have_count(0)
+        print(f'PASS owned Stage2 HTTPS and Chromium after refresh: {mart_id} v{receipt["version"]}, '
+              f'{receipt["count"]} PostgreSQL rows, receipt-backed source lineage and missing SQL original', flush=True)
+
     api(page, EXPLORER + 'query', status=404, body={'id': identifier, 'sql': 'SELECT 1'}, csrf=csrf, error='not_found')
-    print(f'PASS owned Stage2 HTTPS and Chromium after refresh: {mart_id} v{receipt["version"]}, '
-          f'{receipt["count"]} PostgreSQL rows, receipt-backed source lineage and missing SQL original', flush=True)
 
 
 def verify_dynamic(page, csrf, fixture, installed):
