@@ -1,0 +1,107 @@
+--- a/gateway/elp_multiplex.py
++++ b/gateway/elp_multiplex.py
+@@ -196,11 +196,17 @@
+                                         reply_to_message_id=root if root != ts else None)
+                 incoming._elp_transport_event = (adapter, incoming, route)
+             logger.debug("elp Slack event passed receiver checks")
+-            if re.match(r"stage2(?:\s|$)", incoming.text, re.IGNORECASE):
+-                if stage2_receiver is not None:
+-                    try:
+-                        with _runtime_scope(home):
++            explicit_stage2 = re.match(r"stage2(?:\s|$)", incoming.text, re.IGNORECASE)
++            if stage2_receiver is not None and (explicit_stage2 or (thread is not None and thread != ts)):
++                try:
++                    with _runtime_scope(home):
++                        if explicit_stage2:
+                             await asyncio.to_thread(stage2_receiver.route_text, incoming.text, root)
+-                    except Exception:
+-                        logger.warning("Stage2 Slack request held")
++                            return
++                        if await asyncio.to_thread(stage2_receiver.route_reply, incoming.text, root):
++                            return
++                except Exception:
++                    logger.warning("Stage2 Slack request held")
++                    return
++            if explicit_stage2:
+                 return
+--- a/gateway/elp_stage2.py
++++ b/gateway/elp_stage2.py
+@@ -25,6 +25,8 @@
+ from nl_mart.slack_user_gate import CurrentPermission, Permission, SlackUserGate
+ from nl_mart.stage2_publication_binding import PublicationContext
+ from nl_mart.stage2_query import QueryStatus, SlackQueryContext
++from nl_mart.planning import Question
++from nl_mart.stage2_answer_text import answer_guide, parse_answer
+ from nl_mart.stage2_service import Stage2CreateCard, Stage2QueryCard, Stage2Service
+ from slack_publisher import Destination, TS, matches, obj
+ 
+@@ -404,36 +406,56 @@
+     def design_result(self, thread, turn):
+         self.remember(self.reviews, thread, turn)
+         if isinstance(turn.detail, DesignReview):
+-            lines = [f"{question.key} · {question.message}" for question in turn.detail.questions]
+-            guide = ('stage2 answer {"example_calculation":"confirm"}'
+-                     if turn.detail.kind == "examples" else "stage2 answer <JSON>")
+-            self.post(thread, "\n".join((turn.detail.kind, *lines, *turn.detail.examples, guide)))
+-        elif turn.continuation:
+-            self.post(thread, f"{getattr(turn.detail, 'message', '추가 답변이 필요합니다')}\nstage2 answer <답변>")
++            lines = [question.message for question in turn.detail.questions]
++            self.post(thread, "\n".join((*lines, *turn.detail.examples, answer_guide(turn.detail))))
++        elif turn.continuation and isinstance(turn.detail, Question):
++            self.post(thread, f"{turn.detail.message}\n{answer_guide(turn.detail)}")
+         elif turn.model_output()["status"] == "draft_validated":
+             self.publish_card(thread, turn)
+         else:
+             self.post(thread, turn.model_output()["status"])
++
++    def answer(self, thread, previous, text, *, explicit=False):
++        if previous is None or not previous.continuation:
++            self.post(thread, "Stage2 설계 질문이 올라온 같은 스레드에서 답해 주세요.")
++            return
++        answer = parse_answer(text, previous.detail, explicit=explicit)
++        if answer is None:
++            self.post(thread, answer_guide(previous.detail))
++            return
++        self.design_result(thread, self.service.follow_design(
++            previous.continuation, answer, self.publication_context(thread)))
++
++    def route_reply(self, text, thread):
++        # Unrelated threads can continue while a Stage2 design is running.
++        previous = self.reviews.get(thread)
++        if previous is None or not previous.continuation:
++            return False
++        with self.lock:
++            previous = self.reviews.get(thread)
++            if previous is None or not previous.continuation:
++                return False
++            with operation_lease():
++                if self.admitted(thread):
++                    self.answer(thread, previous, text)
++            return True
+ 
+     def route_text(self, text, thread):
+         with self.lock, operation_lease():
+             if not self.admitted(thread):
+                 return
+             parsed = text.split(maxsplit=2)
++            previous = self.reviews.get(thread)
++            if len(parsed) >= 2 and parsed[1].lower() == "answer":
++                self.answer(thread, previous, parsed[2] if len(parsed) == 3 else "", explicit=True)
++                return
+             if len(parsed) != 3 or len(parsed[2]) > 600:
+                 self.post(thread, "stage2 design <요청> · stage2 query <날짜 범위>")
+                 return
+             _, command, argument = parsed
+-            previous = self.reviews.get(thread)
+             if command == "design":
+                 self.cards.pop(("create", thread), None)
+                 self.design_result(thread, self.service.start_design(argument, self.publication_context(thread)))
+-            elif command == "answer" and previous is not None and previous.continuation:
+-                answer = json.loads(argument) if argument.startswith("{") else argument
+-                if isinstance(answer, str) or (type(answer) is dict
+-                        and all(isinstance(value, str) for value in answer.values())):
+-                    self.design_result(thread, self.service.follow_design(
+-                        previous.continuation, answer, self.publication_context(thread)))
+             elif command == "filter" and previous is not None and not self.route.category_charts:
+                 self.publish_card(thread, previous, argument)
+             elif command == "query":
