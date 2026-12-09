@@ -1,6 +1,6 @@
 """Prove the Compose admission path with disposable PostgreSQL and a private TLS SMTP sink."""
 import ast
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from datetime import datetime
 from hashlib import sha256
 import http.cookiejar
@@ -39,6 +39,14 @@ COUNTRY_TYPES = {
 }
 COUNTRY_FILTER = "Fixture O'Brien %_"
 COUNTRY_MASKED_VALUE = '987654321.25'
+STAGE2_DATABASE = 'stage2_fixture'
+STAGE2_SOURCE = 'src_000000000000000000000001'
+STAGE2_SCHEMA = 'gold_' + STAGE2_SOURCE
+STAGE2_MART = 'dm_daily_payment'
+STAGE2_METRIC = STAGE2_MART + '.total'
+STAGE2_RELATION = 'game_demo.purchases'
+STAGE2_SOURCE_STAMP = json.dumps((1, STAGE2_RELATION, 'synthetic-game-silver-v1'))
+STAGE2_ROWS = [['2026-11-01', '19.75'], ['2026-11-02', '100.00'], ['2026-11-03', '0.25']]
 
 
 def ctl_schema():
@@ -262,8 +270,141 @@ def country_oracle(compose):
             'masked_value': COUNTRY_MASKED_VALUE}
 
 
+def stage2_pg(compose, statement, *, database=STAGE2_DATABASE):
+    return compose('exec', '-T', 'pg', 'psql', '-X', '-U', 'postgres', '-d', database,
+                   '-qAt', '-v', 'ON_ERROR_STOP=1', payload=statement).stdout.strip()
+
+
+def provision_stage2_fixture(compose):
+    schema = STAGE2_SCHEMA
+    owner = schema + '_owner'
+    stage2_pg(compose, f'CREATE DATABASE {STAGE2_DATABASE};', database='postgres')
+    stage2_pg(compose, f"""
+        BEGIN;
+        CREATE ROLE {owner} NOLOGIN;
+        CREATE ROLE stage2_fixture_writer NOLOGIN;
+        CREATE SCHEMA {schema} AUTHORIZATION {owner};
+        SET LOCAL ROLE {owner};
+        -- Scalar daily totals contract from provision_stage2_gold_store.
+        CREATE TABLE {schema}.stage2_versions (
+            version bigint PRIMARY KEY CHECK (version > 0),
+            ref text NOT NULL UNIQUE,
+            checksum text NOT NULL,
+            idempotency_key text NOT NULL UNIQUE,
+            source_stamp text NOT NULL
+        );
+        CREATE TABLE {schema}.stage2_daily (
+            version bigint NOT NULL REFERENCES {schema}.stage2_versions (version),
+            day date NOT NULL,
+            total numeric NOT NULL,
+            PRIMARY KEY (version, day)
+        );
+        CREATE TABLE {schema}.stage2_state (
+            singleton boolean PRIMARY KEY DEFAULT TRUE CHECK (singleton),
+            source_id text NOT NULL,
+            mart_name text NOT NULL,
+            metric_id text NOT NULL,
+            committed_version bigint REFERENCES {schema}.stage2_versions (version),
+            registered_version bigint REFERENCES {schema}.stage2_versions (version)
+        );
+        INSERT INTO {schema}.stage2_state (source_id, mart_name, metric_id)
+        VALUES ('{STAGE2_SOURCE}', '{STAGE2_MART}', '{STAGE2_METRIC}');
+        GRANT USAGE ON SCHEMA {schema} TO fixture_reader, stage2_fixture_writer;
+        GRANT SELECT (singleton, source_id, mart_name, metric_id, committed_version, registered_version)
+            ON {schema}.stage2_state TO fixture_reader;
+        GRANT SELECT (version, day, total) ON {schema}.stage2_daily TO fixture_reader;
+        GRANT SELECT (version, ref, checksum, source_stamp) ON {schema}.stage2_versions TO fixture_reader;
+        GRANT SELECT ON {schema}.stage2_state, {schema}.stage2_versions TO stage2_fixture_writer;
+        GRANT INSERT ON {schema}.stage2_versions, {schema}.stage2_daily TO stage2_fixture_writer;
+        GRANT UPDATE (committed_version, registered_version) ON {schema}.stage2_state TO stage2_fixture_writer;
+        COMMIT;
+    """)
+    assert stage2_pg(compose, f"""
+        SELECT pg_get_userbyid(nspowner),
+               has_schema_privilege('fixture_reader', oid, 'USAGE'),
+               has_schema_privilege('fixture_reader', oid, 'CREATE'),
+               has_column_privilege('fixture_reader', '{schema}.stage2_versions', 'idempotency_key', 'SELECT'),
+               has_table_privilege('fixture_reader', '{schema}.stage2_daily', 'INSERT,UPDATE,DELETE,TRUNCATE'),
+               has_any_column_privilege('fixture_reader', '{schema}.stage2_state', 'UPDATE')
+        FROM pg_namespace WHERE nspname = '{schema}';
+    """) == f'{owner}|t|f|f|f|f'
+    assert stage2_pg(compose, f"""
+        SELECT source_id, mart_name, metric_id, committed_version IS NULL, registered_version IS NULL,
+               (SELECT count(*) FROM {schema}.stage2_versions),
+               (SELECT count(*) FROM {schema}.stage2_daily)
+        FROM {schema}.stage2_state WHERE singleton;
+    """) == f'{STAGE2_SOURCE}|{STAGE2_MART}|{STAGE2_METRIC}|t|t|0|0'
+
+
+def publish_stage2_fixture(compose):
+    schema = STAGE2_SCHEMA
+    ref = uuid4().hex
+    checksum = sha256(json.dumps(STAGE2_ROWS, separators=(',', ':')).encode()).hexdigest()
+    values = ', '.join(f"(1, DATE '{day}', {total})" for day, total in reversed(STAGE2_ROWS))
+    stage2_pg(compose, f"""
+        BEGIN;
+        SET LOCAL ROLE stage2_fixture_writer;
+        SELECT 1 FROM {schema}.stage2_state
+        WHERE singleton AND committed_version IS NULL AND registered_version IS NULL FOR UPDATE;
+        INSERT INTO {schema}.stage2_versions (version, ref, checksum, idempotency_key, source_stamp)
+        VALUES (1, '{ref}', '{checksum}', 'synthetic-stage2-web-v1', '{STAGE2_SOURCE_STAMP}');
+        INSERT INTO {schema}.stage2_daily (version, day, total) VALUES {values};
+        UPDATE {schema}.stage2_state SET committed_version = 1, registered_version = 1
+        WHERE singleton AND committed_version IS NULL AND registered_version IS NULL;
+        COMMIT;
+    """)
+    # A fresh PostgreSQL session verifies both pointers and observes the published rows as the browser role.
+    receipt = json.loads(stage2_pg(compose, f"""
+        BEGIN READ ONLY;
+        SET LOCAL ROLE fixture_reader;
+        SELECT json_build_object(
+            'version', v.version, 'ref', v.ref, 'checksum', v.checksum, 'source_stamp', v.source_stamp,
+            'count', count(*), 'rows', json_agg(json_build_object('day', d.day, 'total', d.total::text) ORDER BY d.day)
+        )
+        FROM {schema}.stage2_state s
+        JOIN {schema}.stage2_versions v ON v.version = s.committed_version AND v.version = s.registered_version
+        JOIN {schema}.stage2_daily d ON d.version = v.version
+        WHERE s.singleton AND s.source_id = '{STAGE2_SOURCE}' AND s.mart_name = '{STAGE2_MART}'
+          AND s.metric_id = '{STAGE2_METRIC}'
+        GROUP BY v.version, v.ref, v.checksum, v.source_stamp;
+        COMMIT;
+    """) or 'null')
+    assert receipt == {
+        'version': 1, 'ref': ref, 'checksum': checksum, 'source_stamp': STAGE2_SOURCE_STAMP,
+        'count': len(STAGE2_ROWS), 'rows': [dict(day=day, total=total) for day, total in STAGE2_ROWS],
+    }
+    print('PASS Stage2 PostgreSQL: committed and registered pointers, exact receipt and reader rows', flush=True)
+    return receipt
+
+
+def run_owned_browser(command, payload, *, compose, rendezvous):
+    def run_browser():
+        subprocess.run(command, input=json.dumps(payload), text=True, check=True,
+                       timeout=160 if rendezvous else 120)
+
+    if rendezvous is None:
+        run_browser()
+        return
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        result = executor.submit(run_browser)
+        deadline = time.monotonic() + 110
+        while not (rendezvous / 'before').is_file():
+            try:
+                result.result(timeout=0.1)
+            except FutureTimeout:
+                if time.monotonic() < deadline:
+                    continue
+                raise AssertionError('Stage2 browser did not reach the pre-publication checkpoint') from None
+            raise AssertionError('Stage2 browser exited before requesting publication')
+        receipt = publish_stage2_fixture(compose)
+        pending = rendezvous / 'receipt.tmp'
+        pending.write_text(json.dumps(receipt))
+        pending.replace(rendezvous / 'receipt.json')
+        result.result()
+
+
 def verify_owned_deployment(compose, browser, stage, cert, url, secret, note, dynamic_host, dynamic_ip,
-                            dynamic_cert, country_sql, country):
+                            dynamic_cert, country_sql, country, *, verify_stage2, stage2_image):
     def pg(service, sql):
         return compose('exec', '-T', service, 'psql', '-U', 'postgres', '-At', '-v', 'ON_ERROR_STOP=1',
                        payload=sql).stdout.strip()
@@ -283,13 +424,20 @@ def verify_owned_deployment(compose, browser, stage, cert, url, secret, note, dy
     assert grants == 't|f|t'
     assert https_fixture_client(url, cert)()[0]('/healthz') == (200, {'status': 'ok'})
     print(f'PASS trusted loopback Compose HTTPS {url}', flush=True)
-    subprocess.run([browser, '-B', str(ROOT / 'db_explorer/verify_user_connections_browser.py'), str(cert)],
-                   input=json.dumps({'url': url, 'password': secret, 'masked_value': note,
-                                     'admin': ADMIN, 'viewer': READER, 'other_viewer': OTHER_READER,
-                                     'capture': str(stage / 'capture'), 'country_sql': country_sql, 'country': country,
-                                     'dynamic_host': dynamic_host, 'dynamic_ip': dynamic_ip,
-                                     'dynamic_ca': dynamic_cert.read_text()}),
-                   text=True, check=True, timeout=120)
+    payload = {'url': url, 'password': secret, 'masked_value': note,
+               'admin': ADMIN, 'viewer': READER, 'other_viewer': OTHER_READER,
+               'capture': str(stage / 'capture'), 'country_sql': country_sql, 'country': country,
+               'dynamic_host': dynamic_host, 'dynamic_ip': dynamic_ip, 'dynamic_ca': dynamic_cert.read_text()}
+    rendezvous = None
+    if verify_stage2:
+        rendezvous = stage / 'stage2-web'
+        rendezvous.mkdir(mode=0o700)
+        payload['stage2'] = {'database': STAGE2_DATABASE, 'directory': str(rendezvous),
+                             'mart': STAGE2_MART, 'schema': STAGE2_SCHEMA,
+                             'allow_missing': bool(stage2_image) and
+                             os.environ.get('DBX_VERIFY_STAGE2_EXPECT_MISSING') == '1'}
+    run_owned_browser([browser, '-B', str(ROOT / 'db_explorer/verify_user_connections_browser.py'), str(cert)],
+                      payload, compose=compose, rendezvous=rendezvous)
 
     for service in ('pg', dynamic_host):
         assert pg(service, 'SELECT (SELECT count(*) FROM pg_catalog.pg_publication), '
@@ -326,7 +474,13 @@ def verify(stage, *, realtime):
     verify_query = os.environ.get('DBX_VERIFY_BATCH_QUERY') == '1'
     verify_rt_query = realtime and os.environ.get('DBX_VERIFY_REALTIME_QUERY') == '1'
     verify_owned = os.environ.get('DBX_VERIFY_USER_CONNECTIONS') == '1'
+    verify_stage2 = os.environ.get('DBX_VERIFY_STAGE2_WEB') == '1'
+    stage2_image = os.environ.get('DBX_VERIFY_STAGE2_IMAGE')
     verify_country = verify_owned or os.environ.get('DBX_VERIFY_COUNTRY') == '1'
+    if verify_stage2 and not verify_owned:
+        raise SystemExit('DBX_VERIFY_STAGE2_WEB=1 requires DBX_VERIFY_USER_CONNECTIONS=1 in basic mode')
+    if stage2_image and not verify_stage2:
+        raise SystemExit('DBX_VERIFY_STAGE2_IMAGE requires DBX_VERIFY_STAGE2_WEB=1')
     if verify_owned:
         if (realtime or verify_source or verify_ddl or verify_query
                 or os.environ.get('DBX_VERIFY_REALTIME_QUERY') == '1'):
@@ -435,12 +589,18 @@ marts:
                             'source_config': 'source.yaml', 'approved_sql': 'published-custom.sql'}]}
     if verify_owned:
         installed = ['source', 'country']
+        if verify_stage2:
+            connections.append(dict(id='stage2', name='Stage2 game fixture', engine='postgresql', tab='mart',
+                                    host='pg', port=5432, database=STAGE2_DATABASE, tls='verify-full'))
+            pins['db-stage2'] = pins['db-source']
+            installed.append('stage2')
         install.update(user_connections={'installed_destinations': installed},
                        user_egress={'enabled': True, 'allow_private': True, 'private_cidrs': [subnet]},
                        connections=[row for row in connections if row['id'] in installed],
                        masks=[row for row in install['masks'] if row['connection'] in installed],
                        country_mart_connections=country_bindings[:1], mart_artifacts=[])
-        pins = {key: value for key, value in pins.items() if key in {'mail', 'db-source', 'db-country'}}
+        installed_pins = {'db-' + identifier for identifier in installed} | {'mail'}
+        pins = {key: value for key, value in pins.items() if key in installed_pins}
     stage.joinpath('install.json').write_text(json.dumps(install))
     stage.joinpath('pins.json').write_text(json.dumps(pins))
     for filename in ('install.json', 'pins.json', 'cert.pem'):
@@ -469,6 +629,8 @@ marts:
         dynamic_tls.mkdir()
         dynamic_cert, _ = fixture_certificate(dynamic_tls, 'DNS:' + dynamic_host)
         overlay['services'][dynamic_host] = postgres_fixture(dynamic_tls, dynamic_ip)
+    if stage2_image:
+        overlay['services']['db-explorer'].update(image=stage2_image, pull_policy='never')
     override = stage / 'fixture.json'
     override.write_text(json.dumps(overlay))
     project = ('dbx-owned-' if verify_owned else 'dbx-deployed-') + uuid4().hex[:12]
@@ -490,10 +652,22 @@ marts:
     b5_rows, b5_head, b5_statement = b5_fixture_rows()
     if verify_owned:
         check_owned_subnet(subnet)
+    if stage2_image:
+        expected_image = subprocess.check_output(
+            ['docker', 'image', 'inspect', '--format', '{{.Id}}', stage2_image], text=True, timeout=10).strip()
     try:
-        build = compose('up', '-d', '--build', timeout=100, checked=False)
+        if stage2_image:
+            compose('build', 'ingress', 'egress', timeout=100)
+            build = compose('up', '-d', '--no-build', '--pull', 'never', timeout=100, checked=False)
+        else:
+            build = compose('up', '-d', '--build', timeout=100, checked=False)
         if build.returncode:
             raise RuntimeError('fixture startup failed: ' + build.stderr[-3500:])
+        if stage2_image:
+            container = compose('ps', '-q', 'db-explorer').stdout.strip()
+            actual_image = subprocess.check_output(
+                ['docker', 'inspect', '--format', '{{.Image}}', container], text=True, timeout=10).strip()
+            assert actual_image == expected_image
         retry(lambda: compose('exec', '-T', 'pg', 'pg_isready', '-h', '127.0.0.1'))
         compose('exec', '-T', 'pg', 'psql', '-U', 'postgres', '-v', 'ON_ERROR_STOP=1', payload=f"""
             {'GRANT' if verify_owned else 'REVOKE'} TEMP ON DATABASE postgres {'TO' if verify_owned else 'FROM'} PUBLIC;
@@ -577,6 +751,8 @@ marts:
                                 gold_retail_slack.country_daily_publication TO fixture_reader;
             """)
             country = country_oracle(compose)
+        if verify_stage2:
+            provision_stage2_fixture(compose)
         if verify_source:
             compose('exec', '-T', 'pg', 'psql', '-U', 'postgres', '-v', 'ON_ERROR_STOP=1', payload=f"""
                 GRANT TEMP ON DATABASE postgres TO PUBLIC;
@@ -612,7 +788,8 @@ marts:
         url = 'https://' + compose('port', 'ingress', '8443').stdout.strip()
         if verify_owned:
             verify_owned_deployment(compose, browser, stage, cert, url, secret, note, dynamic_host, dynamic_ip,
-                                    dynamic_cert, country_sql, country)
+                                    dynamic_cert, country_sql, country,
+                                    verify_stage2=verify_stage2, stage2_image=stage2_image)
             return
         client = https_fixture_client(url, cert)
         admin, admin_cookies = client()

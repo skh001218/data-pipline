@@ -86,7 +86,7 @@ def _scoped_object(pg, connection, op, object_id, tables):
 
 
 def build_reader(registry, configured_masks, artifacts=None, *, ddl_history=None, current_scope=None,
-                 retail_targets=frozenset(), country_bindings=None):
+                 retail_targets=frozenset(), country_bindings=None, stage2_enabled=False):
     """Apply the same live source callback as admission when source-only mode is enabled."""
     masks = build_masks(registry, configured_masks)
     country_bindings = country_bindings or {}
@@ -230,7 +230,41 @@ def build_reader(registry, configured_masks, artifacts=None, *, ddl_history=None
                 raise Rejected(error.reason) from None
         raise Rejected('unknown_operation')
 
-    return read
+    def read_with_stage2(target, handle, op, args):
+        if (target.tab != 'mart' or target.engine != 'postgresql' or op not in _BATCH):
+            return read(target, handle, op, args)
+        pending_detail = type(args.get('binding_id')) is str and args['binding_id'].startswith('stage2:')
+        if op != 'batch.list' and not pending_detail:
+            return read(target, handle, op, args)
+        from db_explorer.pg_catalog import CatalogRequestError
+        from db_explorer.stage2_mart_catalog import Stage2MartCatalog
+
+        catalog = Stage2MartCatalog(handle.connection, masks=masks.get(target.id, {}))
+        if op == 'batch.list':
+            # Preserve legacy/Country output when the reader has no enrolled Stage2 schema.
+            previous = read(target, handle, op, args)
+            result = catalog.list_marts()
+            extra = result.get('marts', [])
+            unpublished = result.get('stage2_unpublished') is True
+            if not extra and not unpublished:
+                return previous
+            return {**previous, 'status': 'ok', 'marts': [*previous.get('marts', []), *extra],
+                    'stage2_unpublished': unpublished}
+
+        required = {'binding_id', 'mart_id'}
+        minimum = required | {'offset', 'search'} if op == 'batch.simple_preview' else required
+        options = ({'sort_by', 'descending'} if op == 'batch.simple_preview'
+                   else _PREVIEW_OPTIONS if op == 'batch.preview' else set())
+        if not minimum <= args.keys() <= minimum | options or not _valid_strings({key: args[key] for key in required}):
+            raise Rejected('invalid_request')
+        if op not in {'batch.overview', 'batch.preview', 'batch.simple_preview', 'batch.lineage', 'batch.build_sql'}:
+            return {'status': 'unsupported'}
+        try:
+            return getattr(catalog, _BATCH[op])(**args)
+        except CatalogRequestError as error:
+            raise Rejected(error.reason) from None
+
+    return read_with_stage2 if stage2_enabled else read
 
 
 def _valid_strings(args):

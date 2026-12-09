@@ -266,7 +266,8 @@ def configured_auth(config_path, state_path, *, connector=None, mail_relay=None,
             source_admin = SourceAdmin(registry, collection_connector, store=version_store, load_root=load_root)
             current_scope = version_store.operational_scope
         reader = build_reader(registry, mask_rules, provider, ddl_history=history, current_scope=current_scope,
-                              retail_targets=retail_targets, country_bindings=country_bindings)
+                              retail_targets=retail_targets, country_bindings=country_bindings,
+                              stage2_enabled=user_connections is not None)
         admission = (Admission(store, registry, connector, reader, current_scope=current_scope,
                                user_connections=user_connections, **query_options)
                      if connector is not None else None)

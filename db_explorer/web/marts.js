@@ -332,12 +332,17 @@
       const marts = data.marts ?? [];
       const all = batch ? batchObjects(marts) : realtimeObjects(marts);
       const objects = all.filter(({ name }) => name.toLocaleLowerCase().includes(query));
-      refresh.hidden = !expert && data.status === "ok";
+      refresh.hidden = !expert && data.status === "ok" && data.stage2_unpublished !== true;
       sections.replaceChildren();
       if (data.status !== "ok") sections.append(notice(outcome(data)));
+      if (batch && data.stage2_unpublished === true && !query) {
+        sections.append(notice("아직 게시본이 없는 Stage2 마트가 있습니다."));
+      }
       if (data.status === "ok" || objects.length) {
         if (!objects.length) {
-          sections.append(notice(query ? "일치하는 마트가 없습니다." : "등록된 마트가 없습니다."));
+          if (query || data.stage2_unpublished !== true) {
+            sections.append(notice(query ? "일치하는 마트가 없습니다." : "등록된 마트가 없습니다."));
+          }
         } else if (!expert) {
           objects.sort((a, b) => a.name.localeCompare(b.name, "ko"));
           sections.append(objectList(objects, state, { expert, all }));
