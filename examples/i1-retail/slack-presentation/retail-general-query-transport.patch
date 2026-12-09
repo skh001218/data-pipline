@@ -1,0 +1,188 @@
+--- a/elp-standing-release/slack_publisher.py
++++ b/elp-standing-release/slack_publisher.py
+@@ -4,4 +4,5 @@
+ import json
+ import re
++import time
+ from copy import copy
+ from dataclasses import dataclass, field
+@@ -39,4 +40,8 @@
+     "table_rejected": "Slack의 표 게시 지원을 확인한 뒤 다시 시도할 수 있습니다.",
+     "delivery_unknown": "스레드에서 기존 게시 여부를 확인한 뒤 다시 시도할 수 있습니다.",
++    "query_chart_completion_unconfirmed": "이 스레드에서 차트가 게시됐는지 먼저 확인해 주세요.",
++    "query_chart_upload_unconfirmed": "이 스레드에서 차트가 게시됐는지 먼저 확인해 주세요.",
++    "query_chart_share_unconfirmed": "이 스레드에서 차트 공유 상태를 먼저 확인해 주세요.",
++    "query_chart_reply_unconfirmed": "이 스레드에서 표와 차트를 먼저 확인해 주세요.",
+ }
+ SOURCE_LABELS = {
+@@ -549,4 +554,4 @@
+             blocks.extend(action_block)
+-            if len(blocks) + (png is not None) > 50:
++            if len(blocks) > 50:
+                 raise PublishError("invalid_output")
+             return title, blocks
+@@ -562,21 +567,7 @@
+             raise PublishError("access_denied")
+ 
+-        file_id = self._upload_private_png(png) if png is not None else None
+-        if file_id is not None and not self._allowed(destination):
+-            raise PublishError("access_denied")
+-
+-        def with_chart(rendered):
+-            if file_id is None:
+-                return rendered
+-            # Insert after definition/as-of/source and before the data preview.
+-            index = next((i for i, block in enumerate(rendered[1:], 1)
+-                          if not block.get("block_id", "").startswith("elp_query_context_")), None)
+-            if index is None:
+-                index = len(rendered)
+-            chart = {"type": "image", "block_id": "elp_query_chart", "alt_text": "조회 결과 그래프",
+-                     "slack_file": {"id": file_id}}
+-            return [*rendered[:index], chart, *rendered[index:]]
+-
+-        blocks = with_chart(blocks)
++        if kind == "query_result" and png is not None:
++            return self._post_query_chart(destination, blocks, png)
++
+         result = self._post_message(destination, title, blocks, allow_table_rejection=includes_table)
+         if result is None:
+@@ -587,6 +578,5 @@
+             if not self._allowed(destination):
+                 raise PublishError("access_denied")
+-            title, fallback = build(False)
+-            blocks = with_chart(fallback)
++            title, blocks = build(False)
+             result = self._post_message(destination, title, blocks, allow_table_rejection=False)
+ 
+@@ -598,5 +588,5 @@
+                 or not self._echoes_presentation(echo, blocks)):
+             raise PublishError("delivery_unknown")
+-        return Delivery(Receipt(destination, ts, file_id), card_kind, token)
++        return Delivery(Receipt(destination, ts), card_kind, token)
+ 
+     def _post_message(self, destination, title, blocks, *, allow_table_rejection):
+@@ -671,31 +661,105 @@
+ 
+-    def _upload_private_png(self, png):
++    def _post_query_chart(self, destination, blocks, png):
++        # Use the SDK's upload stages so authorization can be checked
++        # again immediately before the first mutation visible in the thread.
++        client = self._write_client
++        filename, title = "elp-chart.png", "elp 조회 차트"
+         try:
+-            result = self._write_client.files_upload_v2(
+-                filename="elp-chart.png", file=png, title="elp 조회 차트",
++            ticket = client.files_getUploadURLExternal(filename=filename, length=len(png))
++            file_id, upload_url = ticket.get("file_id"), ticket.get("upload_url")
++            if (ticket.get("ok") is not True or ticket.get("error") is not None
++                    or not matches(r"F[A-Z0-9]+", file_id)
++                    or not isinstance(upload_url, str) or not upload_url):
++                raise ValueError
++            uploaded = client._upload_file(
++                url=upload_url, data=png, logger=client.logger, timeout=client.timeout,
++                proxy=client.proxy, ssl=client.ssl,
++            )
++            if uploaded.status != 200:
++                raise ValueError
++        except Exception:
++            raise PublishError("query_chart_upload_unconfirmed") from None
++
++        if not self._allowed(destination):
++            raise PublishError("access_denied")
++        # Completion creates the attachment and table reply together. A lost
++        # response can follow publication, so completion is never replayed.
++        try:
++            result = client.files_completeUploadExternal(
++                channel_id=destination.scope.channel, thread_ts=destination.thread,
++                files=[{"id": file_id, "title": title}],
++                blocks=json.dumps(blocks, ensure_ascii=False),
+             )
+             files = result.get("files")
+-            file_id = obj(files[0]).get("id") if isinstance(files, list) and len(files) == 1 else None
+-            if result.get("ok") is not True or result.get("error") is not None:
+-                raise PublishError("delivery_unknown")
+-            if not matches(r"F[A-Z0-9]+", file_id):
+-                raise PublishError("delivery_unknown")
++            if (result.get("ok") is not True or result.get("error") is not None
++                    or not isinstance(files, list) or len(files) != 1
++                    or obj(files[0]).get("id") != file_id):
++                raise ValueError
+         except Exception:
+-            raise PublishError("delivery_unknown") from None
+-        response = self._call("files_info", "delivery_unknown", file=file_id)
++            raise PublishError("query_chart_completion_unconfirmed") from None
++
++        ts, pending = self._query_chart_share(destination, file_id)
++        if pending:
++            time.sleep(0.25)
++            ts, _ = self._query_chart_share(destination, file_id)
++        if ts is None or not self._allowed(destination):
++            raise PublishError("query_chart_share_unconfirmed")
++
++        response = self._call(
++            "conversations_replies", "query_chart_reply_unconfirmed",
++            channel=destination.scope.channel, ts=destination.thread,
++            oldest=ts, latest=ts, inclusive=True, limit=2,
++        )
++        messages = response.get("messages")
++        metadata = response.get("response_metadata", {})
++        if (response.get("error") is not None or response.get("has_more", False) is not False
++                or not isinstance(metadata, dict) or metadata.get("next_cursor", "") != ""
++                or not isinstance(messages, list) or len(messages) != 1):
++            raise PublishError("query_chart_reply_unconfirmed")
++        reply = obj(messages[0])
++        attached = reply.get("files")
++        if (not self._message_matches(reply, destination.thread, ts)
++                or reply.get("channel", destination.scope.channel) != destination.scope.channel
++                or not self._echoes_presentation(reply.get("blocks"), blocks)
++                or not isinstance(attached, list) or [obj(item).get("id") for item in attached] != [file_id]):
++            raise PublishError("query_chart_reply_unconfirmed")
++        return Delivery(Receipt(destination, ts, file_id))
++
++    def _query_chart_share(self, destination, file_id):
++        reason = "query_chart_share_unconfirmed"
++        if not self._allowed(destination):
++            raise PublishError(reason)
++        response = self._call("files_info", reason, file=file_id)
+         file = obj(response.get("file"))
++        shares = file.get("shares", {})
+         metadata = response.get("response_metadata", {})
+-        shares = file.get("shares", {})
+-        if (response.get("error") is not None or getattr(response, "status_code", 200) != 200
+-                or file.get("id") != file_id or file.get("user") != self._bot_user
+-                or file.get("mimetype") != "image/png" or file.get("public_url_shared") is not False
+-                or file.get("is_public") is not False
+-                or any(file.get(key, []) != [] for key in ("channels", "groups", "ims"))
++        channel = destination.scope.channel
++        if (response.get("error") is not None or file.get("id") != file_id
++                or file.get("user") != self._bot_user or file.get("public_url_shared") is not False
+                 or file.get("has_more_shares", False) is not False
+                 or not isinstance(metadata, dict) or metadata.get("next_cursor", "") != ""
+                 or not isinstance(shares, dict) or shares.keys() - {"public", "private"}
+-                or any(not isinstance(part, dict) or part for part in shares.values())):
+-            raise PublishError("delivery_unknown")
+-        return file_id
++                or any(not isinstance(bucket, dict) for bucket in shares.values())
++                or any(file.get(key, []) not in ([], [channel]) for key in ("channels", "groups"))
++                or file.get("ims", []) != []):
++            raise PublishError(reason)
++        entries = [(key, values) for bucket in shares.values() for key, values in bucket.items()]
++        if not entries:
++            return None, True
++        if (len(entries) != 1 or entries[0][0] != channel
++                or not isinstance(entries[0][1], list) or len(entries[0][1]) != 1):
++            raise PublishError(reason)
++        record = obj(entries[0][1][0])
++        ts = record.get("ts")
++        if (record.get("team_id") != destination.scope.workspace
++                or record.get("thread_ts") != destination.thread or not matches(TS, ts)
++                or ts == destination.thread):
++            raise PublishError(reason)
++        mime = file.get("mimetype")
++        if mime == "image/png":
++            return ts, False
++        if mime in (None, "", "application/octet-stream"):
++            return None, True
++        raise PublishError(reason)
+ 
+     def bind_card(self, delivery):

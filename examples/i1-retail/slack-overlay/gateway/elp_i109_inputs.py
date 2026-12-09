@@ -4,6 +4,7 @@ from datetime import date
 import re
 
 from gateway import elp_standing_inputs as game
+from gateway.elp_country_daily import registered_query as country
 from gateway.elp_i109_owner import MAX_DAYS, open_readers
 from serving.l6_realtime_backend import SOURCE_ID as RT
 from serving.realtime_query import METRICS as RT_METRICS
@@ -56,9 +57,10 @@ def tool_contract(rt):
             "source_id": allowed(RT), "metric": allowed(metric), "grain": allowed(*meta["grains"]),
             "from": timestamp, "to": timestamp, "dimension_filters": obj(dimensions, ()),
         }, ("source_id", "metric", "from", "to")))
+    variants.append(country.query_schema(date_input))
     sources = (game.SOURCE, RETAIL, RT)
     schema = obj({
-        "source_id": allowed(*sources), "metric": allowed(*game.METRICS, *GOLD, *RT_METRICS),
+        "source_id": allowed(*sources), "metric": allowed(*game.METRICS, *GOLD, *RT_METRICS, country.METRIC),
         "grain": allowed("day", "snapshot", "1m", "5m"), "from": string(),
         "to": {"type": ["string", "null"]}, "dimension_filters": {"type": "object"},
     }, ("source_id", "metric"))
@@ -66,7 +68,9 @@ def tool_contract(rt):
     tools["query"] = (operations,
         "Prepare a same-thread View confirmation for a registered metric. Use metrics_list first. "
         "Gold day ranges are inclusive. Retail uses Europe/London. Game uses UTC. "
-        "Snapshot takes no dates. Realtime uses both offset-bearing, window-aligned timestamps and excludes the end.",
+        "Snapshot takes no dates. Realtime uses both offset-bearing, window-aligned timestamps and excludes the end. "
+        "country_daily_sales reads sales_excluding_cancellations in GBP from the registered head. "
+        "Supply both inclusive dates and dimension_filters.country = United Kingdom for that metric.",
         schema)
     tools["source_describe"] = ("source describe", "Describe a registered read-only source.",
                                 obj({"source_id": allowed(*sources)}))
@@ -189,6 +193,7 @@ class Combined:
     def __init__(self, base, post, data, gold, rt):
         self.base = base
         self.gold = ReadCards(post, data, gold)
+        self.country = country.CountryCards(post, data)
         self.rt = ReadCards(post, data, rt, realtime=True)
 
     def __call__(self, operation, args, context):
@@ -203,8 +208,11 @@ class Combined:
                     return self.rt.cancel(args, context)
                 return self.rt(operation, args, dict(context, kind="query_click"))
             if operation == "query" and kind == "query_click":
-                result = self.gold(operation, args, context)
-                return self.base(operation, args, context) if result["status"] == "denied" else result
+                for boundary in (self.country, self.gold):
+                    result = boundary(operation, args, context)
+                    if result["status"] != "denied":
+                        return result
+                return self.base(operation, args, context)
             if kind == "request" and not event:
                 return self.request(operation, args, context)
             return self.base(operation, args, context)
@@ -214,6 +222,8 @@ class Combined:
     def request(self, operation, args, context):
         source = args.get("source_id")
         if operation == "query" and source == RETAIL:
+            if args.get("metric") == country.METRIC:
+                return self.country.prepare(args, context)
             return self.gold.prepare(args, context)
         if operation == "query" and source == RT:
             return self.rt.prepare(args, context)
@@ -227,6 +237,7 @@ class Combined:
                  "unit": unit, "grains": [grain], "dimension_values": {}}
                 for key, (label, definition, unit, grain) in GOLD.items()
             )
+            base["metrics"].append(country.metadata())
             base["metrics"].extend(
                 {"source_id": RT, "metric": key, "label": meta["label"],
                  "definition": RT_METRICS[key].definition, "unit": RT_METRICS[key].unit,
@@ -237,7 +248,8 @@ class Combined:
             )
             return base
         if operation == "source describe" and args == {"source_id": source} and source in (RETAIL, RT):
-            tables = GOLD_COLUMNS if source == RETAIL else dict.fromkeys(RT_METRICS, RT_COLUMNS)
+            tables = ({**GOLD_COLUMNS, country.METRIC: country.COLUMNS} if source == RETAIL
+                      else dict.fromkeys(RT_METRICS, RT_COLUMNS))
             return {"status": "ok", "tables": {
                 key: {"role": "published_aggregate" if source == RETAIL else "realtime_window",
                       "columns": columns} for key, columns in tables.items()
