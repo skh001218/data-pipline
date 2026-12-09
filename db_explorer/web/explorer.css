@@ -1,3 +1,12 @@
+main:has(> .session-card > #explorer-root:not([hidden])) {
+  padding: clamp(.75rem, 1.25vw, 1.5rem);
+}
+
+.session-card:has(> #explorer-root:not([hidden])) {
+  inline-size: 100%;
+  padding: clamp(.75rem, 1vw, 1.25rem);
+}
+
 .explorer-shell {
   min-inline-size: 0;
   margin-block-start: 1.5rem;
@@ -119,13 +128,67 @@
 
 .explorer-panes {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 2.5fr);
+  grid-template-columns: minmax(0, clamp(12rem, 18vw, 18rem)) minmax(0, 1fr);
   gap: .875rem;
   margin-block-start: .875rem;
 }
 
 .explorer-pane {
   overflow-x: auto;
+}
+
+.dbx-list-toggle {
+  margin-block-start: .875rem;
+}
+
+/* The operational list and details are the two direct panes, in that order. */
+#explorer-operational-panel :is(
+  .explorer-panes[data-dbx-list-collapsed="true"],
+  [data-dbx-list-collapsed="true"] .explorer-panes
+) {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+#explorer-operational-panel :is(
+  .explorer-panes[data-dbx-list-collapsed="true"],
+  [data-dbx-list-collapsed="true"] .explorer-panes
+) > .explorer-pane:first-child {
+  display: none;
+}
+
+:is(.operational-table, .marts-table, .query-pane-table) {
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  max-block-size: min(60vh, 46rem);
+  max-block-size: min(60dvh, 46rem);
+  overflow: auto;
+  isolation: isolate;
+}
+
+:is(.operational-table, .marts-table, .query-pane-table) table {
+  inline-size: max-content;
+  border-collapse: separate;
+  border-spacing: 0;
+}
+
+:is(.operational-table, .marts-table, .query-pane-table) :is(th, td) {
+  min-inline-size: 4rem;
+  max-inline-size: 28rem;
+  overflow: hidden;
+  overflow-wrap: normal;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+:is(.operational-table, .marts-table, .query-pane-table) th {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 1;
+  border-block-end: 1px solid var(--border);
+}
+
+:is(.operational-table, .marts-table, .query-pane-table) tbody tr + tr td {
+  border-block-start: 1px solid var(--border);
 }
 
 .explorer-query,
