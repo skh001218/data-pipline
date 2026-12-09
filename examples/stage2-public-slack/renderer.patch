@@ -1,0 +1,93 @@
+--- a/gateway/elp_stage2.py
++++ b/gateway/elp_stage2.py
+@@ -32,6 +32,4 @@
+ METRIC = "dm_daily_payment.total"
+ ZONE = "Asia/Seoul"
+-REPLAY_NOTICE = "LLM 응답 재연"
+-REPLAY_LABEL = "LLM 응답 재연 / 실제 모델 해석 미검증"
+ ACTIONS = {"elp_stage2_create": "만들기", "elp_stage2_cancel": "취소", "elp_stage2_view": "보기"}
+ logger = logging.getLogger(__name__)
+@@ -198,12 +196,12 @@
+     if "COMPLETED" not in choices:
+         raise ValueError("Stage2 default filter absent from attested snapshot")
+-    return Stage2Route(scope, authority.current, service,
+-                       REPLAY_NOTICE if isinstance(model, ScriptedAdapter) else None)
++    logger.info("Stage2 model configured", extra={"event": "stage2_gateway_model_configured",
++                                                 "model_replay": isinstance(model, ScriptedAdapter)})
++    return Stage2Route(scope, authority.current, service)
+ 
+ 
+ class Stage2Route:
+-    def __init__(self, scope, current, factory, model_notice):
++    def __init__(self, scope, current, factory):
+         self.scope, self.current, self.factory = scope, current, factory
+-        self.model_notice = model_notice
+ 
+     def attach(self, app, client, allowed, bot_id, bot_user):
+@@ -232,11 +230,8 @@
+             items.popitem(last=False)
+ 
+-    def post(self, thread, text, *, buttons=(), token=None, model_notice=None):
++    def post(self, thread, text, *, buttons=(), token=None):
+         if not self.admitted(thread):
+             raise PermissionError("Stage2 receiver unavailable")
+-        replay = model_notice == REPLAY_NOTICE and self.route.model_notice == REPLAY_NOTICE
+-        fallback = f"{REPLAY_LABEL} · Stage2 일별 결제" if replay else "Stage2 일별 결제"
+-        if replay:
+-            text = REPLAY_LABEL + "\n" + text
++        fallback = "Stage2 일별 결제"
+         text = text[:2900]
+         blocks = [{"type": "section", "text": {"type": "plain_text", "text": text}}]
+@@ -282,6 +277,5 @@
+             batch = rows[offset:offset + 40]
+             report = "\n".join(f"{row['day'].isoformat()}  |  {row['total']}" for row in batch)
+-            self.post(ctx.thread_id, f"날짜 ({ZONE})  |  결제 합계\n" + (report or "결과 없음"),
+-                      model_notice=self.route.model_notice)
++            self.post(ctx.thread_id, f"날짜 ({ZONE})  |  결제 합계\n" + (report or "결과 없음"))
+ 
+     def publish_card(self, thread, draft, selected=None):
+@@ -294,12 +288,11 @@
+         # if delivery fails after the service issued a new token.
+         self.cards.pop(("create", thread), None)
++        public = result.public_payload()
+         ts = self.post(thread, "\n".join((
+-            f"{result.relation} → {result.gold_schema}.{result.mart_name}",
+-            f"스냅샷 {result.source_id} v{result.source_version}",
++            f"{public['relation']} → {public['mart_name']}",
+             f"{result.date_column} ({result.timezone}) · SUM({result.measure_column})",
+             f"{result.filter_column} = {result.filter_value}",
+-            f"승인 대상 {result.draft_digest}",
+             "필터 변경  stage2 filter <값>\n" + ", ".join(result.filter_choices),
+-        )), buttons=("elp_stage2_create", "elp_stage2_cancel"), token=result.token, model_notice=result.model_notice)
++        )), buttons=("elp_stage2_create", "elp_stage2_cancel"), token=result.token)
+         self.remember(self.cards, ("create", thread), (ts, result.token))
+ 
+@@ -316,13 +309,11 @@
+             guide = ('stage2 answer {"example_calculation":"confirm"}'
+                      if turn.detail.kind == "examples" else "stage2 answer <JSON>")
+-            self.post(thread, "\n".join((turn.detail.kind, *lines, *turn.detail.examples, guide)),
+-                      model_notice=self.route.model_notice)
++            self.post(thread, "\n".join((turn.detail.kind, *lines, *turn.detail.examples, guide)))
+         elif turn.continuation:
+-            self.post(thread, f"{getattr(turn.detail, 'message', '추가 답변이 필요합니다')}\nstage2 answer <답변>",
+-                      model_notice=self.route.model_notice)
++            self.post(thread, f"{getattr(turn.detail, 'message', '추가 답변이 필요합니다')}\nstage2 answer <답변>")
+         elif turn.model_output()["status"] == "draft_validated":
+             self.publish_card(thread, turn)
+         else:
+-            self.post(thread, turn.model_output()["status"], model_notice=self.route.model_notice)
++            self.post(thread, turn.model_output()["status"])
+ 
+     def route_text(self, text, thread):
+@@ -354,5 +345,5 @@
+                     return
+                 ts = self.post(thread, f"{result.metric}\n{result.start} ~ {result.end} ({result.timezone})",
+-                               buttons=("elp_stage2_view",), token=result.token, model_notice=result.model_notice)
++                               buttons=("elp_stage2_view",), token=result.token)
+                 self.remember(self.cards, ("view", thread), (ts, result.token))
+             else:
+@@ -405,3 +396,3 @@
+                 if result.status.value in {"published", "publication_unknown"}:
+                     self.reviews.pop(thread, None)
+-                self.post(thread, result.status.value, model_notice=self.route.model_notice)
++                self.post(thread, result.status.value)
