@@ -20,6 +20,14 @@
   const registrations = new Map();
   const MODE_KEY = "db-explorer:mode";
   const MODE_CHANGE = "explorer:mode-change";
+  const LIST_COLLAPSED = "data-dbx-list-collapsed";
+  const DISPLAY_TEXT = [
+    ".operational-table > table :is(th, td)",
+    ".marts-table > table :is(th, td)",
+    ".query-pane-table > table :is(th, td)",
+    ".operational-facts > dd",
+    ".marts-fields > dd",
+  ].join(", ");
   let workspace;
 
   function element(tag, attributes = {}, content = "") {
@@ -27,6 +35,39 @@
     for (const [key, value] of Object.entries(attributes)) node.setAttribute(key, value);
     node.textContent = content;
     return node;
+  }
+
+  function displayText(node) {
+    if (node.nodeType === 3) return node.data;
+    if (node.nodeType !== 1 || node.matches('[hidden], [aria-hidden="true"], script, style, template')) return "";
+    return Array.from(node.childNodes, displayText).join("");
+  }
+
+  function observeDisplayTitles(shell, signal) {
+    if (typeof MutationObserver !== "function") return;
+    // Panes replace results independently. Read the rendered text after their
+    // formatting and masking are complete, without accessing result payloads.
+    const observer = new MutationObserver((records) => {
+      const cells = new Set();
+      for (const { target, addedNodes } of records) {
+        const cell = (target.nodeType === 1 ? target : target.parentElement)?.closest(DISPLAY_TEXT);
+        if (cell) cells.add(cell);
+        for (const node of addedNodes) {
+          if (node.nodeType !== 1) continue;
+          if (node.matches(DISPLAY_TEXT)) cells.add(node);
+          for (const descendant of node.querySelectorAll(DISPLAY_TEXT)) cells.add(descendant);
+        }
+      }
+      for (const cell of cells) {
+        if (!shell.contains(cell)) continue;
+        const text = displayText(cell);
+        if (text.trim()) cell.setAttribute("title", text);
+        else cell.removeAttribute("title");
+      }
+    });
+    observer.observe(shell, { subtree: true, childList: true, characterData: true,
+      attributes: true, attributeFilter: ["hidden", "aria-hidden"] });
+    signal.addEventListener("abort", () => observer.disconnect(), { once: true });
   }
 
   function labeled(label, control) {
@@ -93,15 +134,20 @@
     const wizardRoot = element("div", { id: `${prefix}-wizard` });
 
     const panes = element("div", { class: "explorer-panes" });
-    const tree = element("section", { class: "explorer-pane", "aria-label": "개체 탐색" });
+    const tree = element("section", {
+      id: `${prefix}-table-list`, class: "explorer-pane", "aria-label": "개체 탐색",
+    });
+    const listToggle = element("button", { class: "dbx-list-toggle", type: "button", hidden: "",
+      "aria-controls": tree.id, "aria-expanded": "true",
+    }, "테이블 목록 접기");
     const details = element("section", { class: "explorer-pane", "aria-label": "개체 상세" });
     const queryStatus = element("footer", { class: "explorer-query-status", role: "status" });
     const queryRoot = element("div", { class: "explorer-query", hidden: "" });
     panes.append(tree, details);
-    panel.append(form, add, wizardRoot, panes, queryStatus, queryRoot);
+    panel.append(form, add, wizardRoot, listToggle, panes, queryStatus, queryRoot);
     return { id, button, panel, form, fields, picker, username, password, submit, loadStatus,
       loadError, reload, connectError, connectionStatus, warning, tree, details, panes, queryStatus, queryRoot,
-      usernameField, passwordField, add, wizardRoot,
+      usernameField, passwordField, add, wizardRoot, listToggle, hasOperationalList: false, listCollapsed: false,
       entries: new Map(), connection: null, state: null, paneController: null, unknownTarget: false,
       queryAvailable: false, queryController: null, queryRelations: [] };
   }
@@ -122,6 +168,7 @@
       view.slackLifetime?.abort();
       view.slackLifetime = null;
       view.activeTab = selected;
+      paintWorkspaceListState(view);
       view.modeSwitch.hidden = selected.id === "slack";
       if (selected.id === "slack") {
         view.slackLifetime = new AbortController();
@@ -310,6 +357,11 @@
     tab.details.replaceChildren();
     tab.queryStatus.textContent = "";
     tab.panes.hidden = !tab.connection;
+    const paneId = paneTab(tab);
+    const panes = registrations.get(paneId);
+    tab.hasOperationalList = Boolean(tab.id === "operational" && tab.connection
+      && paneId === "operational" && panes?.tree);
+    paintListDisclosure(view, tab);
     if (!tab.connection) return;
 
     tab.paneController = new AbortController();
@@ -327,7 +379,6 @@
         if (!signal.aborted && tab.expertMode) tab.queryStatus.textContent = text;
       },
     };
-    const panes = registrations.get(paneTab(tab));
     for (const name of ["tree", "details"]) {
       const root = tab[name];
       const mountPane = panes?.[name];
@@ -341,6 +392,24 @@
         root.textContent = "화면을 열 수 없습니다. DB에 다시 연결해 주세요.";
       }
     }
+  }
+
+  function paintWorkspaceListState({ root, shell, activeTab }) {
+    const collapsed = String(Boolean(activeTab?.hasOperationalList && activeTab.listCollapsed));
+    root.setAttribute(LIST_COLLAPSED, collapsed);
+    shell.setAttribute(LIST_COLLAPSED, collapsed);
+  }
+
+  function paintListDisclosure(view, tab) {
+    const collapsed = tab.hasOperationalList && tab.listCollapsed;
+    tab.listToggle.hidden = !tab.hasOperationalList;
+    if (collapsed && tab.tree.contains(document.activeElement)) tab.listToggle.focus();
+    tab.tree.hidden = collapsed;
+    tab.listToggle.textContent = collapsed ? "테이블 목록 펼치기" : "테이블 목록 접기";
+    tab.listToggle.setAttribute("aria-expanded", String(!collapsed));
+    tab.panel.setAttribute(LIST_COLLAPSED, String(collapsed));
+    tab.panes.setAttribute(LIST_COLLAPSED, String(collapsed));
+    if (view.activeTab === tab) paintWorkspaceListState(view);
   }
 
   function paneTab(tab) {
@@ -532,6 +601,7 @@
       userConnections, loading: false, connecting: null };
     workspace = view;
     const { signal } = controller;
+    observeDisplayTitles(shell, signal);
     modeSwitch.addEventListener("click", () => switchMode(view), { signal });
     function addNavigation(tab) {
       view.navigation.push(tab);
@@ -558,6 +628,11 @@
       tab.expertMode = expertMode;
       view.tabs.set(id, tab);
       addNavigation(tab);
+      tab.listToggle.addEventListener("click", () => {
+        if (!tab.hasOperationalList) return;
+        tab.listCollapsed = !tab.listCollapsed;
+        paintListDisclosure(view, tab);
+      }, { signal });
       tab.picker.addEventListener("change", () => {
         resetQuery(tab);
         tab.password.value = "";
@@ -590,6 +665,7 @@
     const view = workspace;
     workspace = undefined;
     view.controller.abort();
+    view.root.removeAttribute(LIST_COLLAPSED);
     for (const tab of view.tabs.values()) {
       closeWizard(view, tab);
       tab.password.value = "";

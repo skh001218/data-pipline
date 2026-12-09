@@ -130,44 +130,25 @@
 }
 
 .marts-table {
-  max-inline-size: 100%;
-  max-block-size: 28rem;
-  overflow: auto;
   margin-block: .625rem;
   border: 1px solid var(--border);
   border-radius: .375rem;
 }
 
 .marts-table table {
-  inline-size: 100%;
-  border-spacing: 0;
   font-size: .9rem;
 }
 
-.marts-table th,
-.marts-table td {
-  min-inline-size: 5rem;
-  max-inline-size: 20rem;
+.marts-table :is(th, td) {
   padding: .375rem .625rem;
-  border-block-end: 1px solid var(--border);
-  text-align: start;
-  vertical-align: top;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-
-.marts-table th {
-  position: sticky;
-  inset-block-start: 0;
-  background: var(--subtle);
 }
 
 .marts-table th button {
   padding: .125rem .25rem;
+  overflow: hidden;
   text-align: start;
-}
-.marts-table tbody tr:last-child td {
-  border-block-end: 0;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .marts-figure {

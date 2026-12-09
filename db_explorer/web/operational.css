@@ -167,26 +167,12 @@
 
 .operational-table,
 #operational-section-panel pre {
-  max-inline-size: 100%;
-  max-block-size: 28rem;
-  overflow: auto;
   border: 1px solid var(--border);
   border-radius: .5rem;
 }
 
-.operational-table td {
-  max-inline-size: 30rem;
-  min-inline-size: 5rem;
-  overflow-wrap: anywhere;
-  white-space: pre-wrap;
-}
-
-.operational-table th {
-  position: sticky;
-  inset-block-start: 0;
-}
-
 .operational-sort {
+  display: block;
   min-block-size: 1.75rem;
   margin: -.25rem;
   border-color: transparent;
@@ -195,10 +181,15 @@
   text-align: start;
   text-decoration: underline;
   text-underline-offset: .15em;
-  overflow-wrap: anywhere;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 #operational-section-panel pre {
+  max-inline-size: 100%;
+  max-block-size: 28rem;
+  overflow: auto;
   padding: .75rem;
   background: var(--subtle);
   font-size: .875rem;
