@@ -348,6 +348,15 @@ class AuthStore:
             row = db.execute('SELECT subject FROM connection_owners WHERE email = ?', (session['email'],)).fetchone()
             return row['subject'] if row is not None else None
 
+    def enrollment_active(self, subject: str) -> bool:
+        """Reject withdrawn enrollments before a service consumes delegated permissions."""
+        with self._transaction() as db:
+            return db.execute(
+                """SELECT 1 FROM connection_owners JOIN accounts USING (email)
+                   WHERE subject = ? AND accounts.role = 'user' AND accounts.status = 'active'""",
+                (subject,),
+            ).fetchone() is not None
+
     def logout(self, token: str) -> None:
         digest = self._token_digest(token)
         if digest is not None:

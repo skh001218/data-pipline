@@ -146,6 +146,7 @@
   function showSession(nextSession) {
     const previousUser = session.user?.email;
     const previousMode = userConnections();
+    const previousEmailRegistry = session.slackEmailRegistry === true;
     session = nextSession;
     const legacy = legacyAdmin();
     if (!legacy || previousUser !== session.user?.email) {
@@ -164,10 +165,13 @@
     adminView.hidden = !isAdmin();
     explorerRoot.hidden = session.user?.role !== "user";
     // The workspace holds live connection state only for the current reader.
-    if (explorerRoot.hidden || previousUser !== session.user?.email || previousMode !== userConnections()) {
+    if (explorerRoot.hidden || previousUser !== session.user?.email || previousMode !== userConnections()
+        || previousEmailRegistry !== (session.slackEmailRegistry === true)) {
       window.DBExplorer.unmount();
     }
-    if (!explorerRoot.hidden) window.DBExplorer.mount(explorerRoot, { userConnections: userConnections() });
+    if (!explorerRoot.hidden) window.DBExplorer.mount(explorerRoot, {
+      userConnections: userConnections(), slackEmailRegistry: session.slackEmailRegistry === true,
+    });
     byId("session-email").textContent = session.user?.email ?? "";
     byId("session-heading").textContent = isAdmin() ? "관리자" : "연결된 세션";
     document.title = session.user ? "DB 탐색기" : "로그인 | DB 탐색기";

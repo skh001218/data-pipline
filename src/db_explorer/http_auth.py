@@ -10,6 +10,7 @@ _CSRF = '__Host-explorer-csrf'
 _TOKEN = re.compile(r'[A-Za-z0-9_-]{32,128}')
 _POST_ROUTES = {'/api/auth/request', '/api/auth/verify', '/api/auth/logout', '/api/admin/users'}
 SLACK_USER_ROUTES = frozenset({'/api/slack-users', '/api/slack-users/lookup'})
+SLACK_EMAIL_ROUTE = '/api/slack-email-users'
 SOURCE_POST_ROUTES = frozenset('/api/admin/sources/' + name for name in (
     'probe', 'discover', 'inspect', 'validate', 'connect', 'change',
 ))
@@ -41,11 +42,12 @@ def _valid_csrf(csrf, headers):
 
 class AuthAPI:
     def __init__(self, store=None, enqueue=None, connections=(), admission=None, *, slack_users=None, source_admin=None,
-                 user_connections_enabled=False):
+                 user_connections_enabled=False, slack_email_users=None):
         self.store = store
         self.enqueue = enqueue
         self.admission = admission
         self.slack_users = slack_users
+        self.slack_email_users = slack_email_users
         self.source_admin = source_admin
         self.user_connections_enabled = user_connections_enabled
         # Never project extra configuration fields, even when the install config grows.
@@ -60,10 +62,29 @@ class AuthAPI:
             body = {'configured': self.store is not None, 'user': session, 'csrf': csrf}
             if session and self.user_connections_enabled:
                 body['userConnections'] = True
+            if session and session.get('role') == 'user' and self.slack_email_users is not None:
+                body['slackEmailRegistry'] = True
             return 200, body, [_cookie(_CSRF, csrf)]
         if self.store is None:
             return 503, {'error': 'not_configured'}, []
+        if route == SLACK_EMAIL_ROUTE:
+            if not session or session.get('role') != 'user':
+                return 403, {'error': 'forbidden'}, []
+            if method not in ('GET', 'POST'):
+                return 405, {'error': 'not_available'}, []
+            if method == 'POST' and not _valid_csrf(csrf, headers):
+                return 403, {'error': 'csrf'}, []
+            if self.slack_email_users is None:
+                return 404, {'error': 'not_found'}, []
+            # Scope to the active enrollment, never to a Slack email or client-supplied owner ID.
+            subject = self.store.connection_owner(token)
+            if subject is None:
+                return 403, {'error': 'forbidden'}, []
+            status, body = self.slack_email_users(method, subject, payload)
+            return status, body, []
         if route in SLACK_USER_ROUTES:
+            if self.slack_email_users is not None:
+                return 404, {'error': 'not_found'}, []
             # Membership management is a company-user capability, not an
             # installation administrator capability or a database privilege.
             if not session or session.get('role') != 'user':

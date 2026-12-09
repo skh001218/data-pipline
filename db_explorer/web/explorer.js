@@ -174,7 +174,7 @@
         view.slackLifetime = new AbortController();
         const signal = AbortSignal.any([view.controller.signal, view.slackLifetime.signal]);
         window.DBExplorerSlackUsers.mount(selected.panel, {
-          user: { role: "user" }, signal,
+          user: { role: "user" }, signal, slackEmailRegistry: view.slackEmailRegistry,
           async request(path, lifetime, options) {
             const session = await readSession(view, lifetime);
             try {
@@ -583,7 +583,7 @@
     if (view.expertMode && view.activeTab?.queryRoot) mountQuery(view, view.activeTab);
   }
 
-  function mount(root, { userConnections = false } = {}) {
+  function mount(root, { userConnections = false, slackEmailRegistry = false } = {}) {
     if (workspace?.root === root) return;
     if (!(root instanceof HTMLElement)) throw new TypeError("DBExplorer.mount requires an HTML element");
     unmount();
@@ -598,7 +598,7 @@
     toolbar.append(tablist, modeSwitch);
     shell.append(toolbar);
     const view = { root, shell, controller, expertMode, modeSwitch, tabs: new Map(), navigation: [],
-      userConnections, loading: false, connecting: null };
+      userConnections, slackEmailRegistry, loading: false, connecting: null };
     workspace = view;
     const { signal } = controller;
     observeDisplayTitles(shell, signal);

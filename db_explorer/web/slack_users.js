@@ -2,6 +2,7 @@
   "use strict";
 
   const endpoint = "/api/slack-users";
+  const emailEndpoint = "/api/slack-email-users";
   const userIdPattern = /^[UW][A-Z0-9]{8,63}$/;
   const permissions = new Map([["query", "조회"], ["query_create", "조회 + 마트 만들기"]]);
   const states = new Map([["active", "사용"], ["suspended", "중지"]]);
@@ -18,6 +19,14 @@
     ["already_registered", "이미 등록된 Slack 사용자입니다."],
     ["not_configured", "Slack 사용자 관리가 설정되어 있지 않습니다."],
   ]);
+  const emailErrors = new Map([
+    ["forbidden", "내 Slack 이메일 목록을 이용하려면 이용자 계정으로 로그인해 주세요."],
+    ["csrf", errors.get("csrf")],
+    ["invalid_email", "이메일 주소 형식을 확인해 주세요."],
+    ["not_configured", "Slack 이메일 관리가 설정되어 있지 않습니다."],
+    ["registry_unavailable", "Slack 이메일 목록에 접근할 수 없습니다. 잠시 후 다시 시도해 주세요."],
+  ]);
+  const emailStates = new Map([["active", "사용"], ["revoked", "제거됨"]]);
   const usageKinds = new Map([
     ["query", "조회"], ["create", "마트 만들기"], ["approval", "승인 버튼"],
   ]);
@@ -39,7 +48,11 @@
 
   // request(path, signal, { body }) returns parsed JSON. The shell supplies
   // the session-bound controller, including same-origin credentials and POST CSRF.
-  function mount(root, { user, signal, request, confirmDelete = (id) => window.confirm(`${id} 사용자를 삭제할까요?`) }) {
+  function mount(root, {
+    user, signal, request, slackEmailRegistry = false,
+    confirmDelete = (value) => window.confirm(slackEmailRegistry === true
+      ? `${value} 이메일을 허용 목록에서 제거할까요?` : `${value} 사용자를 삭제할까요?`),
+  }) {
     root.replaceChildren();
     if (user?.role !== "user" || signal?.aborted) return;
     const controller = new AbortController();
@@ -112,8 +125,18 @@
     const status = element("p", "", { role: "status" });
     const errorStatus = element("p", "", { role: "alert" });
     const toolbar = element("div", "", { class: "slack-users-toolbar" });
-    toolbar.append(element("h2", "Slack 사용자"), refreshButton);
+    const registryMode = slackEmailRegistry === true;
+    const title = registryMode ? "내 Slack 이메일 허용 목록" : "Slack 사용자";
+    const resource = registryMode ? "Slack 이메일 목록을" : "Slack 사용자 정보를";
+    const path = registryMode ? emailEndpoint : endpoint;
+    const messages = registryMode ? emailErrors : errors;
+    toolbar.append(element("h2", title), refreshButton);
     pane.append(toolbar, status, errorStatus);
+    let busy = false;
+    let accessDenied = false;
+    let view;
+
+    if (registryMode) return attach(createEmailRegistry());
 
     const registration = section("Slack 사용자 등록");
     const form = element("form", "", { method: "post" });
@@ -136,8 +159,6 @@
     const changes = section("변경 기록");
     const usage = section("사용 기록");
     const regions = [users, changes, usage];
-    let busy = false;
-    let accessDenied = false;
     let revision = 0;
     let verified = null;
     let rowControls = [];
@@ -161,6 +182,11 @@
       verified = null;
       lookupResult.textContent = "";
       permission.value = "query";
+    }
+
+    function clearForm() {
+      input.value = "";
+      clearLookup();
     }
 
     function clearTables() {
@@ -232,13 +258,12 @@
     function showError(error, fallback) {
       if (sessionError(error)) {
         accessDenied = true;
-        input.value = "";
-        clearLookup();
-        clearTables();
+        view.clearForm();
+        view.clearTables();
         status.textContent = "";
-        errorStatus.textContent = errors.get(error.code) || errors.get("forbidden");
+        errorStatus.textContent = messages.get(error.code) || messages.get("forbidden");
       } else {
-        errorStatus.textContent = errors.get(error?.code) || fallback;
+        errorStatus.textContent = messages.get(error?.code) || fallback;
       }
     }
 
@@ -247,37 +272,37 @@
       busy = true;
       errorStatus.textContent = "";
       status.textContent = "";
-      updateControls();
+      view.updateControls();
       try {
         await task();
       } catch (error) {
         if (!lifetime.aborted) showError(error, fallback);
       } finally {
         busy = false;
-        if (!lifetime.aborted) updateControls();
+        if (!lifetime.aborted) view.updateControls();
       }
     }
 
     async function load() {
       try {
-        paint(await call(endpoint));
+        view.paint(await call(path));
       } catch (error) {
-        if (!lifetime.aborted) clearTables();
+        if (!lifetime.aborted) view.clearTables();
         throw error;
       }
     }
 
     function refresh() {
       return run(async () => {
-        status.textContent = "Slack 사용자 정보를 불러오는 중입니다.";
+        status.textContent = `${resource} 불러오는 중입니다.`;
         try {
           await load();
-          status.textContent = "Slack 사용자 정보를 불러왔습니다.";
+          status.textContent = `${resource} 불러왔습니다.`;
         } catch (error) {
           if (!lifetime.aborted) status.textContent = "";
           throw error;
         }
-      }, "Slack 사용자 정보를 불러올 수 없습니다. 새로고침해 주세요.");
+      }, `${resource} 불러올 수 없습니다. 새로고침해 주세요.`);
     }
 
     function mutate(id, action, selectedPermission) {
@@ -337,17 +362,111 @@
       if (!verified || input.value.trim() !== verified) return;
       return mutate(verified, "register", permission.value);
     }, { signal: lifetime });
-    refreshButton.addEventListener("click", refresh, { signal: lifetime });
+    return attach({ clearForm, clearTables, paint, updateControls });
+
+    function createEmailRegistry() {
+      const registration = section("Slack 이메일 등록");
+      const form = element("form", "", { method: "post", novalidate: "" });
+      const input = element("input", "", {
+        type: "email", required: "", maxlength: "254", autocomplete: "off",
+        autocapitalize: "off", spellcheck: "false",
+      });
+      const registerButton = button("등록", "submit");
+      const fields = element("div", "", { class: "slack-users-fields" });
+      fields.append(field("이메일 주소", input), registerButton);
+      form.append(fields);
+      registration.append(form);
+      const users = section("등록된 이메일");
+      const removeButtons = new Set();
+
+      function updateControls() {
+        const disabled = busy || accessDenied;
+        pane.setAttribute("aria-busy", String(busy));
+        refreshButton.disabled = disabled;
+        input.disabled = disabled;
+        registerButton.disabled = disabled || !input.value.trim();
+        for (const remove of removeButtons) remove.disabled = disabled;
+      }
+
+      function clearForm() {
+        input.value = "";
+      }
+
+      function clearTables() {
+        removeButtons.clear();
+        users.replaceChildren();
+      }
+
+      function renderRemove(email) {
+        const remove = button("제거");
+        remove.setAttribute("aria-label", `${email} 제거`);
+        removeButtons.add(remove);
+        remove.addEventListener("click", () => {
+          if (busy || accessDenied || lifetime.aborted || !removeButtons.has(remove)) return;
+          if (confirmDelete(email)) return mutateEmail("revoke", email);
+        }, { signal: lifetime });
+        return remove;
+      }
+
+      function paint(data) {
+        if (!Array.isArray(data?.users)) throw new Error("Invalid Slack email list");
+        removeButtons.clear();
+        const rows = data.users
+          .filter((row) => typeof row?.email === "string" && row.email)
+          .map(({ email, status, registered_at, revoked_at }) => [
+            email, emailStates.get(status), timestamp(registered_at), timestamp(revoked_at),
+            status === "active" ? renderRemove(email) : "",
+          ]);
+        table(users, "등록된 이메일", ["이메일 주소", "상태", "등록일", "제거일", "관리"],
+          rows, "등록된 Slack 이메일이 없습니다.");
+      }
+
+      function mutateEmail(action, email) {
+        const label = action === "register" ? "등록" : "제거";
+        return run(async () => {
+          const result = await call(path, { action, email });
+          if (result?.status !== "ok") throw new Error("Invalid Slack email update response");
+          if (action === "register") clearForm();
+          status.textContent = `이메일 ${label} 완료`;
+          try {
+            await load();
+          } catch (error) {
+            if (!lifetime.aborted) showError(error, "Slack 이메일 목록을 다시 불러올 수 없습니다. 새로고침해 주세요.");
+          }
+        }, `이메일 ${label}에 실패했습니다. 다시 시도해 주세요.`);
+      }
+
+      input.addEventListener("input", () => {
+        if (!busy) errorStatus.textContent = "";
+        updateControls();
+      }, { signal: lifetime });
+      form.addEventListener("submit", (event) => {
+        event.preventDefault();
+        if (busy || accessDenied || lifetime.aborted) return;
+        const email = input.value.trim();
+        if (!/^[^\s@]+@[^\s@]+$/.test(email)) {
+          status.textContent = "";
+          errorStatus.textContent = emailErrors.get("invalid_email");
+          return;
+        }
+        return mutateEmail("register", email);
+      }, { signal: lifetime });
+      return { clearForm, clearTables, paint, updateControls };
+    }
 
     function unmount() {
       controller.abort();
       if (pane.parentNode === root) pane.remove();
     }
 
-    signal?.addEventListener("abort", unmount, { once: true, signal: lifetime });
-    root.append(pane);
-    const ready = refresh();
-    return { ready, refresh, unmount };
+    function attach(activeView) {
+      view = activeView;
+      refreshButton.addEventListener("click", refresh, { signal: lifetime });
+      signal?.addEventListener("abort", unmount, { once: true, signal: lifetime });
+      root.append(pane);
+      const ready = refresh();
+      return { ready, refresh, unmount };
+    }
   }
 
   if (typeof module === "object" && module.exports) module.exports = { mount };

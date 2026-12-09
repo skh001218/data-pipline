@@ -218,12 +218,22 @@ def configured_auth(config_path, state_path, *, connector=None, mail_relay=None,
     store = AuthStore(state / 'auth.sqlite3', admin_email=config['admin_email'], secret=_secret(state),
                       approved_user_emails=approved_users)
     slack_users = None
+    slack_email_users = None
+    email_registry = config.get('slack_email_registry', False)
+    if type(email_registry) is not bool or (email_registry and 'slack_workspace_id' not in config):
+        raise ValueError('Slack email registration requires an explicit workspace')
     if 'slack_workspace_id' in config:
         from db_explorer.slack_registry import SlackRegistry
         from db_explorer.slack_users_api import SlackUsersAPI
 
-        slack_users = SlackUsersAPI(SlackRegistry(state / 'slack-users.sqlite3',
-            workspace_id=config['slack_workspace_id'], directory=slack_directory))
+        shared = SlackRegistry(state / 'slack-users.sqlite3', workspace_id=config['slack_workspace_id'],
+                               directory=slack_directory)
+        if email_registry:
+            from db_explorer.slack_email_users_api import SlackEmailUsersAPI
+
+            slack_email_users = SlackEmailUsersAPI(shared)
+        else:
+            slack_users = SlackUsersAPI(shared)
     mailer = build_mailer(mail, relay_socket=mail_relay, require_relay=require_mail_relay)
     with mail_queue(store, mailer) as enqueue:
         source_admin = None
@@ -273,7 +283,8 @@ def configured_auth(config_path, state_path, *, connector=None, mail_relay=None,
                      if connector is not None else None)
         admin_connections = registry.admin_connections() if user_connections is None else ()
         api = AuthAPI(store, enqueue, admin_connections, admission, slack_users=slack_users,
-                      source_admin=source_admin, user_connections_enabled=user_connections is not None)
+                      source_admin=source_admin, user_connections_enabled=user_connections is not None,
+                      slack_email_users=slack_email_users)
         if admission is None:
             # Until deployment provides a verified egress transport, do not dial databases.
             yield api

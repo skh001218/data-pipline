@@ -12,6 +12,10 @@ from pathlib import Path
 _USER_ID = re.compile(r"[UW][A-Z0-9]{8,63}")
 _WORKSPACE_ID = re.compile(r"T[A-Z0-9]{1,63}")
 _CHANNEL_ID = re.compile(r"[CGD][A-Z0-9]{1,63}")
+_EMAIL_ATOM = r"[a-zA-Z0-9!#$%&'*+/=?^_`{|}~-]+"
+_EMAIL_LOCAL = re.compile(rf"{_EMAIL_ATOM}(?:\.{_EMAIL_ATOM})*")
+_EMAIL_DOMAIN_LABEL = r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?"
+_EMAIL_DOMAIN = re.compile(rf"{_EMAIL_DOMAIN_LABEL}(?:\.{_EMAIL_DOMAIN_LABEL})+")
 PERMISSIONS = ("query", "query_create")
 REQUEST_KINDS = ("query", "create", "approval")
 USAGE_RESULTS = ("processed", "unregistered", "suspended", "permission_denied", "channel_not_allowed")
@@ -50,6 +54,18 @@ CREATE TABLE IF NOT EXISTS slack_usage (
 CREATE INDEX IF NOT EXISTS slack_usage_last_processed ON slack_usage(slack_user_id, time)
     WHERE result = 'processed';
 CREATE INDEX IF NOT EXISTS slack_usage_result ON slack_usage(result, id);
+CREATE TABLE IF NOT EXISTS slack_email_allowlist (
+    workspace_id TEXT NOT NULL,
+    owner_subject TEXT NOT NULL,
+    email TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('active', 'revoked')),
+    registered_at REAL NOT NULL,
+    revoked_at REAL,
+    PRIMARY KEY (workspace_id, owner_subject, email),
+    CHECK ((status = 'active' AND revoked_at IS NULL) OR (status = 'revoked' AND revoked_at IS NOT NULL))
+);
+CREATE INDEX IF NOT EXISTS slack_email_active_lookup ON slack_email_allowlist(workspace_id, email, owner_subject)
+    WHERE status = 'active';
 """
 
 
@@ -79,12 +95,30 @@ def _require_id(pattern: re.Pattern, value: object, error: str) -> None:
         raise SlackRegistryError(error)
 
 
+def _require_owner_subject(owner_subject: str) -> None:
+    if (not isinstance(owner_subject, str) or not 1 <= len(owner_subject) <= 255
+            or not owner_subject.isprintable() or " " in owner_subject):
+        raise SlackRegistryError("invalid_owner_subject")
+
+
+def _normalized_email(email: str) -> str:
+    if not isinstance(email, str) or len(email) > 512:
+        raise SlackRegistryError("invalid_email")
+    email = email.strip(" \t")
+    local, _, domain = email.partition("@")
+    if (len(email) > 254 or len(local) > 64
+            or not _EMAIL_LOCAL.fullmatch(local) or not _EMAIL_DOMAIN.fullmatch(domain)):
+        raise SlackRegistryError("invalid_email")
+    return email.lower()
+
+
 class SlackRegistry:
     """Open the same database path in the web service and Slack worker.
 
     Management callers authenticate the company user and supply the session
     email as actor_email. Worker callers supply identity and channel metadata
     from verified Slack events. Each permission lookup reads current SQLite state.
+    Email allowlist management uses the authenticated web enrollment subject.
     """
 
     def __init__(
@@ -117,6 +151,71 @@ class SlackRegistry:
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             yield db
+
+    def register_email(self, owner_subject: str, email: str) -> bool:
+        """Activate an address for the owner. An active duplicate returns False."""
+        _require_owner_subject(owner_subject)
+        email = _normalized_email(email)
+        with self._transaction() as db:
+            changed = db.execute(
+                """
+                INSERT INTO slack_email_allowlist (workspace_id, owner_subject, email, status, registered_at)
+                VALUES (?, ?, ?, 'active', ?)
+                ON CONFLICT(workspace_id, owner_subject, email) DO UPDATE SET
+                    status = 'active', registered_at = excluded.registered_at, revoked_at = NULL
+                WHERE slack_email_allowlist.status = 'revoked'
+                """,
+                (self._workspace_id, owner_subject, email, self._clock()),
+            ).rowcount
+        return bool(changed)
+
+    def revoke_email(self, owner_subject: str, email: str) -> bool:
+        """Revoke an active address for the owner and retain its row."""
+        _require_owner_subject(owner_subject)
+        email = _normalized_email(email)
+        with self._transaction() as db:
+            changed = db.execute(
+                """
+                UPDATE slack_email_allowlist SET status = 'revoked', revoked_at = ?
+                WHERE workspace_id = ? AND owner_subject = ? AND email = ? AND status = 'active'
+                """,
+                (self._clock(), self._workspace_id, owner_subject, email),
+            ).rowcount
+        return bool(changed)
+
+    def list_emails(self, owner_subject: str) -> list[dict]:
+        """Return the owner's active and revoked records in email order."""
+        _require_owner_subject(owner_subject)
+        with closing(self._connect()) as db:
+            return [dict(row) for row in db.execute(
+                """
+                SELECT workspace_id, owner_subject, email, status, registered_at, revoked_at
+                FROM slack_email_allowlist WHERE workspace_id = ? AND owner_subject = ? ORDER BY email
+                """,
+                (self._workspace_id, owner_subject),
+            )]
+
+    def email_owners(self, email: str, *, workspace_id: str) -> tuple[str, ...]:
+        """Return all active owners so the caller can decide admission.
+
+        The caller must obtain the verified email and exact workspace from an
+        authenticated Slack users.info lookup. Invalid emails and workspace
+        mismatches return an empty tuple.
+        """
+        if workspace_id != self._workspace_id:
+            return ()
+        try:
+            email = _normalized_email(email)
+        except SlackRegistryError:
+            return ()
+        with closing(self._connect()) as db:
+            return tuple(row["owner_subject"] for row in db.execute(
+                """
+                SELECT owner_subject FROM slack_email_allowlist
+                WHERE workspace_id = ? AND email = ? AND status = 'active' ORDER BY owner_subject
+                """,
+                (workspace_id, email),
+            ))
 
     def lookup_user(self, slack_user_id: str) -> dict:
         """Return only the ID and display name of a verifiable human member."""
