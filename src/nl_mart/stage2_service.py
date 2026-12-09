@@ -9,10 +9,15 @@ Stage2CreateCard.public_payload(). Pass the token separately as the opaque
 approval action value. The full card stays in the trusted application.
 """
 
+import json
 import logging
+from collections import defaultdict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import date
+from decimal import Decimal
+from hashlib import sha256
+from pathlib import Path
 from threading import Lock
 from uuid import uuid4
 
@@ -41,7 +46,11 @@ from .stage2_query import (
     QueryConfirmation, QueryIntent, QueryStatus, ReleaseIdentity, Rows, SlackQueryContext,
     Stage2QueryConfirmation,
 )
-from .stage2_query_planning import plan_stage2_query
+from .data_pipline_query import Dimension, Measure, PresentationPlan, RegisteredQueryCapability
+from .query_presentation import SlackQueryPresentation
+from .registered_chart_query import ChartQueryCard, PublishedQueryCapability, RegisteredChartQuery
+from .stage2_query_planning import plan_stage2_chart_query, plan_stage2_query
+from generalization.source_v2.stage2_category_sum import prepare_stage2_category_sum
 
 
 _LOGGER = logging.getLogger(__name__)
@@ -66,10 +75,11 @@ class Stage2CreateCard:
     filter_value: str | None = None
     filter_choices: tuple[str, ...] = ()
     measures: tuple[daily.Stage2Measure, ...] = ()
+    category_column: str | None = None
 
     def public_payload(self) -> dict[str, object]:
         """Return the bound plan fields the Gateway can render for human review."""
-        return {
+        fields: dict[str, object] = {
             'relation': self.relation,
             'mart_name': self.mart_name,
             'date_column': self.date_column,
@@ -83,6 +93,9 @@ class Stage2CreateCard:
                 for measure in self.measures
             ),
         }
+        if self.category_column is not None:
+            fields['category_column'] = self.category_column
+        return fields
 
 
 @dataclass(frozen=True)
@@ -128,6 +141,9 @@ class Stage2Service:
         explorer_url: str = '', metric_label: str | None = None,
         timezone: str | None = None, filter_column: str | None = None, filter_value: str | None = None,
         measures: tuple[daily.Stage2Measure, ...] = (),
+        category_column: str | None = None, category_label: str | None = None, measure_unit: str = '단위',
+        chart_font: str | Path | None = None,
+        send_presentation: Callable[[SlackQueryContext, SlackQueryPresentation], None] | None = None,
     ) -> None:
         self._jobs, self._gate, self._target = jobs, gate, target
         self._metric_id, self._metric_label = metric_id, metric_label or metric_id
@@ -135,6 +151,11 @@ class Stage2Service:
         if type(measures) is not tuple or bool(measures) == (measure_column is not None):
             raise ValueError('configure_sum_or_count_measures')
         self._measures = measures
+        self._category_column = category_column
+        if category_column is None and (category_label is not None or chart_font is not None or send_presentation is not None):
+            raise ValueError('category_chart_scope_required')
+        if category_column is not None and (measures or chart_font is None or send_presentation is None):
+            raise ValueError('category_chart_sum_and_delivery_required')
         if (filter_column is None) != (filter_value is None):
             raise ValueError('filter_column_and_default_value_required')
         self._timezone, self._filter_column, self._filter_value = timezone, filter_column, filter_value
@@ -158,6 +179,19 @@ class Stage2Service:
             read_registered=self._registered, read_committed=self._committed,
             can_read=self._can_query, read_rows=self._read_rows, send_rows=self._report,
         )
+        self._chart_capability = None
+        self._chart_query = None
+        if category_column is not None and send_presentation is not None and chart_font is not None:
+            self._chart_capability = RegisteredQueryCapability(
+                self._metric_id, self._metric_label,
+                (Dimension('day', '일자', 'time'), Dimension(category_column, category_label or category_column, 'category')),
+                (Measure('total', self._metric_label, measure_unit, True),), timezone or 'UTC',
+            )
+            self._chart_query = RegisteredChartQuery(
+                lookup=self._chart_registration, read_committed=self._committed,
+                can_read=lambda ctx, plan: plan.metric == self._metric_id and self._query_access(ctx),
+                read_rows=self._read_chart_rows, send=send_presentation, font_path=chart_font,
+            )
 
     def _input(self) -> _Input:
         receipt: tuple[FirstLoadEvidence, str] | None = None
@@ -183,7 +217,7 @@ class Stage2Service:
             current.source, date_column=self._date_column, measure_column=self._measure_column,
             mart_name=self._target.name, timezone=self._timezone, filter_column=self._filter_column,
             filter_value=self._filter_value if filter_value is None else filter_value,
-            measures=self._measures,
+            measures=self._measures, category_column=self._category_column,
         )
 
     def _planning_scope(self, connected):
@@ -248,6 +282,9 @@ class Stage2Service:
         review = self._review(context)
         if review is None or review.turn is not turn or not isinstance(turn.detail, ApprovalCardInput):
             return Outcome(Status.INVALID)
+        if self._category_column is not None and selected_filter_value not in (None, self._filter_value):
+            # This capability describes the enrolled fixed filter; changing it needs a new enrollment.
+            return Outcome(Status.INVALID)
         choices: tuple[str, ...] = ()
         if self._filter_column is None:
             if selected_filter_value is not None:
@@ -277,6 +314,8 @@ class Stage2Service:
                         self._reviews[context] = review
             except ValueError:
                 return Outcome(Status.INVALID)
+        if self._category_column is not None:
+            choices = ()
         token = self._approval.prepare(context, review.binding)
         if isinstance(token, Outcome):
             return token
@@ -286,7 +325,8 @@ class Stage2Service:
                                plan.provenance.relation, review.binding.enrollment.gold_target, plan.mart_name,
                                plan.date_column, plan.measure_column,
                                turn.detail.interpretation, turn.detail.example_rows,
-                               plan.timezone, plan.filter_column, plan.filter_value, choices, plan.measures)
+                               plan.timezone, plan.filter_column, plan.filter_value, choices, plan.measures,
+                               plan.category_column)
 
     def _audit_publication(
         self, event: str, binding: PublicationBinding, release: PublicationVersion | None = None,
@@ -307,6 +347,12 @@ class Stage2Service:
             extra.update(release_version=release.version, release_ref=release.ref, release_checksum=release.checksum)
         _LOGGER.info('Stage 2 publication audit.', extra=extra)
 
+    def _category_policy(self) -> str:
+        # Do not present an old publication under a different server-side measure or filter.
+        fields = (self._date_column, self._category_column, self._measure_column,
+                  self._timezone, self._filter_column, self._filter_value)
+        return sha256(json.dumps(fields, separators=(',', ':')).encode()).hexdigest()
+
     def _publish(self, context: PublicationContext, binding: PublicationBinding) -> Outcome:
         try:
             review = self._review(context)
@@ -319,11 +365,29 @@ class Stage2Service:
             plan = review.plan
             schema, table = plan.provenance.relation.split('.')
             types = {name: field['type_name'] for name, field in current.source.metadata.tables[table]['columns'].items()}
-            published_rows = _prepare_rows(current, plan, (schema, table), types)
             store = self._open_gold(binding.enrollment)
+            extra = {}
+            if plan.category_column is None:
+                published_rows = _prepare_rows(current, plan, (schema, table), types)
+            else:
+                assert plan.measure_column is not None
+                projection = tuple(dict.fromkeys(column for column in (
+                    plan.date_column, plan.category_column, plan.measure_column, plan.filter_column,
+                ) if column is not None))
+                raw_rows = stage2_silver.read_stage2_silver_grouped(
+                    current.source.artifacts, columns=projection, **_counts(current),
+                )
+                published_rows, as_of = prepare_stage2_category_sum(
+                    types, raw_rows, date_column=plan.date_column, category_column=plan.category_column,
+                    measure_column=plan.measure_column, timezone=plan.timezone,
+                    filter_column=plan.filter_column, filter_value=plan.filter_value,
+                )
+                extra['data_as_of'] = as_of
+                extra['category_policy_sha256'] = self._category_policy()
             version = store.publish_and_register(
                 self._target, published_rows, idempotency_key=binding.draft.draft_id,
                 before_commit=lambda: self._current_binding(context, binding.draft.draft_id) == binding,
+                **extra,
             )
             self._audit_publication('stage2_publication_release_recorded', binding, version)
             # A successful SQL call is not proof that the registered head can be served.
@@ -372,15 +436,61 @@ class Stage2Service:
         self._send_rows(context, rows)
 
     def prepare_query(self, intent: QueryIntent, context: SlackQueryContext) -> QueryConfirmation | QueryStatus:
+        if self._chart_query is not None:
+            return QueryStatus.INVALID
         return self._query.prepare(intent, context)
 
-    def start_query(self, text: str, context: SlackQueryContext) -> Stage2QueryCard | QueryStatus:
+    def _chart_registration(self, metric: str) -> PublishedQueryCapability | None:
+        capability = self._chart_capability
+        if capability is None or metric != self._metric_id:
+            return None
+        store = self._gold()
+        version = store.read_registered(metric)
+        if version is None:
+            return None
+        release = _release(version)
+        assert release is not None
+        # Only the immutable publication watermark is read before [보기].
+        filters = ((self._filter_column, self._filter_value),) if (
+            self._filter_column is not None and self._filter_value is not None
+        ) else ()
+        return PublishedQueryCapability(
+            capability, release, store.read_data_as_of(version, category_policy_sha256=self._category_policy()), filters,
+        )
+
+    def _read_chart_rows(self, release: ReleaseIdentity, plan: PresentationPlan):
+        start = date.fromisoformat(plan.start) if plan.start else date.min
+        end = date.fromisoformat(plan.end) if plan.end else date.max
+        column = self._category_column
+        if column is None or type(release.version) is not int:
+            raise ValueError('category_publication_required')
+        rows = self._gold().read_category_rows(
+            PublicationVersion(release.version, release.ref, release.checksum), start, end,
+            category_policy_sha256=self._category_policy(),
+        )
+        axes = tuple(d.id for d in plan.dimensions)
+        totals: dict[tuple[str, ...], Decimal] = defaultdict(Decimal)
+        for row in rows:
+            day, category, total = row['day'], row['category'], row['total']
+            if type(day) is not date or type(category) is not str or type(total) is not Decimal:
+                raise ValueError('invalid_category_publication_row')
+            physical = {'day': day.isoformat(), column: category}
+            key = tuple(physical[axis] for axis in axes)
+            totals[key] = daily._add_decimal(totals[key], total)
+        return [{**dict(zip(axes, key, strict=True)), 'total': value} for key, value in sorted(totals.items())]
+
+    def start_query(self, text: str, context: SlackQueryContext) -> Stage2QueryCard | ChartQueryCard | QueryStatus:
         try:
             if not self._query_access(context):
                 return QueryStatus.DENIED
             registered = self._registered(self._metric_id)
             if registered is None or registered != self._committed(self._metric_id):
                 return QueryStatus.UNAVAILABLE
+            if self._chart_query is not None and self._chart_capability is not None:
+                slots = plan_stage2_chart_query(text, self._model, capability=self._chart_capability)
+                if isinstance(slots, Failure):
+                    return QueryStatus.INVALID
+                return self._chart_query.prepare(context, slots, user_text=text)
             plan = plan_stage2_query(text, self._model, metric_id=self._metric_id, metric_label=self._metric_label)
         except Exception:
             return QueryStatus.FAILED
@@ -392,6 +502,8 @@ class Stage2Service:
         return Stage2QueryCard(pending.token, plan.metric, plan.start, plan.end, self._timezone)
 
     def view(self, token: str, context: SlackQueryContext) -> QueryStatus:
+        if self._chart_query is not None:
+            return self._chart_query.click(context, token)
         return self._query.click(token, context)
 
 

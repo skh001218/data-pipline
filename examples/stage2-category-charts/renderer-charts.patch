@@ -1,0 +1,298 @@
+--- a/gateway/elp_stage2.py
++++ b/gateway/elp_stage2.py
+@@ -6,6 +6,7 @@
+ from datetime import datetime, timezone
+ import fcntl
+ from hashlib import sha256
++from inspect import signature
+ import json
+ import logging
+ import os
+@@ -13,12 +14,14 @@
+ from threading import Lock
+ import re
+ import stat
++from zoneinfo import ZoneInfo
+ 
+ from db_explorer.stage2_silver import read_stage2_filter_choices
+ from nl_mart.approval import Action, Actor
+ from nl_mart.data_pipline_design import DesignReview
+ from nl_mart.offline_adapter import ScriptedAdapter
+ from nl_mart.local_publication import MartTarget
++from nl_mart.registered_chart_query import ChartQueryCard
+ from nl_mart.slack_user_gate import CurrentPermission, Permission, SlackUserGate
+ from nl_mart.stage2_publication_binding import PublicationContext
+ from nl_mart.stage2_query import QueryStatus, SlackQueryContext
+@@ -30,6 +33,13 @@
+ RELATION = "game_demo.purchases"
+ MART = "dm_daily_payment"
+ METRIC = "dm_daily_payment.total"
++CHART_MART = "dm_daily_payment_by_product_type"
++CHART_METRIC = "dm_daily_payment_by_product_type.total"
++CATEGORY_COLUMN = "product_type"
++CATEGORY_LABEL = "상품 유형"
++CHART_LABELS = {
++    "line": "꺾은선", "bar": "막대", "stacked_bar": "누적 막대", "heatmap": "히트맵", "table": "표",
++}
+ ZONE = "Asia/Seoul"
+ ACTIONS = {"elp_stage2_create": "만들기", "elp_stage2_cancel": "취소", "elp_stage2_view": "보기"}
+ logger = logging.getLogger(__name__)
+@@ -88,6 +98,7 @@
+             raise ValueError("Stage2 registry installation rejected")
+         if registry["channels"] != {scope.channel: {scope.user: Permission.QUERY_CREATE.value}}:
+             raise ValueError("Stage2 registry must match the approved receiver")
++        self.registry = registry
+         self.digest = sha256(approved).hexdigest()
+         if _document(path) != approved:
+             raise ValueError("Stage2 authority changed during startup")
+@@ -144,6 +155,23 @@
+         return receipt
+ 
+ 
++def _chart_font(registry):
++    if "category_column" not in registry and "chart_font" not in registry:
++        return None
++    if registry.get("category_column") != CATEGORY_COLUMN or type(registry.get("chart_font")) is not str:
++        raise ValueError("Stage2 category registry requires product_type and a local Noto font")
++    path = Path(registry["chart_font"])
++    if not path.is_absolute() or path.resolve(strict=True) != path or not path.is_file():
++        raise ValueError("Stage2 chart font must be a canonical local file")
++
++    from PIL import ImageFont
++
++    font = ImageFont.truetype(str(path), 15)
++    if "Noto" not in font.getname()[0] or bytes(font.getmask("한")) == bytes(font.getmask("\U0010ffff")):
++        raise ValueError("Stage2 chart font requires Noto with Korean glyphs")
++    return path
++
++
+ def build(scope, path):
+     authority = Authority(Path(path), scope)
+     config = authority.config
+@@ -151,13 +179,20 @@
+             or not re.fullmatch(r"src_[0-9a-f]{24}", config["source_id"])
+             or not all(re.fullmatch(r"[0-9a-f]{64}", config[key]) for key in ("silver_sha256", "config_sha256"))):
+         raise ValueError("Stage2 receipt identity rejected")
++    chart_font = _chart_font(authority.registry)
++    category_charts = chart_font is not None
+     source = authority.load("snapshot")
+-    gold = authority.load("gold")
+-    if not callable(gold["open_gold"]):
++    gold_opener = authority.load("gold")["open_gold"]
++    if not callable(gold_opener):
+         raise ValueError("Stage2 Gold binding missing")
+     jobs = RegisteredSnapshot(source["JOBS"], config, authority.current)
+     model = source["MODEL"]
+-    target = MartTarget(config["source_id"], MART)
++    target = MartTarget(config["source_id"], CHART_MART if category_charts else MART)
++    metric = CHART_METRIC if category_charts else METRIC
++    category_binding = {"category_column": CATEGORY_COLUMN} if category_charts else {}
++    if category_charts:
++        # Check the installer port without opening a database connection.
++        signature(gold_opener).bind(None, target=target, metric_id=metric, **category_binding)
+ 
+     def open_gold(enrollment):
+         registered = enrollment.source
+@@ -165,7 +200,7 @@
+                 or registered.version != jobs.version or registered.relation != RELATION
+                 or registered.silver_identity != jobs.silver_sha256):
+             raise ValueError("Stage2 enrollment changed")
+-        return gold["open_gold"](enrollment, target=target, metric_id=METRIC)
++        return gold_opener(enrollment, target=target, metric_id=metric, **category_binding)
+ 
+     gate = SlackUserGate(
+         allowed_channels=(scope.channel,),
+@@ -174,17 +209,24 @@
+         write_usage=lambda _: None,
+     )
+ 
+-    def service(send_rows):
++    def service(send_rows, send_presentation=None):
++        chart_options = {}
++        if category_charts:
++            chart_options = dict(
++                category_column=CATEGORY_COLUMN, category_label=CATEGORY_LABEL,
++                metric_label="완료 결제 합계", measure_unit="원",
++                chart_font=chart_font, send_presentation=send_presentation,
++            )
+         return Stage2Service(
+-            jobs=jobs, gate=gate, target=target, metric_id=METRIC, relation=RELATION,
++            jobs=jobs, gate=gate, target=target, metric_id=metric, relation=RELATION,
+             date_column="purchased_at", measure_column="paid_amount",
+             gold_schema=f"gold_{target.source_id}", open_gold=open_gold,
+             model=model, send_rows=send_rows, timezone=ZONE, explorer_url=config["explorer_url"],
+-            filter_column="payment_status", filter_value="COMPLETED",
++            filter_column="payment_status", filter_value="COMPLETED", **chart_options,
+         )
+ 
+     # This reads local registration evidence and does not open the Gold service.
+-    current = service(lambda *_: None)._input()
++    current = service(lambda *_: None, lambda *_: None)._input()
+     (relation,) = current.evidence.result.relations
+     if relation.key != ("purchase_id",) or relation.configured_mode.value != "snapshot":
+         raise ValueError("Stage2 source requires purchase_id snapshot")
+@@ -197,12 +239,13 @@
+         raise ValueError("Stage2 default filter absent from attested snapshot")
+     logger.info("Stage2 model configured", extra={"event": "stage2_gateway_model_configured",
+                                                  "model_replay": isinstance(model, ScriptedAdapter)})
+-    return Stage2Route(scope, authority.current, service)
++    return Stage2Route(scope, authority.current, service, category_charts=category_charts)
+ 
+ 
+ class Stage2Route:
+-    def __init__(self, scope, current, factory):
++    def __init__(self, scope, current, factory, *, category_charts=False):
+         self.scope, self.current, self.factory = scope, current, factory
++        self.category_charts = category_charts
+ 
+     def attach(self, app, client, allowed, bot_id, bot_user):
+         return Receiver(self, app, client, allowed, bot_id, bot_user)
+@@ -214,7 +257,12 @@
+         self.allowed, self.bot_id, self.bot_user = allowed, bot_id, bot_user
+         self.lock = Lock()
+         self.reviews, self.cards = OrderedDict(), OrderedDict()
+-        self.service = route.factory(self.send_rows)
++        if route.category_charts:
++            if not callable(getattr(client, "files_upload_v2", None)):
++                raise ValueError("Stage2 chart file delivery unavailable")
++            self.service = route.factory(self.send_rows, self.send_presentation)
++        else:
++            self.service = route.factory(self.send_rows)
+         for action in ACTIONS:
+             app.action(action)(self.click)
+ 
+@@ -230,9 +278,6 @@
+             items.popitem(last=False)
+ 
+     def post(self, thread, text, *, buttons=(), token=None):
+-        if not self.admitted(thread):
+-            raise PermissionError("Stage2 receiver unavailable")
+-        fallback = "Stage2 일별 결제"
+         text = text[:2900]
+         blocks = [{"type": "section", "text": {"type": "plain_text", "text": text}}]
+         if buttons:
+@@ -241,6 +286,11 @@
+                  "text": {"type": "plain_text", "text": ACTIONS[action]}}
+                 for action in buttons
+             ]})
++        return self.post_blocks(thread, "Stage2 일별 결제", blocks, buttons=buttons, token=token)
++
++    def post_blocks(self, thread, fallback, blocks, *, buttons=(), token=None, confirm_thread=False):
++        if not self.admitted(thread):
++            raise PermissionError("Stage2 receiver unavailable")
+         # Use the same authenticated team client as the standing receiver, without retries.
+         result = self.client.chat_postMessage(channel=self.scope.channel, thread_ts=thread,
+                                               text=fallback, blocks=blocks, unfurl_links=False,
+@@ -249,11 +299,11 @@
+         if (result.get("ok") is not True or result.get("channel") != self.scope.channel
+                 or result.get("error") is not None or not matches(TS, ts) or ts == thread):
+             raise RuntimeError("Stage2 delivery unconfirmed")
+-        if buttons:
++        if buttons or confirm_thread:
+             message = obj(result.get("message"))
+             if (not self.message_matches(message, ts, thread)
+                     or any(not self.posted_button_matches(message, action, token) for action in buttons)):
+-                raise RuntimeError("Stage2 card receipt did not echo its actions")
++                raise RuntimeError("Stage2 message receipt did not match its thread or actions")
+         return ts
+ 
+     def message_matches(self, message, ts, thread):
+@@ -278,6 +328,30 @@
+             report = "\n".join(f"{row['day'].isoformat()}  |  {row['total']}" for row in batch)
+             self.post(ctx.thread_id, f"날짜 ({ZONE})  |  결제 합계\n" + (report or "결과 없음"))
+ 
++    def send_presentation(self, ctx, presentation):
++        if (ctx.user_id, ctx.channel_id) != (self.scope.user, self.scope.channel):
++            raise PermissionError("Stage2 result context rejected")
++        uploads = [
++            {"filename": f"stage2-chart-{index}.png", "title": chart.title, "file": chart.png}
++            for index, chart in enumerate(presentation.charts, start=1)
++        ]
++        if not uploads:
++            raise ValueError("Stage2 chart result has no attachments")
++        self.post_blocks(ctx.thread_id, "완료 결제 합계 조회 결과", presentation.slack_blocks(),
++                         confirm_thread=True)
++        if not self.admitted(ctx.thread_id):
++            raise PermissionError("Stage2 receiver unavailable")
++        result = self.client.files_upload_v2(
++            channel=self.scope.channel, thread_ts=ctx.thread_id, file_uploads=uploads, request_file_info=False,
++        )
++        files = result.get("files")
++        if result.get("ok") is not True or result.get("error") is not None or not isinstance(files, list):
++            raise RuntimeError("Stage2 chart delivery unconfirmed")
++        ids = [obj(file).get("id") for file in files]
++        if (len(ids) != len(uploads) or any(not isinstance(value, str) or not value for value in ids)
++                or len(set(ids)) != len(uploads)):
++            raise RuntimeError("Stage2 chart delivery unconfirmed")
++
+     def publish_card(self, thread, draft, selected=None):
+         result = self.service.prepare_create(draft, self.publication_context(thread),
+                                              selected_filter_value=selected)
+@@ -288,12 +362,17 @@
+         # if delivery fails after the service issued a new token.
+         self.cards.pop(("create", thread), None)
+         public = result.public_payload()
+-        ts = self.post(thread, "\n".join((
++        lines = [
+             f"{public['relation']} → {public['mart_name']}",
+             f"{result.date_column} ({result.timezone}) · SUM({result.measure_column})",
+             f"{result.filter_column} = {result.filter_value}",
+-            "필터 변경  stage2 filter <값>\n" + ", ".join(result.filter_choices),
+-        )), buttons=("elp_stage2_create", "elp_stage2_cancel"), token=result.token)
++        ]
++        if public.get("category_column"):
++            lines.append(f"범주: {public['category_column']}")
++        if result.filter_choices:
++            lines.append("필터 변경  stage2 filter <값>\n" + ", ".join(result.filter_choices))
++        ts = self.post(thread, "\n".join(lines),
++                       buttons=("elp_stage2_create", "elp_stage2_cancel"), token=result.token)
+         self.remember(self.cards, ("create", thread), (ts, result.token))
+ 
+     def publication_context(self, thread):
+@@ -302,6 +381,26 @@
+     def query_context(self, thread):
+         return SlackQueryContext(self.scope.user, self.scope.channel, thread)
+ 
++    def query_card_text(self, result):
++        if self.route.category_charts and isinstance(result, ChartQueryCard):
++            start, end = result.period
++            period = f"{start} ~ {end}" if start is not None else "전체 게시 범위"
++            filters = ", ".join(f"{label} = {value}" for label, value in result.filters) or "없음"
++            as_of = result.data_as_of.astimezone(ZoneInfo(ZONE)).isoformat(sep=" ", timespec="minutes")
++            return "\n".join((
++                f"지표: {', '.join(result.metrics)}",
++                f"기준: {' × '.join(result.dimensions)}",
++                f"기간: {period} ({ZONE})",
++                f"필터: {filters}",
++                f"차트: {CHART_LABELS[result.chart]}",
++                f"데이터 기준 시각: {as_of}",
++            ))
++        if isinstance(result, Stage2QueryCard):
++            if self.route.category_charts:
++                raise ValueError("Stage2 category query requires a chart card")
++            return f"{result.metric}\n{result.start} ~ {result.end} ({result.timezone})"
++        return None
++
+     def design_result(self, thread, turn):
+         self.remember(self.reviews, thread, turn)
+         if isinstance(turn.detail, DesignReview):
+@@ -335,15 +434,16 @@
+                         and all(isinstance(value, str) for value in answer.values())):
+                     self.design_result(thread, self.service.follow_design(
+                         previous.continuation, answer, self.publication_context(thread)))
+-            elif command == "filter" and previous is not None:
++            elif command == "filter" and previous is not None and not self.route.category_charts:
+                 self.publish_card(thread, previous, argument)
+             elif command == "query":
+                 self.cards.pop(("view", thread), None)
+                 result = self.service.start_query(argument, self.query_context(thread))
+-                if not isinstance(result, Stage2QueryCard):
++                card_text = self.query_card_text(result)
++                if card_text is None:
+                     self.post(thread, result.value)
+                     return
+-                ts = self.post(thread, f"{result.metric}\n{result.start} ~ {result.end} ({result.timezone})",
++                ts = self.post(thread, card_text,
+                                buttons=("elp_stage2_view",), token=result.token)
+                 self.remember(self.cards, ("view", thread), (ts, result.token))
+             else:

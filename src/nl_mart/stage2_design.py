@@ -7,6 +7,7 @@ from hashlib import sha256
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from db_explorer.stage2_source import POSTGRES_TIMESTAMPTZ, SourceProvenance, Stage2Source
+from generalization.source_v2.stage2_category_sum import prepare_stage2_category_sum
 from generalization.source_v2.stage2_daily_aggregate import (
     Stage2Measure,
     prepare_stage2_daily_aggregate,
@@ -37,14 +38,15 @@ class Stage2ApprovedPlan:
     filter_column: str | None = None
     filter_value: str | None = field(default=None, repr=False)
     measures: tuple[Stage2Measure, ...] = ()
+    category_column: str | None = None
 
 
 class Stage2Design:
     """Pin one server-selected design to the current Stage2Source handoff.
 
-    The caller supplies the registered day, aggregate bindings and, for a
-    timestamp, the calendar timezone. Any filter literal must come from
-    verified source rows selected by the server. The model gets the B3
+    The caller supplies the registered day, aggregate bindings, optional text
+    category and, for a timestamp, the calendar timezone. Any filter literal
+    must come from verified source rows selected by the server. The model gets the B3
     aggregate route, while the caller shows the bound policy from the
     approved plan on the create card.
     """
@@ -52,7 +54,7 @@ class Stage2Design:
     def __init__(
         self, source: Stage2Source, *, date_column: str, measure_column: str | None = None, mart_name: str,
         timezone: str | None = None, filter_column: str | None = None, filter_value: str | None = None,
-        measures: tuple[Stage2Measure, ...] = (),
+        measures: tuple[Stage2Measure, ...] = (), category_column: str | None = None,
     ) -> None:
         self._provenance = source.provenance
         relation = tuple(source.provenance.relation.split("."))
@@ -63,12 +65,15 @@ class Stage2Design:
             raise ValueError("registered_postgres_date_required")
         if type(measures) is not tuple or (measures and measure_column is not None):
             raise ValueError("configure_sum_or_count_measures")
+        if measures and category_column is not None:
+            raise ValueError("category_requires_sum_measure")
         if not measures and (not isinstance(measure_column, str) or not IDENTIFIER.fullmatch(measure_column)):
             raise ValueError("registered_exact_sum_measure_required")
         self._date_column = date_column
         self._measure_column = measure_column
         self._mart_name = mart_name
         self._measures = measures
+        self._category_column = category_column
 
         metadata = source.model_context()
         date_types = {column["name"]: column["type_name"] for column in metadata["date_columns"]}
@@ -113,14 +118,21 @@ class Stage2Design:
             self._columns[measure_column] = measure_type
             measure_id = f"sum_{measure_column}"
             self._catalog_measures = {measure_id: Measure("sum", self._table, measure_column)}
+        category_types = {
+            column["name"]: column["type_name"] for column in metadata.get("categorical_columns", ())
+        }
+        self._dimensions: frozenset[str] = frozenset()
+        if category_column is not None:
+            if (not isinstance(category_column, str) or not IDENTIFIER.fullmatch(category_column)
+                    or category_column not in category_types):
+                raise ValueError("registered_postgres_text_category_required")
+            self._columns[category_column] = category_types[category_column]
+            self._dimensions = frozenset({f"{self._table}.{category_column}"})
         self._required_columns = set(self._columns)
         self._filter_type = None
         if (filter_column is None) != (filter_value is None):
             raise ValueError("filter_column_and_value_required")
         if filter_column is not None:
-            category_types = {
-                column["name"]: column["type_name"] for column in metadata.get("categorical_columns", ())
-            }
             if (not isinstance(filter_column, str) or not IDENTIFIER.fullmatch(filter_column)
                     or filter_column not in category_types):
                 raise ValueError("registered_postgres_text_filter_required")
@@ -147,6 +159,24 @@ class Stage2Design:
             exponent = -int(scale)
             values = tuple(Decimal(f"{value}e{exponent}") for value in values)
         days = ("2000-01-01", "2000-01-01", "2000-01-02")
+        if category_column is not None:
+            # Use synthetic categories, including when the filter fixes the category to one value.
+            categories = ("A", "A", "A")
+            if filter_column != category_column:
+                days = (*days, days[0])
+                categories = (*categories, "B")
+                values = (*values, values[0])
+            rows, _ = prepare_stage2_category_sum(
+                {**self._columns, date_column: "date"},
+                ({date_column: day, category_column: category, measure_column: value}
+                 for day, category, value in zip(days, categories, values, strict=True)),
+                date_column=date_column, category_column=category_column, measure_column=measure_column,
+            )
+            self._examples = tuple(
+                f"{label} · {date_column}={day}, {category_column}={category}, {measure_id}={total}"
+                for day, category, total in rows
+            )
+            return
         example = prepare_stage2_daily_aggregate(
             {relation: {date_column: "date", measure_column: measure_type}}, relation,
             ({date_column: day, measure_column: value} for day, value in zip(days, values, strict=True)),
@@ -206,12 +236,15 @@ class Stage2Design:
         }
         return Catalog(
             config, {self._table: dict(self._columns)},
-            dict(self._catalog_measures), {},
+            dict(self._catalog_measures), {}, dimensions=self._dimensions,
         )
 
     def _mart(self) -> dict:
-        return {"name": self._mart_name, "op": "aggregate", "grains": ["day"],
+        mart = {"name": self._mart_name, "op": "aggregate", "grains": ["day"],
                 "measures": list(self._catalog_measures)}
+        if self._dimensions:
+            mart["by"] = sorted(self._dimensions)
+        return mart
 
     def load_scope(self, source: ConnectedSource) -> PlanningScope | None:
         """Return the scope only for the exact relation selected by the shared gate."""
@@ -245,7 +278,8 @@ class Stage2Design:
         # B3 validates the original aggregate route. Execution policy belongs
         # to this server envelope and is bound to the same reviewed draft.
         # Legacy unfiltered DATE drafts retain their original digest.
-        if self._measures or self._timezone is not None or self._filter_column is not None:
+        if (self._measures or self._timezone is not None or self._filter_column is not None
+                or self._category_column is not None):
             policy = {
                 "date_type": self._columns[self._date_column],
                 "timezone": self._timezone,
@@ -261,10 +295,13 @@ class Stage2Design:
                 }
             else:
                 policy["measure_type"] = self._columns[self._measure_column]
+            if self._category_column is not None:
+                policy["category_column"] = self._category_column
+                policy["category_type"] = self._columns[self._category_column]
             reviewed["stage2_policy"] = policy
         digest = sha256(json.dumps(reviewed, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         return Stage2ApprovedPlan(
             self._provenance, self._mart_name, self._date_column, self._measure_column, digest,
             timezone=self._timezone, filter_column=self._filter_column, filter_value=self._filter_value,
-            measures=self._measures,
+            measures=self._measures, category_column=self._category_column,
         )

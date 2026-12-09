@@ -19,6 +19,7 @@ class PublishedQueryCapability:
     capability: RegisteredQueryCapability
     release: ReleaseIdentity
     data_as_of: datetime
+    fixed_filters: tuple[tuple[str, str], ...] = ()
 
     def __post_init__(self) -> None:
         if type(self.capability) is not RegisteredQueryCapability or type(self.release) is not ReleaseIdentity:
@@ -107,7 +108,8 @@ class RegisteredChartQuery:
         token = self._pending.issue(context._token_context, _Pending(metric, registered, plan), replace_context=True)
         labels = {d.id: d.label for d in registered.capability.dimensions}
         return ChartQueryCard(token, tuple(m.label for m in plan.measures), tuple(d.label for d in plan.dimensions),
-                              (plan.start, plan.end), tuple((labels[name], value) for name, value in plan.filters),
+                              (plan.start, plan.end), (*registered.fixed_filters,
+                              *((labels[name], value) for name, value in plan.filters)),
                               plan.chart, registered.data_as_of)
 
     def click(self, context: SlackQueryContext, token: str) -> QueryStatus:
@@ -128,6 +130,7 @@ class RegisteredChartQuery:
             result = build_slack_presentation(
                 plan, rows, data_as_of=capability.data_as_of, font_path=self._font_path,
                 filter_labels={d.id: d.label for d in capability.capability.dimensions},
+                fixed_filters=capability.fixed_filters,
             )
             # No result is routed via a model, and late revocation blocks delivery.
             if self._available(metric) != capability:
