@@ -1,5 +1,7 @@
 # Stage 2 구매 상품 유형 차트
 
+신규 게시에는 [승인 시점 생성 방식](../stage2-create-on-approve/README.md)의 Gold 바인딩과 권한 SQL을 사용한다. 아래 골드 전용 3표 설치는 #455 호환 후보를 재현할 때만 해당한다. 두 Gateway 렌더러 패치와 영상 문구는 그대로 사용한다.
+
 이 소스 패치는 Dec09 renewal Gateway의 `gateway/elp_stage2.py` 사본에 적용한다. 먼저 #452의 `renderer.patch`를 적용한 정확한 파일이 필요하다. 이 패치의 범위는 Slack이며, #453 웹 카탈로그의 기존 레이아웃과 범주 마트 목록은 별도 작업이다.
 
 ## 사본에서 검증
